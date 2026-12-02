@@ -5,9 +5,11 @@ import ToastHost from '@/components/common/ToastHost.vue';
 import { useDesktopLyricSync } from '@/composables/useDesktopLyricSync';
 import { useTaskbarPreview } from '@/composables/useTaskbarPreview';
 import { useAuthStore } from '@/stores/auth';
+import { usePlayerStore } from '@/stores/player';
 
 const router = useRouter();
 const auth = useAuthStore();
+const player = usePlayerStore();
 
 // 桌面歌词窗口的播放状态来源：只挂 watchers，随应用生命周期存在。
 useDesktopLyricSync();
@@ -19,6 +21,8 @@ useTaskbarPreview();
  * 清掉用户态并跳登录，避免每个页面各写一遍。
  */
 function onAuthExpired(): void {
+  // 音频引擎不依赖登录态，会话被踢掉后不会自己停；先暂停再回登录页。
+  player.pause();
   auth.markSignedOut();
   const current = router.currentRoute.value;
   if (current.name !== 'login') {

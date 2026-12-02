@@ -271,6 +271,7 @@ async function changePassword(): Promise<void> {
   try {
     await auth.changePassword(oldPassword.value, newPassword.value);
     toast.success('密码已更新，请重新登录');
+    player.pause();
     await router.replace({ name: 'login' });
   } catch (error) {
     toast.error(error instanceof Error ? error.message : '修改失败');
@@ -285,6 +286,7 @@ async function deleteAccount(): Promise<void> {
   try {
     await auth.deleteAccount(deletePassword.value);
     toast.success('账户已删除');
+    player.pause();
     await router.replace({ name: 'login' });
   } catch (error) {
     // 密码错了就留在原地，让用户重输。
@@ -326,6 +328,8 @@ async function onBound(mode: 'server' | 'local'): Promise<void> {
 }
 
 async function logout(): Promise<void> {
+  // 主动退出也一样：登录态没了，声音不能继续放。
+  player.pause();
   await auth.logout();
   await router.replace({ name: 'login' });
 }
