@@ -231,6 +231,14 @@ function openDevices(): void {
         >
           共享
         </span>
+        <!-- 账号级会员共享：这一首用的是好友存在服务器上的会员 -->
+        <span
+          v-else-if="player.sharedBy"
+          class="tag shared"
+          :title="`这首用的是 ${player.sharedBy.name} 分享的会员权益，不是你的账号`"
+        >
+          共享
+        </span>
         <span v-if="sourceText" class="tag">{{ sourceText }}</span>
 
         <QualityPicker />

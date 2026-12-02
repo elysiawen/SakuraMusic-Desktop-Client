@@ -352,6 +352,59 @@ export interface PlayResolveResult {
   direct?: DirectStream;
   /** 桌面端 BFF 追加的两条同源播放地址。 */
   media: MediaRoute;
+  /**
+   * 这一条地址用的是别人分享的会员时给出分享者。
+   * 没有这个字段表示用的是自己的账号（或这首普通歌曲根本不涉及会员）。
+   */
+  sharedBy?: { userId: string; name: string };
+}
+
+/**
+ * 借别人会员的策略（按平台分别保存）。
+ *
+ * - `auto`：自己播不了、或只能试听时才借；
+ * - `shared`：VIP 歌优先借对方的会员；
+ * - `own`：从不借，始终用自己的账号。
+ * 普通歌曲永远用自己的账号，与这里选什么无关。
+ */
+export type VipShareMode = 'auto' | 'shared' | 'own';
+
+/** 会员共享里的用户：`outgoing` 时是受方（我借给了谁），`incoming` 时是供方（我在借谁的）。 */
+export interface VipShareUser {
+  userId: string;
+  username: string;
+  nickname: string;
+  avatar: string | null;
+}
+
+/**
+ * 一张已生成、还没被领取的一次性分享码。
+ *
+ * 不含明文 `code`：服务端只存哈希，明文只在生成时的那次响应里出现一次。
+ */
+export interface VipShareInvite {
+  id: string;
+  platform: Platform;
+  createdAt: string;
+  expiresAt: string;
+}
+
+/** 一条已领取的共享关系。 */
+export interface VipShareGrant {
+  id: string;
+  platform: Platform;
+  createdAt: string;
+  user: VipShareUser;
+}
+
+/** `GET /api/vip-shares` 的总览。 */
+export interface VipShareOverview {
+  /** 我生成、还没被领取的分享码（可撤销）。 */
+  invites: VipShareInvite[];
+  /** 我分享给别人的（`user` 是受方，可停用）。 */
+  outgoing: VipShareGrant[];
+  /** 我正在借用的（`user` 是供方，可停用）。 */
+  incoming: VipShareGrant[];
 }
 
 /** 平台的固定顺序：合并、展示都按它来，不要依赖对象键序。 */

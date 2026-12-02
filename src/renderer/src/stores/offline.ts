@@ -115,7 +115,11 @@ export const useOfflineStore = defineStore('offline', () => {
     }
   }
 
-  async function download(track: UnifiedTrack, quality: Quality): Promise<OfflineItem> {
+  async function download(
+    track: UnifiedTrack,
+    quality: Quality,
+    shareMode: 'auto' | 'shared' | 'own' = 'auto',
+  ): Promise<OfflineItem> {
     const source = track.sources[0];
     if (!source) throw new Error('这首歌没有可下载的音源');
 
@@ -126,6 +130,8 @@ export const useOfflineStore = defineStore('offline', () => {
         platform: source.platform,
         id: source.id,
         quality,
+        vip: track.vip,
+        shareMode,
         title: track.title,
         artists: track.artists.map((artist) => artist.name),
         albumName: track.album.name,

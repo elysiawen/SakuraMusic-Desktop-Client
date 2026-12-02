@@ -174,7 +174,11 @@ async function download(quality?: Quality): Promise<void> {
   close();
   const requested = quality ?? defaultQuality.value;
   try {
-    const result = await offline.download(track, requested);
+    const result = await offline.download(
+      track,
+      requested,
+      platform.value ? player.vipShareModeOf(platform.value) : 'auto',
+    );
     const actual = (result.actualQuality || requested) as Quality;
     const label = qualityLabel(actual, platform.value);
     const degraded = Boolean(result.actualQuality && result.actualQuality !== requested);

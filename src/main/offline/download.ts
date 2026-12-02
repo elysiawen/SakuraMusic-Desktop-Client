@@ -87,7 +87,14 @@ async function resolveSource(input: OfflineDownloadRequest): Promise<ResolvedSou
   const response = await requestGatewayJson(clientOptions(), '/api/play/resolve', {
     method: 'POST',
     body: Buffer.from(
-      JSON.stringify({ platform: input.platform, id: input.id, quality: input.quality }),
+      JSON.stringify({
+        platform: input.platform,
+        id: input.id,
+        quality: input.quality,
+        // 下载和播放走同一条解析：VIP 歌同样按用户的借会员策略决定用谁的账号。
+        vip: input.vip,
+        shareMode: input.shareMode,
+      }),
     ),
     headers: { 'Content-Type': 'application/json' },
     timeoutMs: 20000,

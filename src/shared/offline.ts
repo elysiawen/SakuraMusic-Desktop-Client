@@ -40,6 +40,10 @@ export interface OfflineDownloadRequest {
   platform: 'netease' | 'qq';
   id: string;
   quality: string;
+  /** 是否 VIP 专享；与播放解析共用同一套会员共享逻辑。 */
+  vip?: boolean;
+  /** 该平台当前的借会员策略：`auto` / `shared` / `own`。 */
+  shareMode?: 'auto' | 'shared' | 'own';
   title: string;
   artists: string[];
   albumName: string;

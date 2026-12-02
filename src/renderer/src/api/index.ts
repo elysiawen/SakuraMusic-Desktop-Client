@@ -13,6 +13,10 @@ import type {
   SearchResult,
   SearchType,
   UnifiedTrack,
+  VipShareGrant,
+  VipShareInvite,
+  VipShareMode,
+  VipShareOverview,
 } from './types';
 
 /** M1 需要的音乐聚合接口；与网关 `docs/API.md` 的 3.4 / 3.5 对齐。 */
@@ -71,11 +75,57 @@ export const musicApi = {
    *
    * 主进程 BFF 会把响应里的 `direct` 换成同源的 `/media/<id>`，并额外返回
    * `media.proxy`；渲染进程只使用 `media`，不接触 CDN 地址与防盗链请求头。
+   *
+   * `vip` 取 `track.vip`，`shareMode` 是该平台当前的借会员偏好：两者一起交给网关，
+   * 由它决定这一条地址用自己的账号还是用分享者的。`undefined` 会被 JSON 丢弃。
    */
-  resolvePlay: (platform: Platform, id: string, quality: Quality, signal?: AbortSignal) =>
+  resolvePlay: (
+    platform: Platform,
+    id: string,
+    quality: Quality,
+    vip?: boolean,
+    shareMode?: VipShareMode,
+    signal?: AbortSignal,
+  ) =>
     apiRequest<PlayResolveResult>('/api/play/resolve', {
       method: 'POST',
-      body: { platform, id, quality },
+      body: { platform, id, quality, vip, shareMode },
       signal,
+    }),
+};
+
+/**
+ * 账号级会员共享（与「一起听」房间内的共享是两套，互不相干）。
+ *
+ * 生成分享码 → 好友领取后，对方播放 VIP 歌曲时可用存在服务器上的凭据取流；
+ * 只共享取流权限，cookie 不出网关，对方的播放会记在供方账号上。
+ */
+export const vipShareApi = {
+  list: () => apiRequest<VipShareOverview>('/api/vip-shares'),
+
+  /** 生成一次性分享码；`code` 明文只在这一条响应里出现一次。 */
+  createInvite: (platform: Platform) =>
+    apiRequest<{ invite: VipShareInvite; code: string }>('/api/vip-shares/invites', {
+      method: 'POST',
+      body: { platform },
+    }),
+
+  /** 撤销自己生成、还没被领取的分享码。 */
+  cancelInvite: (id: string) =>
+    apiRequest<{ ok: boolean }>(`/api/vip-shares/invites/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  /** 领取分享码；成功后 `share.user` 是供方。 */
+  claim: (code: string) =>
+    apiRequest<{ share: VipShareGrant }>('/api/vip-shares/claim', {
+      method: 'POST',
+      body: { code },
+    }),
+
+  /** 停用一条共享关系：供方、受方都能调。 */
+  revoke: (id: string) =>
+    apiRequest<{ ok: boolean }>(`/api/vip-shares/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
     }),
 };

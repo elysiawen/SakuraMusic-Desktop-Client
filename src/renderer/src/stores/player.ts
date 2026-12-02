@@ -11,6 +11,7 @@ import {
   type Quality,
   type TrackSource,
   type UnifiedTrack,
+  type VipShareMode,
 } from '@/api/types';
 import type { AudioCacheState } from '@shared/ipc';
 import { offlineApi } from '@/api/offline';
@@ -32,6 +33,8 @@ interface PersistedPlayerState {
   preferredPlatform?: Platform | null;
   proxyOnly?: Platform[];
   routeMode?: Partial<Record<Platform, RouteMode>>;
+  /** 各平台借别人会员的偏好：缺省 auto。 */
+  vipShareModes?: Partial<Record<Platform, VipShareMode>>;
   queue?: UnifiedTrack[];
   index?: number;
   position?: number;
@@ -195,11 +198,20 @@ export const usePlayerStore = defineStore('player', () => {
   const preferredPlatform = ref<Platform | null>(persisted.preferredPlatform ?? null);
   const proxyOnly = ref<Platform[]>(persisted.proxyOnly ?? []);
   const routeMode = ref<Partial<Record<Platform, RouteMode>>>(persisted.routeMode ?? {});
+  /** 各平台借别人会员的偏好（账号级共享，不是一起听房间里的那套）。 */
+  const vipShareModes = ref<Partial<Record<Platform, VipShareMode>>>(
+    persisted.vipShareModes ?? {},
+  );
   const lyric = ref<LyricResult>({ lrc: '', trans: '', roma: '' });
   const lyricLoading = ref(false);
   const usingDirect = ref(false);
   /** 当前这一首用的是不是一起听里对方提供的会员地址。 */
   const usingShared = ref(false);
+  /**
+   * 当前这一首用的是谁分享的会员（账号级共享）。
+   * `null` = 用自己的账号；房间里的共享走 `usingShared`，两套互不混用。
+   */
+  const sharedBy = ref<{ userId: string; name: string } | null>(null);
   /** 当前这一首的本地缓存状态：只有整首缓存才算命中，否则是纯拉流。 */
   const audioCache = ref<'full' | null>(null);
 
@@ -299,6 +311,7 @@ export const usePlayerStore = defineStore('player', () => {
       preferredPlatform: preferredPlatform.value,
       proxyOnly: proxyOnly.value,
       routeMode: routeMode.value,
+      vipShareModes: vipShareModes.value,
       queue: capped.queue,
       index: capped.index,
       position: currentTime.value,
@@ -355,6 +368,19 @@ export const usePlayerStore = defineStore('player', () => {
     if (next !== 'proxy') {
       proxyOnly.value = proxyOnly.value.filter((item) => item !== platform);
     }
+    persist();
+  }
+
+  /** 某平台当前借会员的偏好；没设置过按 `auto`。 */
+  function vipShareModeOf(platform: Platform): VipShareMode {
+    const mode = vipShareModes.value[platform];
+    return mode === 'shared' || mode === 'own' ? mode : 'auto';
+  }
+
+  /** 设置某平台借会员的偏好（设置页 / 账户中心调用）；下一首起播时生效。 */
+  function setVipShareMode(platform: Platform, mode: VipShareMode): void {
+    if (vipShareModeOf(platform) === mode) return;
+    vipShareModes.value = { ...vipShareModes.value, [platform]: mode };
     persist();
   }
 
@@ -757,6 +783,7 @@ export const usePlayerStore = defineStore('player', () => {
     actualQuality.value = null;
     // 起播前先摘掉上一首的「共享」标识：解析失败提前返回时，界面不能继续显示它。
     usingShared.value = false;
+    sharedBy.value = null;
     audioCache.value = null; // 重置缓存态，等 BFF resolve 完再查
     sharedFallback = null;
     resolvingSource = true;
@@ -812,7 +839,14 @@ export const usePlayerStore = defineStore('player', () => {
        */
       const shared = sharedSourceProvider?.(source.platform, track.key) ?? null;
       const resolved = await musicApi
-        .resolvePlay(source.platform, source.id, quality.value, controller.signal)
+        .resolvePlay(
+          source.platform,
+          source.id,
+          quality.value,
+          track.vip,
+          vipShareModeOf(source.platform),
+          controller.signal,
+        )
         .catch((cause: unknown) => {
           if (shared) return null;
           throw cause;
@@ -855,6 +889,8 @@ export const usePlayerStore = defineStore('player', () => {
       if (!resolved) throw new Error('该歌曲没有可用的播放地址');
       usingShared.value = false;
       sharedFallback = null;
+      // 网关说这一条用的是别人分享的会员：播放条据此标「共享」。
+      sharedBy.value = resolved.sharedBy ?? null;
 
       const media = resolved.media ?? { proxy: resolved.url };
       if (!media.proxy && !media.direct) throw new Error('该歌曲没有可用的播放地址');
@@ -1247,6 +1283,7 @@ export const usePlayerStore = defineStore('player', () => {
     lyric.value = { lrc: '', trans: '', roma: '' };
     loadedKey = null;
     usingShared.value = false;
+    sharedBy.value = null;
     sharedFallback = null;
     updateMediaSession(null);
     persist();
@@ -1462,6 +1499,8 @@ export const usePlayerStore = defineStore('player', () => {
     usingDirect,
     /** 当前这首用的是不是一起听里对方提供的会员地址。 */
     usingShared,
+    /** 当前这首用的是谁分享的会员（账号级共享）；null = 自己的账号。 */
+    sharedBy,
     audioCache,
     current,
     activeSource,
@@ -1493,6 +1532,9 @@ export const usePlayerStore = defineStore('player', () => {
     setQuality,
     setPreferredPlatform,
     setRouteMode,
+    /** 某平台借会员的偏好（auto / shared / own）。 */
+    vipShareModeOf,
+    setVipShareMode,
     enqueue,
     playNext,
     removeFromQueue,
