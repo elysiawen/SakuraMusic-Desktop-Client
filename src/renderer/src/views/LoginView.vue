@@ -223,7 +223,8 @@ async function changeServer(): Promise<void> {
       </section>
 
       <section class="auth-card glass-strong">
-        <div class="tabs" role="tablist" aria-label="登录、扫码或注册">
+        <!-- 注册不占横条：只在登录页显示「登录 / 扫码」，注册从下方入口进入。 -->
+        <div v-if="tab !== 'register'" class="tabs" role="tablist" aria-label="登录或扫码">
           <button
             type="button"
             role="tab"
@@ -243,16 +244,6 @@ async function changeServer(): Promise<void> {
             @click="switchTab('qr')"
           >
             扫码
-          </button>
-          <button
-            type="button"
-            role="tab"
-            class="tab"
-            :class="{ active: tab === 'register' }"
-            :aria-selected="tab === 'register'"
-            @click="switchTab('register')"
-          >
-            注册
           </button>
         </div>
 
@@ -469,7 +460,8 @@ async function changeServer(): Promise<void> {
 
 .tabs {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  /* 只剩「登录 / 扫码」两个页签，别再按三列留一个空位。 */
+  grid-template-columns: repeat(2, 1fr);
   gap: 4px;
   padding: 4px;
   border: 1px solid var(--border);

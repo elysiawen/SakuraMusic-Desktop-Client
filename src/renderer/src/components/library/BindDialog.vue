@@ -8,7 +8,7 @@ import { cachedImage } from '@/utils/cacheImage';
 import { platformName } from '@/utils/format';
 
 const props = defineProps<{ platform: Platform }>();
-const emit = defineEmits<{ close: []; bound: [mode: 'server' | 'local'] }>();
+const emit = defineEmits<{ close: []; bound: [] }>();
 
 const toast = useToast();
 
@@ -29,7 +29,6 @@ const status = ref<BindStatus>('waiting');
 const message = ref('');
 const ticket = ref('');
 const profile = ref<AccountProfile | null>(null);
-const savingMode = ref<'server' | 'local' | null>(null);
 
 let timer: number | undefined;
 let alive = true;
@@ -143,33 +142,20 @@ function switchType(next: QqLoginType): void {
   void start();
 }
 
-async function commit(mode: 'server' | 'local'): Promise<void> {
+async function commit(): Promise<void> {
   if (!ticket.value) return;
-  savingMode.value = mode;
   step.value = 'saving';
 
   try {
-    const result = await credentialApi.commitBind(ticket.value, mode);
+    await credentialApi.commitBind(ticket.value);
 
-    /*
-     * 「仅本机」时凭据只回给前端这一次，必须立刻交给主进程保险库：
-     * 之后由主进程在转发网关请求时注入，渲染进程不再持有它。
-     */
-    if (mode === 'local' && result.credential?.cookie) {
-      await window.sakura.platformCredentials.save({
-        platform: props.platform,
-        cookie: result.credential.cookie,
-      });
-    }
-
-    toast.success(mode === 'server' ? '凭据已加密保存到服务器' : '凭据只留在本机，服务器不留痕');
-    emit('bound', result.mode);
+    toast.success('凭据已加密保存到服务器');
+    emit('bound');
     emit('close');
   } catch (caught) {
     const text = caught instanceof Error ? caught.message : '保存绑定失败';
     toast.error(text);
     step.value = 'choose';
-    savingMode.value = null;
   }
 }
 
@@ -239,24 +225,16 @@ onBeforeUnmount(() => {
           </span>
           <div>
             <strong>{{ profile?.nickname ?? '已登录' }}</strong>
-            <small>扫码成功，选择凭据保存位置</small>
+            <small>扫码成功，确认保存凭据</small>
           </div>
         </div>
 
         <div class="mode-list">
-          <button type="button" class="mode-card" @click="commit('server')">
+          <button type="button" class="mode-card" @click="commit">
             <span class="mode-icon"><AppIcon name="server" :size="16" /></span>
             <span class="mode-copy">
               <strong>保存到服务器</strong>
               <small>加密存库，换设备也能直接用；多人共用一个服务器时各自独立。</small>
-            </span>
-          </button>
-
-          <button type="button" class="mode-card" @click="commit('local')">
-            <span class="mode-icon"><AppIcon name="lock" :size="16" /></span>
-            <span class="mode-copy">
-              <strong>仅本机</strong>
-              <small>凭据只在主进程内存里，服务器不留痕；关闭客户端后需要重新扫码。</small>
             </span>
           </button>
         </div>

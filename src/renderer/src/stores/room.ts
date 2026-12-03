@@ -505,7 +505,7 @@ export const useRoomStore = defineStore('room', () => {
    * 换歌前拿一条「对方会员」的播放地址。
    *
    * 解析在**服务端**完成：它用权益提供方存在服务器上的凭据换出 CDN 直链，本机只拿到地址。
-   * 对方用「仅本机」凭据时服务端拿不到，会明确报错——那种情况下共享不可用，只能各用各的。
+   * 对方在服务器上没有可用凭据时会明确报错——那种情况下共享不可用，只能各用各的。
    * 拿不到就返回 `null`，由播放器走自己的正常解析：宁可降级，也不能因此把整首跳过。
    */
   async function fetchSharedSource(track: RoomTrack): Promise<RoomSource | null> {
@@ -532,7 +532,7 @@ export const useRoomStore = defineStore('room', () => {
       return data;
     } catch (error) {
       /*
-       * 最常见的是对方用了「仅本机」凭据，其次是授权刚被撤销。
+       * 最常见的是对方的凭据已失效，其次是授权刚被撤销。
        * 说一次就够——否则用户看到的现象和「共享根本没生效」完全一样，无从判断。
        */
       if (!sharedMissingNotified) {

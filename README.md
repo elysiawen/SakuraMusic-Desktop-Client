@@ -13,7 +13,7 @@ Milestones **M0–M5 are implemented**; M6 (polish and release) is in progress.
 **Foundations**
 - Three-process Electron architecture: main process + preload + renderer
 - Local BFF (bound to `127.0.0.1` only): `/api` reverse proxy, SSE passthrough, media streaming with HTTP Range. The page itself is served from the `sakura://app` custom scheme in both dev and release
-- Session cookies and "local-only" platform credentials are encrypted at rest via `safeStorage` and kept in the local SQLite database — the renderer never sees credentials
+- Session cookies are encrypted at rest via `safeStorage` and kept in the local SQLite database; third-party platform credentials are stored only on the gateway (encrypted) and never reach the client
 - First-run server configuration, self-signed certificate detection, and SHA-256 fingerprint display
 - Login / register / logout, session persistence, automatic redirect to login on 401
 - Frameless custom title bar with drag region and window controls; the login and server-setup pages use the same bar
@@ -70,7 +70,7 @@ Main-process metadata lives in a single SQLite database, `sakura.db`, under Elec
 
 | Table | Contents |
 | --- | --- |
-| `kv` | Desktop config (server URL, cache limits, device id, window bounds / position / maximized state), session token, and "local-only" platform credentials. Credential values are still encrypted with `safeStorage`. |
+| `kv` | Desktop config (server URL, cache limits, device id, window bounds / position / maximized state) and the session token. The session token is encrypted with `safeStorage`. |
 | `offline_items` | Download index: platform / track ids, quality, size and the relative filename. |
 | `response_cache` | Detail JSON responses with TTLs, kept for offline fallback. |
 | `media_cache` | Audio / cover metadata only: total length, MIME type, bytes and last-accessed time. |
@@ -126,7 +126,7 @@ python scripts/make-icon.py     # requires Pillow and NumPy
 - Session cookies are encrypted with `safeStorage` and stored in the main-process SQLite database; `Set-Cookie` headers are never forwarded to the renderer
 - CSP lives in `index.html` as a meta tag (the same file in dev and release): scripts restricted to same-origin, audio restricted to same-origin + blob
 - Self-signed certs are enabled explicitly per server; TLS verification is never disabled globally
-- "Local-only" third-party platform credentials are encrypted at rest in the same database and injected by the main process per request — the renderer never sees the raw cookie
+- Third-party platform credentials are stored encrypted on the gateway only; the client never sees or persists the raw cookie
 
 ## Smoke Tests
 
@@ -153,7 +153,6 @@ node scripts/cdp-flow.mjs
 - The taskbar thumbnail preview is Windows-only (Win10 / Win11) and depends on DWM
 - No auto-update — users manually install new releases
 - Not code-signed: Windows SmartScreen will warn, macOS requires right-click → Open
-- "Local-only" platform credentials are stored on this device only and are not synced across devices
 - Gateway protocol specs are maintained in the gateway repository; this repo contains only the client implementation
 - M6 polish and release work is still in progress
 

@@ -2,7 +2,6 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { URL } from 'node:url';
 import { MAX_API_BODY } from '@shared/constants';
 import { captureSetCookie, clearSessionCookie, hasSessionCookie } from '../auth/cookieVault';
-import { platformCredentialHeader } from '../auth/platformVault';
 import {
   apiCacheKind,
   readResponseCache,
@@ -271,13 +270,6 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
     const headers: Record<string, string> = {};
     const contentType = req.headers['content-type'];
     if (contentType) headers['Content-Type'] = contentType;
-
-    /*
-     * 「仅本机」模式的平台凭据由主进程注入。
-     * 渲染进程传来的同名头一律不转发：凭据只应来自本机保险库，不接受页面侧伪造。
-     */
-    const credential = platformCredentialHeader();
-    if (credential) headers['X-Sakura-Credential'] = credential;
 
     let upstream: GatewayJsonResponse;
     try {

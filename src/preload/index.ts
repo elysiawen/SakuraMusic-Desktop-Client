@@ -9,8 +9,6 @@ import type {
   NowPlayingCommand,
   TaskbarPreviewCommand,
   TaskbarPreviewImage,
-  PlatformCredentialState,
-  PlatformKey,
   SaveServerInput,
   ServerProbeResult,
 } from '@shared/ipc';
@@ -38,15 +36,6 @@ const api: DesktopApi = {
   getAppInfo: (): Promise<AppInfo> => ipcRenderer.invoke('app:info'),
   openExternal: (url: string): Promise<void> => ipcRenderer.invoke('shell:open-external', url),
   showItemInFolder: (path: string): Promise<void> => ipcRenderer.invoke('shell:show-item', path),
-
-  platformCredentials: {
-    list: (): Promise<PlatformCredentialState> => ipcRenderer.invoke('platform-cred:list'),
-    save: (input: { platform: PlatformKey; cookie: string }): Promise<PlatformCredentialState> =>
-      ipcRenderer.invoke('platform-cred:save', input),
-    clear: (platform: PlatformKey): Promise<PlatformCredentialState> =>
-      ipcRenderer.invoke('platform-cred:clear', platform),
-    clearAll: (): Promise<PlatformCredentialState> => ipcRenderer.invoke('platform-cred:clear-all'),
-  },
 
   cache: {
     stats: (): Promise<CacheStats> => ipcRenderer.invoke('cache:stats'),

@@ -22,8 +22,6 @@ export const useLibraryStore = defineStore('library', () => {
   const favoriteKeys = ref<Set<string>>(new Set());
   const history = ref<UnifiedTrack[]>([]);
   const credentials = ref<ServerCredential[]>([]);
-  /** 「仅本机」凭据存在主进程，网关不列出来，这里单独记一份绑定状态。 */
-  const localBound = ref<Platform[]>([]);
   const platformPlaylists = ref<Record<Platform, PlaylistSummary[]>>({ netease: [], qq: [] });
   const platformLoading = ref<Partial<Record<Platform, boolean>>>({});
   const importing = ref('');
@@ -42,32 +40,9 @@ export const useLibraryStore = defineStore('library', () => {
     return credentials.value.find((item) => item.platform === platform) ?? null;
   }
 
-  /** 服务器上有凭据，或本机保险库里有凭据。 */
+  /** 服务器上有凭据即视为已绑定。 */
   function isBound(platform: Platform): boolean {
-    return Boolean(credentialFor(platform)) || localBound.value.includes(platform);
-  }
-
-  /** 只有本机凭据、服务器没有 —— 界面据此标「仅本机」。 */
-  function isLocalOnly(platform: Platform): boolean {
-    return !credentialFor(platform) && localBound.value.includes(platform);
-  }
-
-  async function loadLocalBound(): Promise<void> {
-    try {
-      localBound.value = (await window.sakura.platformCredentials.list()).platforms;
-    } catch {
-      localBound.value = [];
-    }
-  }
-
-  async function saveLocalCredential(platform: Platform, cookie: string): Promise<void> {
-    const state = await window.sakura.platformCredentials.save({ platform, cookie });
-    localBound.value = state.platforms;
-  }
-
-  async function clearLocalCredential(platform: Platform): Promise<void> {
-    const state = await window.sakura.platformCredentials.clear(platform);
-    localBound.value = state.platforms;
+    return Boolean(credentialFor(platform));
   }
 
   async function loadPlaylists(): Promise<void> {
@@ -97,7 +72,6 @@ export const useLibraryStore = defineStore('library', () => {
         loadFavorites(),
         loadHistory(),
         loadCredentials(),
-        loadLocalBound(),
       ]);
     } catch (caught) {
       error.value = caught instanceof Error ? caught.message : '读取音乐库失败';
@@ -200,16 +174,11 @@ export const useLibraryStore = defineStore('library', () => {
   }
 
   async function refreshCredential(platform: Platform): Promise<void> {
-    const result = await credentialApi.refresh(platform);
-    // 「仅本机」模式下 QQ 会换出一份新 cookie，得写回主进程，否则下次还用旧的。
-    if (result.mode === 'local' && result.credential?.cookie) {
-      await saveLocalCredential(platform, result.credential.cookie);
-    }
+    await credentialApi.refresh(platform);
     await loadCredentials();
   }
 
   async function unbind(platform: Platform): Promise<void> {
-    await clearLocalCredential(platform);
     if (credentialFor(platform)) await credentialApi.unbind(platform);
     await loadCredentials();
     platformPlaylists.value = { ...platformPlaylists.value, [platform]: [] };
@@ -221,7 +190,6 @@ export const useLibraryStore = defineStore('library', () => {
     favoriteKeys,
     history,
     credentials,
-    localBound,
     platformPlaylists,
     platformLoading,
     importing,
@@ -231,10 +199,6 @@ export const useLibraryStore = defineStore('library', () => {
     isFavorite,
     credentialFor,
     isBound,
-    isLocalOnly,
-    loadLocalBound,
-    saveLocalCredential,
-    clearLocalCredential,
     loadPlaylists,
     loadFavorites,
     loadHistory,

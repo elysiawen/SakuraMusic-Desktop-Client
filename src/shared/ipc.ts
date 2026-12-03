@@ -192,21 +192,6 @@ export interface TaskbarPreviewApi {
   ack: (line: string) => void;
 }
 
-/** 「仅本机」平台凭据：由主进程加密保存，并在转发网关请求时注入。 */
-export type PlatformKey = 'netease' | 'qq';
-
-export interface PlatformCredentialState {
-  /** 本机存着凭据的平台；空数组表示都用服务器上的。 */
-  platforms: PlatformKey[];
-}
-
-export interface PlatformCredentialApi {
-  list: () => Promise<PlatformCredentialState>;
-  save: (input: { platform: PlatformKey; cookie: string }) => Promise<PlatformCredentialState>;
-  clear: (platform: PlatformKey) => Promise<PlatformCredentialState>;
-  clearAll: () => Promise<PlatformCredentialState>;
-}
-
 export interface WindowControlsApi {
   minimize: () => Promise<void>;
   toggleMaximize: () => Promise<boolean>;
@@ -302,7 +287,6 @@ export interface DesktopApi {
   getAppInfo: () => Promise<AppInfo>;
   openExternal: (url: string) => Promise<void>;
   showItemInFolder: (path: string) => Promise<void>;
-  platformCredentials: PlatformCredentialApi;
   windowControls: WindowControlsApi;
   cache: CacheApi;
   lyric: LyricApi;

@@ -15,8 +15,8 @@ import type {
 /**
  * 平台凭据与扫码绑定。
  *
- * 绑定分三步：`start` 拿二维码 → 轮询 `poll` 等扫码 → `commit` 选存储位置。
- * 「仅本机」模式的凭据留在主进程，服务器上不留痕。
+ * 绑定分三步：`start` 拿二维码 → 轮询 `poll` 等扫码 → `commit` 存到服务器。
+ * 凭据只加密保存在服务端，客户端不落盘。
  */
 export const credentialApi = {
   listServer: () => apiRequest<{ items: ServerCredential[] }>('/api/credentials'),
@@ -39,10 +39,10 @@ export const credentialApi = {
       query: { loginType, identifier },
     }),
 
-  commitBind: (ticket: string, mode: 'server' | 'local') =>
+  commitBind: (ticket: string) =>
     apiRequest<BindCommitResult>('/api/bind/commit', {
       method: 'POST',
-      body: { ticket, mode },
+      body: { ticket },
     }),
 
   unbind: (platform: Platform) =>
@@ -50,10 +50,8 @@ export const credentialApi = {
 
   refresh: (platform: Platform) =>
     apiRequest<{
-      mode: 'server' | 'local';
       valid: boolean;
       profile?: { nickname: string; avatar?: string };
-      credential?: { cookie: string; raw?: Record<string, unknown> };
       message?: string;
     }>(`/api/credentials/${platform}/refresh`, { method: 'POST' }),
 

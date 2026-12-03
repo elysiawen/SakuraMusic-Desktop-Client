@@ -13,7 +13,7 @@ Sakura Music 的桌面客户端 —— Windows / macOS / Linux。
 **基础设施**
 - Electron 三进程架构：主进程 + preload + 渲染进程
 - 本地 BFF（只绑定 `127.0.0.1`）：`/api` 反向代理、SSE 透传、支持 HTTP Range 的媒体流；页面本身在 dev / release 下都由 `sakura://app` 自定义协议提供
-- 会话 Cookie 与「仅本机」平台凭据由 `safeStorage` 加密后存入本地 SQLite 数据库，渲染进程永远拿不到凭据
+- 会话 Cookie 由 `safeStorage` 加密后存入本地 SQLite 数据库；第三方平台凭据只加密保存在服务端，渲染进程永远拿不到凭据
 - 首次启动的服务器配置、自签名证书检测与 SHA-256 指纹展示
 - 登录 / 注册 / 退出、会话持久化、401 自动跳转登录页
 - 无边框自定义标题栏（拖动区与窗口按钮）；登录页和服务器配置页复用同一条标题栏
@@ -70,7 +70,7 @@ Sakura Music 的桌面客户端 —— Windows / macOS / Linux。
 
 | 表 | 内容 |
 | --- | --- |
-| `kv` | 桌面配置（服务器地址、缓存额度、设备标识、窗口尺寸 / 位置 / 最大化状态）、会话令牌、以及「仅本机」平台凭据；凭据值仍由 `safeStorage` 加密。 |
+| `kv` | 桌面配置（服务器地址、缓存额度、设备标识、窗口尺寸 / 位置 / 最大化状态）、会话令牌；令牌值由 `safeStorage` 加密。 |
 | `offline_items` | 下载索引：平台 / 曲目 ID、音质、大小与相对文件名。 |
 | `response_cache` | 带 TTL 的歌曲详情 JSON 响应，供断网回退。 |
 | `media_cache` | 仅音频 / 封面元数据：完整长度、MIME、字节数、最近访问时间。 |
@@ -126,7 +126,7 @@ python scripts/make-icon.py     # 需要 Pillow 与 NumPy
 - 会话 Cookie 由 `safeStorage` 加密后存入主进程的 SQLite 数据库；`Set-Cookie` 响应头永远不会转发给渲染进程
 - CSP 以 meta 标签写在 `index.html` 里（dev / release 同一份文件）：脚本限制为同源，音频限制为同源 + blob
 - 自签名证书按服务器显式启用；从不全局关闭 TLS 校验
-- 「仅本机」第三方平台凭据同样加密存库，由主进程按请求注入；渲染进程拿不到原始 cookie
+- 第三方平台凭据只加密保存在服务端，桌面端不落盘；渲染进程拿不到原始 cookie
 
 ## 冒烟测试
 
@@ -153,7 +153,6 @@ node scripts/cdp-flow.mjs
 - 任务栏缩略图预览仅支持 Windows（Win10 / Win11），且依赖 DWM
 - 没有自动更新 —— 用户需手动安装新版本
 - 未做代码签名：Windows SmartScreen 会提示警告，macOS 需要右键 → 打开
-- 「仅本机」平台凭据只保存在这台设备上，不会在多设备间同步
 - 网关协议规范维护在网关仓库中；本仓库只包含客户端实现
 - M6 的打磨与发布工作仍在进行中
 

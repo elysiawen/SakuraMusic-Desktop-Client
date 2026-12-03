@@ -103,7 +103,7 @@ const inviteCodes = ref<Record<string, string>>({});
 function vipShareErrorMessage(error: unknown): string {
   if (error instanceof ApiError) {
     const messages: Record<string, string> = {
-      credential_not_on_server: '需要把这个平台的凭据保存在服务器上才能生成分享码',
+      credential_not_on_server: '需要先在账户中心绑定这个平台的账号，才能生成分享码',
       vip_share_exists: '这个平台已经借用了别人的会员，先在「我正在借用」里停用再领取',
       vip_share_self: '不能领取自己生成的分享码',
       vip_share_invite_expired: '分享码已过期，请让好友重新生成',
@@ -135,7 +135,7 @@ async function loadVipShares(): Promise<void> {
   }
 }
 
-/** 只有凭据「服务器保存」的平台才能生成分享码——「仅本机」的 cookie 不出这台设备。 */
+/** 只有凭据保存在服务器上的平台才能生成分享码。 */
 function canCreateInvite(platform: Platform): boolean {
   return Boolean(library.credentialFor(platform));
 }
@@ -243,7 +243,7 @@ onMounted(async () => {
   resetProfileDraft();
   void loadTogether();
   void loadVipShares();
-  await Promise.all([library.loadCredentials(), library.loadLocalBound()]).catch(() => undefined);
+  await library.loadCredentials().catch(() => undefined);
 });
 
 async function saveProfile(): Promise<void> {
@@ -319,12 +319,12 @@ async function unbind(platform: Platform): Promise<void> {
   }
 }
 
-async function onBound(mode: 'server' | 'local'): Promise<void> {
+async function onBound(): Promise<void> {
   const platform = bindTarget.value;
   bindTarget.value = null;
   if (!platform) return;
-  await Promise.all([library.loadCredentials(), library.loadLocalBound()]).catch(() => undefined);
-  toast.success(`${platformName(platform)}已绑定（${mode === 'server' ? '服务器' : '仅本机'}）`);
+  await library.loadCredentials().catch(() => undefined);
+  toast.success(`${platformName(platform)}已绑定`);
 }
 
 async function logout(): Promise<void> {
@@ -417,7 +417,7 @@ async function logout(): Promise<void> {
           <span class="section-icon"><AppIcon name="link" :size="14" /></span>
           <div>
             <h2>第三方音乐账号</h2>
-            <p>扫码后选择凭据保存在服务器还是仅本机；仅本机的凭据不会离开这台设备。</p>
+            <p>扫码后凭据会加密保存在服务器上，换设备也能直接使用。</p>
           </div>
         </div>
         <span class="faint">已绑定 {{ boundCount }} / {{ PLATFORMS.length }}</span>
@@ -436,8 +436,7 @@ async function logout(): Promise<void> {
 
           <div class="row-copy">
             <strong>{{ platformName(platform) }}</strong>
-            <small v-if="library.isLocalOnly(platform)">已绑定 · 仅本机凭据</small>
-            <small v-else-if="credentialOf(platform)">
+            <small v-if="credentialOf(platform)">
               {{ credentialOf(platform)?.profile?.nickname || '已绑定' }}
               <template v-if="credentialOf(platform)?.profile?.vip"> · 会员</template>
             </small>
@@ -495,9 +494,6 @@ async function logout(): Promise<void> {
             <div class="row-copy">
               <strong>{{ platformName(platform) }}</strong>
               <small v-if="canCreateInvite(platform)">凭据保存在服务器上，可生成一次性分享码</small>
-              <small v-else-if="library.isLocalOnly(platform)">
-                凭据仅保存在本机，无法共享（需要服务器保存）
-              </small>
               <small v-else>未绑定该平台账号，无法共享</small>
             </div>
             <button

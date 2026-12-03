@@ -7,19 +7,11 @@ import type {
   DesktopConfigPatch,
   DesktopLyricState,
   NowPlayingCommand,
-  PlatformCredentialState,
-  PlatformKey,
   SaveServerInput,
   ServerProbeResult,
   TaskbarPreviewImage,
 } from '@shared/ipc';
 import { clearSessionCookie } from './auth/cookieVault';
-import {
-  clearAllPlatformCredentials,
-  clearPlatformCredential,
-  listLocalPlatforms,
-  savePlatformCredential,
-} from './auth/platformVault';
 import { clearCache, getCacheStats, trimCache } from './cache/index';
 import { queryAudioCacheState } from './cache/audio';
 import { clearServer, getConfig, saveConfig, saveServer } from './config/store';
@@ -57,10 +49,9 @@ export function registerIpc(context: IpcContext): void {
         baseUrl: normalizeBaseUrl(input?.baseUrl ?? ''),
         allowInvalidCert: input?.allowInvalidCert === true,
       });
-      // 换了服务器就等于换了账号体系：旧会话令牌与本机平台凭据都不能带过去。
+      // 换了服务器就等于换了账号体系：旧会话令牌不能带过去。
       if (next.baseUrl !== previous.baseUrl) {
         clearSessionCookie();
-        clearAllPlatformCredentials();
       }
       return next;
     },
@@ -195,33 +186,7 @@ export function registerIpc(context: IpcContext): void {
 
   ipcMain.handle('auth:clear-session', (): { ok: boolean } => {
     clearSessionCookie();
-    // 退出登录时一并清掉「仅本机」的平台凭据，避免下一个登录的账号继承它。
-    clearAllPlatformCredentials();
     return { ok: true };
-  });
-
-  const credentialState = (): PlatformCredentialState => ({ platforms: listLocalPlatforms() });
-
-  ipcMain.handle('platform-cred:list', credentialState);
-
-  ipcMain.handle(
-    'platform-cred:save',
-    (_event, input: { platform?: string; cookie?: string }): PlatformCredentialState => {
-      if (input?.platform === 'netease' || input?.platform === 'qq') {
-        savePlatformCredential(input.platform, String(input.cookie ?? ''));
-      }
-      return credentialState();
-    },
-  );
-
-  ipcMain.handle('platform-cred:clear', (_event, platform: PlatformKey): PlatformCredentialState => {
-    if (platform === 'netease' || platform === 'qq') clearPlatformCredential(platform);
-    return credentialState();
-  });
-
-  ipcMain.handle('platform-cred:clear-all', (): PlatformCredentialState => {
-    clearAllPlatformCredentials();
-    return credentialState();
   });
 
   ipcMain.handle('app:info', (): AppInfo => {
