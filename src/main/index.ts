@@ -14,7 +14,14 @@ import { installMenu } from './menu';
 import { registerIpc } from './ipc';
 import { closeNowPlayingWindow, initNowPlayingWindow } from './nowPlayingWindow';
 import { registerAppProtocol, registerAppScheme } from './protocol';
-import { hideTrayMenu, initTrayMenu, isTrayMenuOpen, setTrayMenuConfig, showTrayMenu } from './trayMenu';
+import {
+  destroyTrayMenu,
+  hideTrayMenu,
+  initTrayMenu,
+  isTrayMenuOpen,
+  setTrayMenuConfig,
+  showTrayMenu,
+} from './trayMenu';
 import { createMainWindow } from './windows/main';
 import {
   disposeTaskbarPreview,
@@ -48,7 +55,9 @@ if (!hasLock) {
   };
 
   app.on('second-instance', () => {
-    showMainWindow();
+    // 主窗口可能已被关闭（比如之前退出流程中断），此时只 show 是没用的。
+    if (mainWindow && !mainWindow.isDestroyed()) showMainWindow();
+    else openMainWindow();
   });
 
   /** 配置变了之后的统一收尾：同步歌词窗口、刷新任务栏预览、广播给所有窗口。 */
@@ -180,6 +189,9 @@ if (!hasLock) {
   app.on('before-quit', () => {
     if (quitting) return;
     quitting = true;
+    // 托盘菜单窗口是 closable: false，会和 app.quit() 的关闭请求打架，
+    // 必须显式销毁，否则进程退不掉、托盘图标一直留着。
+    destroyTrayMenu();
     // 先停本地服务再收数据库，避免退出途中的请求打到已关闭的连接。
     if (bff) void bff.close().finally(closeDatabase);
     else closeDatabase();

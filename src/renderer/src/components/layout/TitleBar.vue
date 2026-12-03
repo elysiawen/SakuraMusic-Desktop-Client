@@ -24,6 +24,54 @@ const router = useRouter();
 
 const keyword = ref('');
 const searchInput = ref<HTMLInputElement | null>(null);
+const searchForm = ref<HTMLFormElement | null>(null);
+
+/** 搜索历史：本地持久化，点击搜索框时展开。 */
+const HISTORY_KEY = 'sakura.desktop.searchHistory';
+const HISTORY_LIMIT = 10;
+
+function loadHistory(): string[] {
+  try {
+    const raw = localStorage.getItem(HISTORY_KEY);
+    const list: unknown = raw ? JSON.parse(raw) : [];
+    if (!Array.isArray(list)) return [];
+    return list
+      .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+      .slice(0, HISTORY_LIMIT);
+  } catch {
+    return [];
+  }
+}
+
+const history = ref<string[]>(loadHistory());
+const historyOpen = ref(false);
+
+function saveHistory(next: string[]): void {
+  history.value = next;
+  try {
+    localStorage.setItem(HISTORY_KEY, JSON.stringify(next));
+  } catch {
+    // 隐私模式等场景写不进去，保留内存里的结果即可。
+  }
+}
+
+/** 记录一次搜索：去重后放到最前，最多保留 10 条。 */
+function rememberSearch(value: string): void {
+  const next = [value, ...history.value.filter((item) => item !== value)].slice(0, HISTORY_LIMIT);
+  saveHistory(next);
+}
+
+/** 点历史词：填回输入框并直接搜索。 */
+function useHistory(value: string): void {
+  keyword.value = value;
+  historyOpen.value = false;
+  void submitSearch();
+}
+
+function clearHistory(): void {
+  saveHistory([]);
+  historyOpen.value = false;
+}
 
 /** Ctrl+F / Ctrl+K 以及搜索页里都在找这个输入框，页面内不再单独放一个。 */
 function focusSearchInput(): void {
@@ -53,6 +101,9 @@ async function submitSearch(): Promise<void> {
   const value = keyword.value.trim();
   if (!value) return;
 
+  rememberSearch(value);
+  historyOpen.value = false;
+
   const send = (): void => {
     window.dispatchEvent(new CustomEvent('sakura:search', { detail: { keyword: value } }));
   };
@@ -78,8 +129,8 @@ const paletteOpen = ref(false);
 const paletteWrap = ref<HTMLElement | null>(null);
 let unsubscribeMaximized: (() => void) | null = null;
 
-// 面板开着时标题栏不能当拖动区使，否则点它收不掉面板。
-usePopoverDragGuard(() => paletteOpen.value);
+// 面板 / 搜索历史开着时标题栏不能当拖动区使，否则点它收不掉浮层。
+usePopoverDragGuard(() => paletteOpen.value || historyOpen.value);
 
 const modes: Array<{ value: ThemeMode; label: string; icon: string }> = [
   { value: 'system', label: '跟随系统', icon: 'monitor' },
@@ -88,10 +139,13 @@ const modes: Array<{ value: ThemeMode; label: string; icon: string }> = [
 ];
 
 function onDocumentPointerDown(event: PointerEvent): void {
-  if (!paletteOpen.value) return;
   const target = event.target as Node | null;
-  if (target && paletteWrap.value?.contains(target)) return;
-  paletteOpen.value = false;
+  if (paletteOpen.value && !(target && paletteWrap.value?.contains(target))) {
+    paletteOpen.value = false;
+  }
+  if (historyOpen.value && !(target && searchForm.value?.contains(target))) {
+    historyOpen.value = false;
+  }
 }
 
 function minimize(): void {
@@ -133,7 +187,7 @@ onBeforeUnmount(() => {
         <AppIcon name="chevron-left" :size="17" />
       </button>
 
-      <form class="search-box" @submit.prevent="submitSearch">
+      <form ref="searchForm" class="search-box" @submit.prevent="submitSearch">
         <AppIcon name="search" :size="15" />
         <input
           ref="searchInput"
@@ -142,6 +196,9 @@ onBeforeUnmount(() => {
           placeholder="搜索歌曲、歌手、专辑或歌单"
           spellcheck="false"
           aria-label="搜索"
+          @focus="historyOpen = true"
+          @click="historyOpen = true"
+          @keydown.esc="historyOpen = false"
         />
         <button
           v-if="keyword"
@@ -153,6 +210,31 @@ onBeforeUnmount(() => {
         >
           <AppIcon name="close" :size="12" />
         </button>
+
+        <!-- 点搜索框展开最近搜过的词，点击直接重搜。 -->
+        <div
+          v-if="historyOpen && history.length"
+          class="search-history popover"
+          @pointerdown.stop
+        >
+          <div class="search-history-head">
+            <span>搜索历史</span>
+            <button type="button" class="search-history-clear" @click="clearHistory">
+              清空
+            </button>
+          </div>
+          <button
+            v-for="item in history"
+            :key="item"
+            type="button"
+            class="search-history-item"
+            :title="item"
+            @click="useHistory(item)"
+          >
+            <AppIcon name="search" :size="13" />
+            <span>{{ item }}</span>
+          </button>
+        </div>
       </form>
 
       <!-- 主页推荐刷新：只在主页出现，点一下换一批推荐。 -->
@@ -323,6 +405,7 @@ onBeforeUnmount(() => {
 
 /* 网易云那种搜索框：圆角矩形（不是胶囊），默认淡底、聚焦才浮出边线。 */
 .search-box {
+  position: relative;
   display: flex;
   height: 36px;
   flex: 1;
@@ -376,6 +459,68 @@ onBeforeUnmount(() => {
 
 .search-clear:hover {
   background: var(--surface-active);
+  color: var(--text);
+}
+
+/* ---------------- 搜索历史 ---------------- */
+
+/* 贴住搜索框下沿的浮层；底色/描边/阴影复用全局 .popover。 */
+.search-history {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  left: 0;
+  z-index: var(--z-overlay);
+  display: flex;
+  flex-direction: column;
+  max-height: 320px;
+  overflow-y: auto;
+  padding: 6px;
+  animation: fade-up var(--dur) var(--ease);
+}
+
+.search-history-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 6px 6px;
+  color: var(--text-faint);
+  font-size: 11px;
+  font-weight: 650;
+}
+
+.search-history-clear {
+  color: var(--text-faint);
+  font-size: 11px;
+}
+
+.search-history-clear:hover {
+  color: var(--accent);
+}
+
+.search-history-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  padding: 0 8px;
+  border-radius: var(--radius-xs);
+  color: var(--text-muted);
+  font-size: 12px;
+  text-align: left;
+  transition:
+    background var(--dur-fast) var(--ease),
+    color var(--dur-fast) var(--ease);
+}
+
+.search-history-item span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.search-history-item:hover {
+  background: var(--surface-hover);
   color: var(--text);
 }
 

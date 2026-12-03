@@ -265,7 +265,12 @@ export const useRoomStore = defineStore('room', () => {
     }
     void (async () => {
       try {
-        await player.playQueue(saved.queue, Math.max(0, Math.min(saved.index, saved.queue.length - 1)));
+        await player.playQueue(
+          saved.queue,
+          Math.max(0, Math.min(saved.index, saved.queue.length - 1)),
+          // 恢复来源歌单：否则退出房间后侧栏的「正在播放」标记会丢。
+          saved.sourcePlaylistId ?? undefined,
+        );
         player.seek(saved.position);
         if (!saved.playing) player.pause();
       } catch {

@@ -123,6 +123,9 @@ function startHoverWatch(win: BrowserWindow): void {
     if (locked) setPassthrough(win, !overUnlock);
     if (inside === hovered) return;
     hovered = inside;
+    // 光标离开就清掉解锁按钮矩形：渲染端若没来得及上报 null（崩溃/重载），
+    // 也不会留下一块「锁定时不可穿透」的僵尸区域。
+    if (!inside) unlockArea = null;
     win.webContents.send('lyric:hover', inside);
   }, 80);
 }

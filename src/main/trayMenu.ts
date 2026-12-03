@@ -246,6 +246,21 @@ export function hideTrayMenu(): void {
   win.blur();
 }
 
+/**
+ * 退出流程里强制销毁菜单窗口。
+ *
+ * 窗口为了防误关设了 `closable: false`，Windows 上 app.quit() 发出的关闭请求
+ * 也会被它吞掉，导致「点退出后托盘还在、进程不退出」。destroy() 不经过
+ * WM_CLOSE，可以确保退出时一定被回收。
+ */
+export function destroyTrayMenu(): void {
+  pendingShow = false;
+  menuShown = false;
+  anchorPoint = null;
+  if (menuWindow && !menuWindow.isDestroyed()) menuWindow.destroy();
+  menuWindow = null;
+}
+
 /** 绑定托盘实例（动作分发在 ipc 层，这里不需要）。 */
 export function initTrayMenu(target: Tray): void {
   tray = target;

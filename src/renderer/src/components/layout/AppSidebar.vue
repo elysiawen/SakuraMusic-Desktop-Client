@@ -659,7 +659,7 @@ function isActiveShortcut(tab: LibraryTab): boolean {
 
 /* 暂停时停在固定高度，暗示「已暂停」而非静默消失。 */
 .now-playing-badge.paused i {
-  animation-play-state: paused;
+  animation: none;
   height: 7px;
 }
 
