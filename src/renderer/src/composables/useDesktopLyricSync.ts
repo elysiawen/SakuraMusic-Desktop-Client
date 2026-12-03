@@ -1,7 +1,8 @@
 import { watch } from 'vue';
 import type { DesktopLyricState } from '@shared/ipc';
 import { usePlayerStore } from '@/stores/player';
-import { activeLineIndex, parseLyric, type LyricLine } from '@/utils/lyric';
+import { useThemeStore } from '@/stores/theme';
+import { activeLineIndex, parseLyricResult, type LyricLine } from '@/utils/lyric';
 
 /**
  * 主窗口 → 桌面歌词窗口的播放状态同步。
@@ -12,6 +13,7 @@ import { activeLineIndex, parseLyric, type LyricLine } from '@/utils/lyric';
  */
 export function useDesktopLyricSync(): void {
   const player = usePlayerStore();
+  const theme = useThemeStore();
 
   let lines: LyricLine[] = [];
   let lastIndex = -2;
@@ -27,6 +29,8 @@ export function useDesktopLyricSync(): void {
       playing: player.playing,
       position: player.currentTime,
       sentAt: Date.now(),
+      // 歌词窗口是独立渲染进程，拿不到主题 store，只能把主色一起推过去。
+      themeColor: theme.paletteInfo.accent,
       lines,
     };
     window.sakura.lyric.pushState(snapshot);
@@ -47,7 +51,8 @@ export function useDesktopLyricSync(): void {
   watch(
     () => player.lyric,
     (lyric) => {
-      lines = parseLyric(lyric.lrc, lyric.trans, lyric.roma);
+      // 带上逐字时间轴（上游有 YRC/QRC 时），桌面歌词才能逐字点亮。
+      lines = parseLyricResult(lyric).lines;
       push();
     },
   );
@@ -69,4 +74,13 @@ export function useDesktopLyricSync(): void {
       if (index !== lastIndex || drift > 1.5 || stale) push();
     },
   );
+
+  // 切换主题配色时，「跟随主题」的歌词要立刻换色。
+  watch(
+    () => theme.paletteInfo.accent,
+    () => push(),
+  );
+
+  // 启动时先推一帧空快照，歌词窗口在播放前也能拿到主题主色。
+  push();
 }

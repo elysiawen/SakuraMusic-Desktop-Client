@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import {
   CACHE_KIND_HINT,
   CACHE_KIND_LABEL,
@@ -25,6 +25,7 @@ import { useAuthStore } from '@/stores/auth';
 import { useOfflineStore, type DownloadQuality } from '@/stores/offline';
 import { PLAY_QUALITIES, usePlayerStore, type RouteMode } from '@/stores/player';
 import { usePreferencesStore } from '@/stores/preferences';
+import { PALETTES, useThemeStore } from '@/stores/theme';
 import { useUiStore } from '@/stores/ui';
 import { formatBytes, platformName } from '@/utils/format';
 
@@ -32,6 +33,7 @@ const auth = useAuthStore();
 const player = usePlayerStore();
 const offline = useOfflineStore();
 const preferences = usePreferencesStore();
+const theme = useThemeStore();
 const ui = useUiStore();
 const toast = useToast();
 
@@ -77,36 +79,52 @@ const META_TTL_OPTIONS = [
   { value: -1, label: '永久' },
 ];
 
-const LYRIC_FONT_OPTIONS = [
-  { value: 24, label: '小' },
-  { value: 32, label: '标准' },
-  { value: 42, label: '大' },
-];
-
-const LYRIC_COLOR_OPTIONS = [
-  { value: '#ffffff', label: '白' },
-  { value: '#ff8fab', label: '樱粉' },
-  { value: '#8be9fd', label: '青' },
-  { value: '#ffd166', label: '暖黄' },
-];
+/** 歌词颜色预设直接用主题的六套主色，和标题栏配色一一对应。 */
+const LYRIC_COLOR_OPTIONS = PALETTES.map((item) => ({ value: item.accent, label: item.name }));
 
 const config = ref<DesktopConfig | null>(null);
 const appInfo = ref<AppInfo | null>(null);
 const deviceDraft = ref('');
 const saving = ref(false);
+/** 歌词字号 / 透明度的拖动预览：拖动时不写盘，松手后再提交。 */
+const lyricFontDraft = ref<number | null>(null);
+const lyricOpacityDraft = ref<number | null>(null);
+const lyricFont = computed(() => lyricFontDraft.value ?? config.value?.lyricFontSize ?? 32);
+const lyricOpacity = computed(() => lyricOpacityDraft.value ?? config.value?.lyricOpacity ?? 1);
 const cacheStats = ref<CacheStats | null>(null);
 const cacheBusy = ref(false);
 /** 缓存清理确认弹窗：打开时记住要清哪一类（undefined = 全部）。 */
 const clearConfirmOpen = ref(false);
 const clearConfirmKind = ref<CacheKind | undefined>(undefined);
+/** 自定义颜色弹层：输入框里是待提交的色值。 */
+const colorPanelOpen = ref(false);
+const colorWrap = ref<HTMLElement | null>(null);
+const hexDraft = ref('');
+const currentColor = computed(() =>
+  // 跟随主题时展示实际的渲染颜色，打开取色器不会悄悄把颜色固定成旧值。
+  config.value?.lyricFollowTheme === true
+    ? theme.paletteInfo.accent
+    : (config.value?.lyricColor ?? '#ffffff'),
+);
+const isCustomColor = computed(
+  () =>
+    config.value?.lyricFollowTheme !== true &&
+    !LYRIC_COLOR_OPTIONS.some((option) => option.value === currentColor.value),
+);
+const hexColor = computed(() => `#${hexDraft.value.trim().replace(/^#/, '')}`);
+const hexValid = computed(() => /^#[0-9a-f]{6}$/i.test(hexColor.value));
 // 托盘菜单、歌词窗口按钮也会改配置：订阅广播，三处状态保持一致。
 const offPrefs = window.sakura.lyric.onPrefs((value) => {
   config.value = value;
 });
 
-onBeforeUnmount(() => offPrefs());
+onBeforeUnmount(() => {
+  offPrefs();
+  document.removeEventListener('mousedown', closeColorPanelOutside);
+});
 
 onMounted(async () => {
+  document.addEventListener('mousedown', closeColorPanelOutside);
   try {
     config.value = await window.sakura.getConfig();
     deviceDraft.value = config.value.deviceName;
@@ -239,14 +257,65 @@ function toggleLyricTrans(next: boolean): void {
   void patchConfig({ lyricShowTrans: next }, next ? '显示歌词翻译' : '隐藏歌词翻译');
 }
 
-function pickLyricFontSize(value: number, label: string): void {
-  if (config.value?.lyricFontSize === value) return;
-  void patchConfig({ lyricFontSize: value }, `歌词字号：${label}`);
+function pickLyricColor(value: string, label: string): void {
+  // 手动选色即视为不再跟随主题。
+  if (config.value?.lyricColor === value && config.value?.lyricFollowTheme !== true) return;
+  void patchConfig({ lyricColor: value, lyricFollowTheme: false }, `歌词颜色：${label}`);
 }
 
-function pickLyricColor(value: string, label: string): void {
-  if (config.value?.lyricColor === value) return;
-  void patchConfig({ lyricColor: value }, `歌词颜色：${label}`);
+function pickFollowTheme(): void {
+  if (config.value?.lyricFollowTheme === true) return;
+  colorPanelOpen.value = false;
+  void patchConfig({ lyricFollowTheme: true }, '歌词颜色：跟随主题');
+}
+
+function toggleColorPanel(): void {
+  colorPanelOpen.value = !colorPanelOpen.value;
+  if (colorPanelOpen.value) hexDraft.value = currentColor.value;
+}
+
+/** 点弹层外面收起，避免面板一直挂在设置页上。 */
+function closeColorPanelOutside(event: MouseEvent): void {
+  if (!colorPanelOpen.value) return;
+  const target = event.target as Node | null;
+  if (target && colorWrap.value?.contains(target)) return;
+  colorPanelOpen.value = false;
+}
+
+function applyHex(): void {
+  if (!hexValid.value) return;
+  const value = hexColor.value.toLowerCase();
+  colorPanelOpen.value = false;
+  pickLyricColor(value, value);
+}
+
+/** 系统取色器确认后直接生效，输入框同步成新色值。 */
+function onNativeColorChange(event: Event): void {
+  const value = (event.target as HTMLInputElement).value;
+  hexDraft.value = value;
+  pickLyricColor(value, value);
+}
+
+function onLyricFontInput(event: Event): void {
+  lyricFontDraft.value = (event.target as HTMLInputElement).valueAsNumber;
+}
+
+async function commitLyricFont(event: Event): Promise<void> {
+  const value = (event.target as HTMLInputElement).valueAsNumber;
+  lyricFontDraft.value = value;
+  await patchConfig({ lyricFontSize: value }, `歌词字号：${value}px`);
+  lyricFontDraft.value = null;
+}
+
+function onLyricOpacityInput(event: Event): void {
+  lyricOpacityDraft.value = (event.target as HTMLInputElement).valueAsNumber / 100;
+}
+
+async function commitLyricOpacity(event: Event): Promise<void> {
+  const value = (event.target as HTMLInputElement).valueAsNumber / 100;
+  lyricOpacityDraft.value = value;
+  await patchConfig({ lyricOpacity: value }, `歌词透明度：${Math.round(value * 100)}%`);
+  lyricOpacityDraft.value = null;
 }
 
 function pickQuality(quality: Quality): void {
@@ -673,36 +742,121 @@ function supportedCapabilities(platform: Platform): Capability[] {
           <div class="row stack">
             <div class="row-copy">
               <strong>歌词字号</strong>
+              <small>16–50px；桌面歌词的悬停工具条里也能直接调整</small>
             </div>
-            <div class="options">
-              <button
-                v-for="option in LYRIC_FONT_OPTIONS"
-                :key="option.value"
-                type="button"
-                class="option"
-                :class="{ active: (config?.lyricFontSize ?? 24) === option.value }"
-                @click="pickLyricFontSize(option.value, option.label)"
-              >
-                {{ option.label }}
-              </button>
+            <div class="range-row">
+              <input
+                class="range"
+                type="range"
+                min="16"
+                max="50"
+                step="2"
+                :value="lyricFont"
+                :disabled="saving"
+                @input="onLyricFontInput"
+                @change="commitLyricFont"
+              />
+              <span class="range-value">{{ lyricFont }}px</span>
+            </div>
+          </div>
+
+          <div class="row stack">
+            <div class="row-copy">
+              <strong>歌词透明度</strong>
+              <small>20%–100%，只影响歌词文字，不影响桌面上的其它内容</small>
+            </div>
+            <div class="range-row">
+              <input
+                class="range"
+                type="range"
+                min="20"
+                max="100"
+                step="5"
+                :value="Math.round(lyricOpacity * 100)"
+                :disabled="saving"
+                @input="onLyricOpacityInput"
+                @change="commitLyricOpacity"
+              />
+              <span class="range-value">{{ Math.round(lyricOpacity * 100) }}%</span>
             </div>
           </div>
 
           <div class="row stack">
             <div class="row-copy">
               <strong>歌词颜色</strong>
+              <small>预设与标题栏配色一致；跟随主题会随配色切换</small>
             </div>
             <div class="options">
+              <button
+                type="button"
+                class="option"
+                :class="{ active: config?.lyricFollowTheme === true }"
+                @click="pickFollowTheme"
+              >
+                跟随主题
+              </button>
               <button
                 v-for="option in LYRIC_COLOR_OPTIONS"
                 :key="option.value"
                 type="button"
                 class="option"
-                :class="{ active: (config?.lyricColor ?? '#ffffff') === option.value }"
+                :class="{
+                  active:
+                    config?.lyricFollowTheme !== true &&
+                    (config?.lyricColor ?? '#ffffff') === option.value,
+                }"
                 @click="pickLyricColor(option.value, option.label)"
               >
                 {{ option.label }}
               </button>
+              <div ref="colorWrap" class="color-custom-wrap">
+                <button
+                  type="button"
+                  class="option color-custom-btn"
+                  :class="{ active: isCustomColor || colorPanelOpen }"
+                  title="自定义颜色"
+                  @click="toggleColorPanel"
+                >
+                  <span
+                    class="color-dot"
+                    :style="isCustomColor ? { background: currentColor } : undefined"
+                  />
+                  自定义
+                </button>
+
+                <div v-if="colorPanelOpen" class="color-panel">
+                  <label
+                    class="color-panel__swatch"
+                    :style="{ background: hexValid ? hexColor : currentColor }"
+                    title="打开系统取色器"
+                  >
+                    <input
+                      type="color"
+                      :value="hexValid ? hexColor : currentColor"
+                      @change="onNativeColorChange"
+                    />
+                  </label>
+                  <div class="color-panel__body">
+                    <input
+                      v-model="hexDraft"
+                      class="color-panel__hex"
+                      type="text"
+                      maxlength="7"
+                      placeholder="#rrggbb"
+                      spellcheck="false"
+                      @keydown.enter.prevent="applyHex"
+                    />
+                    <button
+                      type="button"
+                      class="mini color-panel__apply"
+                      :disabled="!hexValid"
+                      @click="applyHex"
+                    >
+                      应用
+                    </button>
+                  </div>
+                </div>
+              </div>
             </div>
           </div>
 
@@ -1187,6 +1341,33 @@ function supportedCapabilities(platform: Platform): Capability[] {
   gap: 5px;
 }
 
+.range-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.range {
+  flex: 1;
+  min-width: 0;
+  height: 4px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.range:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+
+.range-value {
+  min-width: 42px;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
 .option {
   height: 28px;
   padding: 0 12px;
@@ -1211,6 +1392,94 @@ function supportedCapabilities(platform: Platform): Capability[] {
   border-color: color-mix(in srgb, var(--accent) 40%, transparent);
   background: var(--accent-soft);
   color: var(--accent);
+}
+
+/* 自定义颜色：胶囊入口 + 内联取色弹层（系统取色器 + HEX 输入）。 */
+.color-custom-wrap {
+  position: relative;
+  display: inline-flex;
+}
+
+.color-custom-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.color-dot {
+  width: 12px;
+  height: 12px;
+  flex: none;
+  border-radius: 50%;
+  background: conic-gradient(#ff6b6b, #ffd166, #8bd17c, #8be9fd, #9aa8ff, #d5b8ff, #ff6b6b);
+}
+
+.color-panel {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  z-index: 30;
+  display: flex;
+  gap: 10px;
+  width: 234px;
+  padding: 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  background: var(--bg-elevated);
+  box-shadow: 0 14px 34px rgba(15, 23, 42, 0.18);
+}
+
+.color-panel__swatch {
+  position: relative;
+  width: 46px;
+  height: 46px;
+  flex: none;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  cursor: pointer;
+  overflow: hidden;
+}
+
+.color-panel__swatch input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  border: none;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.color-panel__body {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.color-panel__hex {
+  width: 100%;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-soft);
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  letter-spacing: 0.03em;
+}
+
+.color-panel__hex:focus {
+  outline: none;
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+}
+
+.color-panel__apply {
+  height: 28px;
+  align-self: flex-end;
 }
 
 /* ---------------- 输入与按钮 ---------------- */

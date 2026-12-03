@@ -169,7 +169,10 @@ function toRemoteTrack(track: UnifiedTrack): RemoteTrack {
       platform: source.platform,
       id: source.id,
       mid: source.mid,
+      numericId: source.numericId,
     })),
+    // 角标与借用策略都要靠它：跟随端不会再去补一次单曲详情。
+    vip: track.vip,
   };
 }
 
@@ -237,7 +240,10 @@ export const useDevicesStore = defineStore('devices', () => {
               platform: source.platform,
               id: source.id,
               mid: source.mid,
+              numericId: source.numericId,
             })),
+            // 与 Web / 安卓端一致：会员标记必须跟着广播走。
+            vip: track.vip,
           }
         : null,
       playing: player.playing,
@@ -650,6 +656,8 @@ export const useDevicesStore = defineStore('devices', () => {
    * 沿跟随链走到源头：目标自己也在跟别人时，本机该对的是链尾那台。
    *
    * 中间每一台都只是镜像，跟着它等于把它的残差再叠一层，源头换歌时还要多等一次转发。
+   * 成环时停在**最初请求的那台**：停在"环上的前一台"的话，下一个节拍会算出另一个答案，
+   * 目标会在环上来回跳，并持续触发上报。
    */
   function resolveFollowSource(id: string): string {
     const seen = new Set<string>([selfId.value, id]);
@@ -657,7 +665,8 @@ export const useDevicesStore = defineStore('devices', () => {
 
     for (;;) {
       const next = devices.value.find((item) => item.deviceId === current)?.state?.following;
-      if (!next || seen.has(next)) return current;
+      if (!next) return current;
+      if (seen.has(next)) return id;
       if (!devices.value.some((item) => item.deviceId === next)) return current;
       seen.add(next);
       current = next;
@@ -835,7 +844,9 @@ export const useDevicesStore = defineStore('devices', () => {
             platform: item.platform as Platform,
             id: item.id,
             mid: item.mid,
+            numericId: item.numericId,
           })),
+          vip: state.track.vip,
         });
         // 取流是异步的，await 期间目标已经往前走了一段：目标位置必须在取流完成后再算。
         const at = followPositionNow() ?? positionOf(leader);

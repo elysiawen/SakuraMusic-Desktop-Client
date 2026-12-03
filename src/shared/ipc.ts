@@ -14,6 +14,13 @@ export interface WindowBounds {
   height: number;
 }
 
+/**
+ * 桌面歌词的逐字显示模式：
+ * - `reveal`：没唱到的字完全透明，唱到才出现；
+ * - `dim`：整句先用半透明歌词色垫底，唱到的字点亮。
+ */
+export type LyricWordMode = 'reveal' | 'dim';
+
 export interface DesktopConfig {
   /** 网关根地址，形如 `http://127.0.0.1:8787`；首次启动为空。 */
   baseUrl: string;
@@ -41,8 +48,14 @@ export interface DesktopConfig {
   lyricLocked: boolean;
   /** 桌面歌词字号（px）。 */
   lyricFontSize: number;
-  /** 桌面歌词主色，形如 #ffffff。 */
+  /** 桌面歌词主色，形如 #ffffff；跟随主题时不生效。 */
   lyricColor: string;
+  /** 歌词颜色是否跟随当前主题配色。 */
+  lyricFollowTheme: boolean;
+  /** 桌面歌词文字不透明度（0.2~1）。 */
+  lyricOpacity: number;
+  /** 逐字显示模式：显现 / 半透明垫底。 */
+  lyricWordMode: LyricWordMode;
   /** 有翻译时是否显示译文行。 */
   lyricShowTrans: boolean;
   /** 歌词窗口位置；null 表示用默认（底部居中）。 */
@@ -122,8 +135,19 @@ export interface DesktopConfigPatch {
   lyricLocked?: boolean;
   lyricFontSize?: number;
   lyricColor?: string;
+  lyricFollowTheme?: boolean;
+  lyricOpacity?: number;
+  lyricWordMode?: LyricWordMode;
   lyricShowTrans?: boolean;
   taskbarPreview?: boolean;
+}
+
+/** 桌面歌词的一个字（逐字歌词才有）。 */
+export interface DesktopLyricWord {
+  text: string;
+  /** 起止时间（秒）。 */
+  start: number;
+  end: number;
 }
 
 /** 桌面歌词的一行（与渲染端的 LyricLine 同构，避免跨进程引用业务类型）。 */
@@ -131,6 +155,10 @@ export interface DesktopLyricLine {
   time: number;
   text: string;
   trans?: string;
+  /** 逐字歌词才有；按行 LRC 模式下为 undefined。 */
+  words?: DesktopLyricWord[];
+  /** 本行结束时间（秒），逐字歌词才有。 */
+  end?: number;
 }
 
 /**
@@ -146,6 +174,8 @@ export interface DesktopLyricState {
   position: number;
   /** 主窗口发出快照的 Date.now()。 */
   sentAt: number;
+  /** 当前主题主色（形如 #5b8cff）：歌词「跟随主题」时用它上色。 */
+  themeColor: string;
   lines: DesktopLyricLine[];
 }
 
@@ -156,6 +186,13 @@ export interface LyricApi {
   getState: () => Promise<DesktopLyricState | null>;
   /** 订阅快照；返回取消订阅函数。 */
   onState: (callback: (state: DesktopLyricState) => void) => () => void;
+  /**
+   * 鼠标是否停在歌词窗口上（主进程按光标屏幕坐标判定）。
+   *
+   * 不能用 DOM 的 mouseenter：整个窗口是 `-webkit-app-region: drag`，
+   * 拖拽区会吞掉所有指针事件。
+   */
+  onHover: (callback: (hovered: boolean) => void) => () => void;
   /** 配置变化广播（两个窗口都会收到）；返回取消订阅函数。 */
   onPrefs: (callback: (config: DesktopConfig) => void) => () => void;
 }

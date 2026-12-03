@@ -13,7 +13,9 @@ export interface RemoteTrack {
   album: string;
   cover: string | null;
   durationMs: number;
-  sources: Array<{ platform: string; id: string; mid?: string }>;
+  sources: Array<{ platform: string; id: string; mid?: string; numericId?: string }>;
+  /** 这首歌是否需要会员：跟随端据此显示角标并走借用策略。 */
+  vip?: boolean;
 }
 
 export interface RemoteState {

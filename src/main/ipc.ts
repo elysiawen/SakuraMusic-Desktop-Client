@@ -76,6 +76,9 @@ export function registerIpc(context: IpcContext): void {
       lyricLocked,
       lyricFontSize,
       lyricColor,
+      lyricFollowTheme,
+      lyricOpacity,
+      lyricWordMode,
       lyricShowTrans,
       taskbarPreview,
     } = patch ?? {};
@@ -91,6 +94,9 @@ export function registerIpc(context: IpcContext): void {
       lyricLocked,
       lyricFontSize,
       lyricColor,
+      lyricFollowTheme,
+      lyricOpacity,
+      lyricWordMode,
       lyricShowTrans,
       taskbarPreview,
     });

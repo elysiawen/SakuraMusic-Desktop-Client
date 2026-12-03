@@ -42,6 +42,11 @@ function defaultConfig(): DesktopConfig {
     lyricLocked: false,
     lyricFontSize: 32,
     lyricColor: '#ffffff',
+    // 默认跟随主题：歌词颜色与标题栏配色保持一致。
+    lyricFollowTheme: true,
+    lyricOpacity: 1,
+    // 默认「显现」：没唱到的字透明，唱到才出现。
+    lyricWordMode: 'reveal',
     lyricShowTrans: true,
     lyricX: null,
     lyricY: null,
@@ -86,6 +91,7 @@ function sanitize(input: Partial<DesktopConfig> | null | undefined): DesktopConf
 
   const lyricFontSize = Number(raw.lyricFontSize);
   const lyricColor = String(raw.lyricColor ?? '');
+  const lyricOpacity = Number(raw.lyricOpacity);
   const position = (value: unknown): number | null => {
     // null 表示「还没摆过位置」，不能落成 0——否则歌词窗口会跑到屏幕左上角。
     if (value === null || value === undefined || value === '') return null;
@@ -119,9 +125,22 @@ function sanitize(input: Partial<DesktopConfig> | null | undefined): DesktopConf
     desktopLyric: raw.desktopLyric === true,
     lyricLocked: raw.lyricLocked === true,
     lyricFontSize: Number.isFinite(lyricFontSize)
-      ? Math.min(48, Math.max(16, Math.round(lyricFontSize)))
+      ? Math.min(50, Math.max(16, Math.round(lyricFontSize)))
       : fallback.lyricFontSize,
     lyricColor: /^#[0-9a-f]{6}$/i.test(lyricColor) ? lyricColor : fallback.lyricColor,
+    // 老配置里没有这个字段时按「跟随主题」处理；显式 false 才保留手动颜色。
+    lyricFollowTheme:
+      typeof raw.lyricFollowTheme === 'boolean'
+        ? raw.lyricFollowTheme
+        : fallback.lyricFollowTheme,
+    // 太低的透明度基本等于看不见，下限收到 0.2；按 1% 取整，避免出现 0.333333 这类值。
+    lyricOpacity: Number.isFinite(lyricOpacity)
+      ? Math.round(Math.min(1, Math.max(0.2, lyricOpacity)) * 100) / 100
+      : fallback.lyricOpacity,
+    lyricWordMode:
+      raw.lyricWordMode === 'dim' || raw.lyricWordMode === 'reveal'
+        ? raw.lyricWordMode
+        : fallback.lyricWordMode,
     lyricShowTrans: raw.lyricShowTrans !== false,
     lyricX: position(raw.lyricX),
     lyricY: position(raw.lyricY),

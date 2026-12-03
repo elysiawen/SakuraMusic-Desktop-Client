@@ -57,6 +57,14 @@ const api: DesktopApi = {
         ipcRenderer.removeListener('lyric:state', listener);
       };
     },
+    onHover: (callback: (hovered: boolean) => void): (() => void) => {
+      const listener = (_event: Electron.IpcRendererEvent, hovered: boolean): void =>
+        callback(hovered);
+      ipcRenderer.on('lyric:hover', listener);
+      return () => {
+        ipcRenderer.removeListener('lyric:hover', listener);
+      };
+    },
     onPrefs: (callback: (config: DesktopConfig) => void): (() => void) => {
       const listener = (_event: Electron.IpcRendererEvent, config: DesktopConfig): void =>
         callback(config);
