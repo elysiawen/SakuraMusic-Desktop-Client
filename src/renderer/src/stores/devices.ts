@@ -95,6 +95,14 @@ const CLOCK_REFRESH_MS = 60_000;
  */
 const LEADER_GRACE_MS = 15_000;
 
+/**
+ * SSE 永久关闭后的重建间隔。
+ *
+ * 浏览器只在网络层断开时自动重连；重连请求一旦拿到非 200（BFF 502、网关 504、
+ * 401 等），EventSource 会直接进入 CLOSED 并且再也不试。故障恢复后必须自己重建。
+ */
+const SSE_RETRY_DELAYS_MS = [1_000, 2_000, 4_000, 8_000, 16_000, 30_000];
+
 /** 一次远程指令的最终结果：`ok` 表示对方确实执行了（补报了新状态）。 */
 export type ControlResult = 'ok' | 'noResponse' | 'offline' | 'failed';
 
@@ -196,6 +204,9 @@ export const useDevicesStore = defineStore('devices', () => {
   const remoteQueues = ref<Record<string, RemoteQueue>>({});
 
   let source: EventSource | null = null;
+  /** SSE 彻底关闭后的重建定时器与退避次数。 */
+  let sseRetryTimer: number | undefined;
+  let sseRetryAttempt = 0;
   let stopStateWatch: (() => void) | null = null;
   let stopSeekWatch: (() => void) | null = null;
   let stopVolumeWatch: (() => void) | null = null;
@@ -996,6 +1007,8 @@ export const useDevicesStore = defineStore('devices', () => {
 
   async function connect(): Promise<void> {
     if (!auth.isAuthenticated || source) return;
+    // 主动/自动重连都从这里进来，先把待执行的重建取消，避免双连接。
+    clearSseRetry();
 
     let config: DesktopConfig;
     try {
@@ -1021,6 +1034,9 @@ export const useDevicesStore = defineStore('devices', () => {
             serverNow: number;
           },
         );
+        // 连接真正可用：重置退避，后续再断也从 1s 起。
+        sseRetryAttempt = 0;
+        clearSseRetry();
       } catch {
         // 帧格式不对就当没收到，等下一次广播。
       }
@@ -1068,12 +1084,58 @@ export const useDevicesStore = defineStore('devices', () => {
     events.onerror = () => {
       connected.value = false;
       error.value = '设备连接已断开，正在重连…';
+      // 还在 CONNECTING：浏览器会自己重连，别插一脚。
+      if (events.readyState !== EventSource.CLOSED) return;
+      // 已彻底关闭（重连拿到 502/504/401 等非 200）：浏览器不会再来了，自己重建。
+      if (source === events) source = null;
+      events.close();
+      scheduleSseRetry();
     };
 
     startReporting();
   }
 
+  /** 取消待执行的重建（连接已建立或主动断开时）。 */
+  function clearSseRetry(): void {
+    if (sseRetryTimer !== undefined) {
+      window.clearTimeout(sseRetryTimer);
+      sseRetryTimer = undefined;
+    }
+  }
+
+  function scheduleSseRetry(): void {
+    if (sseRetryTimer !== undefined) return;
+    const wait = SSE_RETRY_DELAYS_MS[Math.min(sseRetryAttempt, SSE_RETRY_DELAYS_MS.length - 1)];
+    sseRetryAttempt += 1;
+    sseRetryTimer = window.setTimeout(() => {
+      sseRetryTimer = undefined;
+      void reopenSse();
+    }, wait);
+  }
+
+  /**
+   * CLOSED 后重建连接。
+   *
+   * 先用一次轻量请求探会话：401/403 说明会话失效，交给登录流程，不能无限重试；
+   * 其它失败（网关还没恢复）继续按退避重试。
+   */
+  async function reopenSse(): Promise<void> {
+    if (source || !auth.isAuthenticated) return;
+    try {
+      await connectApi.time();
+    } catch (caught) {
+      if (caught instanceof ApiError && (caught.status === 401 || caught.status === 403)) return;
+      scheduleSseRetry();
+      return;
+    }
+    await connect();
+    // 例如配置读取失败：连接没建起来，继续退避。
+    if (!source) scheduleSseRetry();
+  }
+
   function disconnect(): void {
+    clearSseRetry();
+    sseRetryAttempt = 0;
     source?.close();
     source = null;
     stopStateWatch?.();

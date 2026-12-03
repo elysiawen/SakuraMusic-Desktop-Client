@@ -58,6 +58,8 @@ export interface DesktopConfig {
   lyricWordMode: LyricWordMode;
   /** 有翻译时是否显示译文行。 */
   lyricShowTrans: boolean;
+  /** 是否双行显示：当前句 + 下一句。 */
+  lyricTwoLine: boolean;
   /** 歌词窗口位置；null 表示用默认（底部居中）。 */
   lyricX: number | null;
   lyricY: number | null;
@@ -139,6 +141,7 @@ export interface DesktopConfigPatch {
   lyricOpacity?: number;
   lyricWordMode?: LyricWordMode;
   lyricShowTrans?: boolean;
+  lyricTwoLine?: boolean;
   taskbarPreview?: boolean;
 }
 
@@ -179,6 +182,14 @@ export interface DesktopLyricState {
   lines: DesktopLyricLine[];
 }
 
+/** 锁定态「解锁歌词」按钮在歌词窗口内的矩形（CSS px，相对窗口左上角）。 */
+export interface LyricUnlockArea {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 export interface LyricApi {
   /** 主窗口 → 主进程：推一帧快照（send，不等回执）。 */
   pushState: (state: DesktopLyricState) => void;
@@ -189,12 +200,21 @@ export interface LyricApi {
   /**
    * 鼠标是否停在歌词窗口上（主进程按光标屏幕坐标判定）。
    *
-   * 不能用 DOM 的 mouseenter：整个窗口是 `-webkit-app-region: drag`，
-   * 拖拽区会吞掉所有指针事件。
+   * 不用 DOM 的 mouseenter：拖动由渲染端接管指针事件，锁定后窗口也收不到
+   * 指针事件，hover 会卡住。
    */
   onHover: (callback: (hovered: boolean) => void) => () => void;
   /** 配置变化广播（两个窗口都会收到）；返回取消订阅函数。 */
   onPrefs: (callback: (config: DesktopConfig) => void) => () => void;
+  /** 拖动歌词窗口：按下左键记录起点，移动上报位移，松开结束。 */
+  startDrag: () => void;
+  dragMove: (delta: { dx: number; dy: number }) => void;
+  endDrag: () => void;
+  /**
+   * 锁定时上报「解锁」按钮的实际矩形；null = 按钮不可见。
+   * 主进程只在光标位于这块区域时临时关闭鼠标穿透，其余地方保持穿透。
+   */
+  setUnlockArea: (rect: LyricUnlockArea | null) => void;
 }
 
 /** 缩略图工具栏按钮的三种命令。 */
@@ -311,6 +331,71 @@ export interface NowPlayingApi {
   onOpenChange: (callback: (open: boolean) => void) => () => void;
 }
 
+/** 托盘菜单展示的播放模式（与渲染进程 PlayMode 同构，避免跨进程引用业务类型）。 */
+export type TrayPlayMode = 'order' | 'all' | 'one' | 'shuffle';
+
+/**
+ * 自绘托盘菜单的一份播放快照。
+ *
+ * 托盘菜单是独立窗口，拿不到渲染进程的 Pinia；主窗口把需要的字段拼成
+ * 小快照推过来，菜单只负责显示与发命令。
+ */
+export interface TrayMenuState {
+  title: string;
+  artist: string;
+  hasTrack: boolean;
+  playing: boolean;
+  liked: boolean;
+  /** 当前播放模式，菜单据此切换图标与提示文案。 */
+  mode: TrayPlayMode;
+  volume: number;
+  muted: boolean;
+}
+
+/**
+ * 自绘托盘菜单发回的动作。
+ *
+ * 播放/收藏类由主窗口执行；桌面歌词开关与退出由主进程直接处理，
+ * 不依赖主窗口是否存在。
+ */
+export type TrayCommand =
+  | { type: 'prev' }
+  | { type: 'toggle' }
+  | { type: 'next' }
+  | { type: 'toggleLike' }
+  | { type: 'cycleMode' }
+  | { type: 'setVolume'; value: number }
+  | { type: 'toggleMute' }
+  | { type: 'toggleDesktopLyric' }
+  | { type: 'toggleLyricLocked' }
+  | { type: 'openSettings' }
+  | { type: 'switchAccount' }
+  | { type: 'quit' }
+  | { type: 'hide' };
+
+/** 菜单窗口向主进程上报的实际内容尺寸（含阴影留白，DIP），主进程据此定大小与位置。 */
+export interface TrayMenuWindowSize {
+  width: number;
+  height: number;
+}
+
+export interface TrayApi {
+  /** 主窗口 → 托盘菜单：推播放快照。 */
+  pushState: (state: TrayMenuState) => void;
+  /** 菜单挂载后拉最近一帧（加载晚于首次推送时也不丢）。 */
+  getState: () => Promise<TrayMenuState | null>;
+  /** 菜单订阅后续快照。 */
+  onState: (callback: (state: TrayMenuState) => void) => () => void;
+  /** 菜单挂载后上报卡片实际尺寸，主进程据此把窗口收缩到刚好包住卡片并定位。 */
+  reportSize: (size: TrayMenuWindowSize) => Promise<void>;
+  /** 菜单 → 主进程：发动作。 */
+  sendCommand: (command: TrayCommand) => void;
+  /** 主窗口订阅需要渲染进程执行的动作（播放、收藏、跳转、切账号）。 */
+  onCommand: (callback: (command: TrayCommand) => void) => () => void;
+  /** 收起菜单（Esc）。 */
+  hide: () => void;
+}
+
 export interface DesktopApi {
   /** `darwin` / `win32` / `linux`，用于标题栏与快捷键差异。 */
   platform: string;
@@ -330,4 +415,6 @@ export interface DesktopApi {
   /** 弹出式播放窗口（独立播放窗口）的窗口间通道。 */
   nowPlaying: NowPlayingApi;
   taskbarPreview: TaskbarPreviewApi;
+  /** 自绘托盘菜单的窗口间通道。 */
+  tray: TrayApi;
 }

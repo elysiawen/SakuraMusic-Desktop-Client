@@ -55,10 +55,10 @@ export function useTransport() {
       else void player.playAt(index);
     },
     /** 播放整个列表：房间里 = 整体替换房间队列，否则替换本机队列。 */
-    playList: (list: UnifiedTrack[], startIndex = 0): void => {
+    playList: (list: UnifiedTrack[], startIndex = 0, sourcePlaylistId?: string): void => {
       if (list.length === 0) return;
       if (room.seatActive) void room.act('setQueue', { queue: list, index: startIndex });
-      else void player.playQueue(list, startIndex);
+      else void player.playQueue(list, startIndex, sourcePlaylistId);
     },
     /**
      * 开始私人电台：本机占着「一起听」席位时互斥；旁观设备（同账号另一台在放）
@@ -72,9 +72,9 @@ export function useTransport() {
       await player.startRadio(platform, initialTracks);
     },
     /** 播放单曲：房间里 = 点歌并播放（服务端把它加入房间队列并跳过去）。 */
-    playTrack: (track: UnifiedTrack, list?: UnifiedTrack[]): void => {
+    playTrack: (track: UnifiedTrack, list?: UnifiedTrack[], sourcePlaylistId?: string): void => {
       if (room.seatActive) void room.act('playNow', { track });
-      else void player.playTrack(track, list);
+      else void player.playTrack(track, list, sourcePlaylistId);
     },
     /**
      * 「下一首播放」/「加入队列」。

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import type {
   DesktopConfig,
   DesktopConfigPatch,
@@ -26,6 +26,25 @@ const hovered = ref(false);
 /** 锁定后鼠标穿透，边框与工具条必须立刻收起（此时收不到 mouseleave）。 */
 const locked = computed(() => prefs.value?.lyricLocked === true);
 const showChrome = computed(() => hovered.value && !locked.value);
+/** 锁定态「解锁」按钮节点：把它的矩形报给主进程，只有这块不穿透。 */
+const unlockRef = ref<HTMLElement | null>(null);
+
+watch([locked, hovered], async ([isLocked, isHovered]) => {
+  if (!isLocked || !isHovered) {
+    window.sakura.lyric.setUnlockArea(null);
+    return;
+  }
+  await nextTick();
+  const el = unlockRef.value;
+  if (!el) return;
+  const rect = el.getBoundingClientRect();
+  window.sakura.lyric.setUnlockArea({
+    x: rect.left,
+    y: rect.top,
+    width: rect.width,
+    height: rect.height,
+  });
+});
 /** rAF 驱动的当前时刻，用来从快照位置推出实时位置。 */
 const now = ref(Date.now());
 
@@ -105,6 +124,13 @@ const currentLine = computed(() =>
 
 const hasTrack = computed(() => Boolean(state.value?.trackKey));
 const showTrans = computed(() => prefs.value?.lyricShowTrans !== false);
+/** 双行模式：当前句下面再显示下一句。 */
+const twoLine = computed(() => prefs.value?.lyricTwoLine === true);
+const nextText = computed(() => {
+  if (!twoLine.value || !hasTrack.value) return '';
+  const start = Math.max(0, activeIndex.value + 1);
+  return lines.value.slice(start).find((line) => line.text.trim().length > 0)?.text ?? '';
+});
 
 const contentStyle = computed(() => ({
   fontSize: `${fontSize.value}px`,
@@ -187,6 +213,11 @@ function setWordMode(mode: LyricWordMode): void {
   if (mode !== wordMode.value) patch({ lyricWordMode: mode });
 }
 
+/** 单行 / 双行切换：直接落盘，两个窗口都会收到新配置。 */
+function setTwoLine(next: boolean): void {
+  if (next !== twoLine.value) patch({ lyricTwoLine: next });
+}
+
 function onOpacityInput(event: Event): void {
   opacityDraft.value = Number((event.target as HTMLInputElement).value) / 100;
 }
@@ -203,7 +234,64 @@ function lock(): void {
 }
 
 function close(): void {
-  void window.sakura.updateConfig({ desktopLyric: false, lyricLocked: false });
+  // 只关歌词，锁定状态保留；下次打开仍按上次的锁定/解锁状态显示。
+  void window.sakura.updateConfig({ desktopLyric: false });
+}
+
+/** 锁定状态下悬浮的「解锁」按钮：点一下恢复交互，工具条会立刻出现。 */
+function unlockLyric(): void {
+  void window.sakura.updateConfig({ lyricLocked: false });
+}
+
+/**
+ * 播放控制：歌词窗口不持有播放器，动作经主进程转给主窗口执行。
+ * 复用托盘菜单的命令通道，主窗口的 useTrayMenuSync 已经接了 prev/toggle/next。
+ */
+function transport(type: 'prev' | 'toggle' | 'next'): void {
+  window.sakura.tray.sendCommand({ type });
+}
+
+/**
+ * 拖动窗口。
+ *
+ * 不用 `-webkit-app-region: drag`：原生拖拽区属于非客户区，右键会弹出 Windows
+ * 窗口菜单。这里改为跟踪指针位移、由主进程挪窗口，右键就能完全禁用。
+ */
+let dragOrigin: { x: number; y: number } | null = null;
+
+function onPointerDown(event: PointerEvent): void {
+  if (event.button !== 0) return;
+  // 锁定态不允许拖动（此时只是主进程临时放开穿透，让解锁按钮可点）。
+  if (locked.value) return;
+  // 工具条、调色盘上的交互不触发拖动。
+  if ((event.target as HTMLElement | null)?.closest('button, input, .toolbar, .palette')) {
+    return;
+  }
+  dragOrigin = { x: event.screenX, y: event.screenY };
+  (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
+  window.sakura.lyric.startDrag();
+}
+
+function onPointerMove(event: PointerEvent): void {
+  if (!dragOrigin) return;
+  // 兜底：万一 pointerup 丢了（比如拖到别的窗口/被系统打断），
+  // 这里发现左键已松开就立刻结束拖动，避免窗口继续跟着光标跑。
+  if ((event.buttons & 1) === 0) {
+    onPointerEnd(event);
+    return;
+  }
+  window.sakura.lyric.dragMove({
+    dx: event.screenX - dragOrigin.x,
+    dy: event.screenY - dragOrigin.y,
+  });
+}
+
+function onPointerEnd(event: PointerEvent): void {
+  if (!dragOrigin) return;
+  dragOrigin = null;
+  const target = event.currentTarget as HTMLElement;
+  if (target.hasPointerCapture(event.pointerId)) target.releasePointerCapture(event.pointerId);
+  window.sakura.lyric.endDrag();
 }
 
 function tick(): void {
@@ -277,7 +365,8 @@ onMounted(async () => {
     window.sakura.lyric.onState((snapshot) => {
       state.value = snapshot;
     }),
-    // 悬停由主进程按光标坐标判定：拖拽区会吞掉 DOM 的 mouseenter。
+    // 悬停由主进程按光标坐标判定：拖动时窗口跟着光标走，DOM hover 会抖；
+    // 锁定后是鼠标穿透，也收不到 mouseenter。
     window.sakura.lyric.onHover((value) => {
       hovered.value = value;
       // 光标离开窗口时没有「点外面」事件可听，只能靠悬停态收起调色盘。
@@ -294,14 +383,36 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   cancelAnimationFrame(raf);
+  window.sakura.lyric.setUnlockArea(null);
   for (const off of offs) off();
 });
 </script>
 
 <template>
-  <div class="lyric-window" :class="{ active: showChrome }">
+  <div
+    class="lyric-window"
+    :class="{ active: showChrome }"
+    @pointerdown="onPointerDown"
+    @pointermove="onPointerMove"
+    @pointerup="onPointerEnd"
+    @pointercancel="onPointerEnd"
+    @contextmenu.prevent
+  >
     <!-- 悬停时的占位框：明确显示这条歌词会占住多大的桌面空间。 -->
     <div class="frame" />
+
+    <!-- 锁定态：光标悬停在歌词上时浮出「解锁」，主进程此时会临时放开鼠标穿透。 -->
+    <button
+      v-if="locked && hovered"
+      ref="unlockRef"
+      type="button"
+      class="unlock-chip"
+      title="解锁桌面歌词（恢复鼠标交互）"
+      @click="unlockLyric"
+    >
+      <AppIcon name="lock" :size="12" />
+      <span>解锁</span>
+    </button>
 
     <div class="stage" :style="contentStyle">
       <template v-if="hasTrack">
@@ -318,11 +429,43 @@ onBeforeUnmount(() => {
           </span>
           <span v-if="currentTrans" class="trans">{{ currentTrans }}</span>
         </p>
+        <!-- 双行模式：下一句用更小的字号与更淡的颜色垫在下面。 -->
+        <p v-if="nextText" class="line next">{{ nextText }}</p>
       </template>
       <p v-else class="line placeholder">Sakura Music</p>
     </div>
 
     <div class="toolbar">
+      <div class="group playback" title="播放控制">
+        <button
+          type="button"
+          class="tool icon-only"
+          :disabled="!hasTrack"
+          title="上一首"
+          @click="transport('prev')"
+        >
+          <AppIcon name="prev" :size="13" />
+        </button>
+        <button
+          type="button"
+          class="tool icon-only"
+          :disabled="!hasTrack"
+          :title="state?.playing ? '暂停' : '播放'"
+          @click="transport('toggle')"
+        >
+          <AppIcon :name="state?.playing ? 'pause' : 'play'" :size="13" />
+        </button>
+        <button
+          type="button"
+          class="tool icon-only"
+          :disabled="!hasTrack"
+          title="下一首"
+          @click="transport('next')"
+        >
+          <AppIcon name="next" :size="13" />
+        </button>
+      </div>
+
       <div class="group" title="字号">
         <button
           type="button"
@@ -361,6 +504,27 @@ onBeforeUnmount(() => {
           @click="setWordMode('dim')"
         >
           垫底
+        </button>
+      </div>
+
+      <div class="group lines" title="歌词行数">
+        <button
+          type="button"
+          class="tool mini"
+          :class="{ on: !twoLine }"
+          title="单行：只显示当前句"
+          @click="setTwoLine(false)"
+        >
+          单行
+        </button>
+        <button
+          type="button"
+          class="tool mini"
+          :class="{ on: twoLine }"
+          title="双行：同时显示当前句和下一句"
+          @click="setTwoLine(true)"
+        >
+          双行
         </button>
       </div>
 
@@ -457,8 +621,7 @@ body,
   align-items: center;
   justify-content: center;
   border-radius: 14px;
-  /* 整个窗口都是拖把手，锁定后由主进程改为鼠标穿透。 */
-  -webkit-app-region: drag;
+  /* 整个窗口都可拖动（渲染端跟踪指针位移），锁定后由主进程改为鼠标穿透。 */
   user-select: none;
   -webkit-user-select: none;
   cursor: move;
@@ -482,6 +645,34 @@ body,
 
 .lyric-window.active .frame {
   opacity: 1;
+}
+
+/* 锁定态悬浮的解锁按钮：贴顶居中，样式与工具条按钮同一套语言。 */
+.unlock-chip {
+  position: absolute;
+  top: 4px;
+  left: 50%;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 10px;
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  border-radius: 999px;
+  background: rgba(18, 18, 22, 0.72);
+  color: #fff;
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+  transform: translateX(-50%);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+  backdrop-filter: blur(6px);
+}
+
+.unlock-chip:hover {
+  background: rgba(38, 38, 46, 0.86);
+  border-color: rgba(255, 255, 255, 0.4);
 }
 
 .stage {
@@ -536,6 +727,16 @@ body,
   opacity: 0.85;
 }
 
+/* 双行模式：下一句比当前句小一号、淡一些，避免抢走当前句的视觉重心。 */
+.line.next {
+  font-size: 0.61em;
+  font-weight: 500;
+  opacity: 0.66;
+  margin-top: 2px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 /*
  * 逐字点亮：每个字的 --wp 由 rAF 逐帧写入（0%→100%）。
  * 透明字也会被 text-shadow 描出暗影，所以整行改用 drop-shadow，只给点亮的字加描边。
@@ -581,12 +782,16 @@ body,
   right: 8px;
   display: flex;
   align-items: center;
+  justify-content: flex-end;
+  /* 内容超宽时换行而不是被窗口裁掉；单行能放下时不换行。 */
+  flex-wrap: wrap;
+  max-width: calc(100% - 16px);
+  row-gap: 4px;
   gap: 4px;
   opacity: 0;
   /* 不可见时别挡住拖拽：透明但还能命中点击的话，会误触右上角的按钮。 */
   pointer-events: none;
   transition: opacity 0.15s ease;
-  -webkit-app-region: no-drag;
 }
 
 .lyric-window.active .toolbar {
@@ -610,6 +815,22 @@ body,
   color: rgba(255, 255, 255, 0.85);
 }
 
+/* 播放控制组：三个纯图标按钮排得紧一点，别把工具条撑太长。 */
+.group.playback {
+  gap: 2px;
+  padding: 0 3px;
+}
+
+/* 单行 / 双行：紧凑分段开关，两档互为反选。 */
+.group.lines {
+  gap: 3px;
+  padding: 0 4px;
+}
+
+.group.lines button.mini {
+  padding: 0 5px;
+}
+
 .size {
   min-width: 18px;
   text-align: center;
@@ -631,7 +852,6 @@ body,
   color: #fff;
   font-size: 12px;
   cursor: pointer;
-  -webkit-app-region: no-drag;
 }
 
 .toolbar button.mini {
@@ -662,12 +882,11 @@ body,
 }
 
 .toolbar input[type='range'] {
-  width: 84px;
+  width: 72px;
   height: 14px;
   margin: 0;
   accent-color: #fff;
   cursor: pointer;
-  -webkit-app-region: no-drag;
 }
 
 .toolbar button.swatch {
@@ -695,7 +914,6 @@ body,
   border-radius: 8px;
   background: rgba(18, 18, 22, 0.92);
   box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
-  -webkit-app-region: no-drag;
 }
 
 .palette button {
@@ -705,7 +923,6 @@ body,
   border: 1px solid rgba(0, 0, 0, 0.35);
   border-radius: 50%;
   cursor: pointer;
-  -webkit-app-region: no-drag;
 }
 
 .palette button.active {

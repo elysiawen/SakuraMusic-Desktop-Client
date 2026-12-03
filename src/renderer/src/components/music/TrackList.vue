@@ -25,6 +25,8 @@ const props = withDefaults(
     showFavorite?: boolean;
     /** 外层自己画标题栏时关掉组件自带的「N 首 / 播放全部」。 */
     showHead?: boolean;
+    /** 当前列表所属的本地歌单 id；起播时透传给播放器，侧栏据此标「正在播放」。 */
+    sourcePlaylistId?: string;
   }>(),
   {
     title: '曲目',
@@ -156,7 +158,7 @@ onBeforeUnmount(() => {
 function playAt(at: number): void {
   const track = props.tracks[at];
   if (!track) return;
-  transport.playTrack(track, props.tracks);
+  transport.playTrack(track, props.tracks, props.sourcePlaylistId);
 }
 
 /** 行尾平台圆点的悬停说明：合并曲目会列出全部来源。 */
@@ -165,7 +167,7 @@ function sourcesTitle(track: UnifiedTrack): string {
 }
 
 function playAll(): void {
-  transport.playList(props.tracks);
+  transport.playList(props.tracks, 0, props.sourcePlaylistId);
 }
 
 async function toggleFavorite(track: UnifiedTrack): Promise<void> {

@@ -238,9 +238,9 @@ function toggleTray(next: boolean): void {
 }
 
 function toggleDesktopLyric(next: boolean): void {
-  // 重新开启时解除锁定，避免窗口刚出现就点不到。
+  // 锁定状态跟随配置保留：重新开启后仍是上次的锁定/解锁状态，需要交互时去托盘或这里解锁。
   void patchConfig(
-    { desktopLyric: next, lyricLocked: false },
+    { desktopLyric: next },
     next ? '桌面歌词已开启' : '桌面歌词已关闭',
   );
 }
@@ -251,6 +251,13 @@ function toggleTaskbarPreview(next: boolean): void {
 
 function toggleLyricLocked(next: boolean): void {
   void patchConfig({ lyricLocked: next }, next ? '歌词已锁定，鼠标可穿透' : '歌词已解锁');
+}
+
+function toggleLyricTwoLine(next: boolean): void {
+  void patchConfig(
+    { lyricTwoLine: next },
+    next ? '桌面歌词已切换为双行显示' : '桌面歌词已切换为单行显示',
+  );
 }
 
 function toggleLyricTrans(next: boolean): void {
@@ -734,6 +741,22 @@ function supportedCapabilities(platform: Platform): Capability[] {
                 :checked="config?.lyricLocked ?? false"
                 :disabled="saving"
                 @change="toggleLyricLocked(($event.target as HTMLInputElement).checked)"
+              />
+              <span class="track" />
+            </label>
+          </div>
+
+          <div class="row">
+            <div class="row-copy">
+              <strong>双行显示</strong>
+              <small>同时显示当前句和下一句；关闭后只显示当前句</small>
+            </div>
+            <label class="switch">
+              <input
+                type="checkbox"
+                :checked="config?.lyricTwoLine ?? false"
+                :disabled="saving"
+                @change="toggleLyricTwoLine(($event.target as HTMLInputElement).checked)"
               />
               <span class="track" />
             </label>

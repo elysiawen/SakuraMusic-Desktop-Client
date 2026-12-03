@@ -6,9 +6,13 @@ import type {
   DesktopConfig,
   DesktopConfigPatch,
   DesktopLyricState,
+  LyricUnlockArea,
   NowPlayingCommand,
   TaskbarPreviewCommand,
   TaskbarPreviewImage,
+  TrayCommand,
+  TrayMenuState,
+  TrayMenuWindowSize,
   SaveServerInput,
   ServerProbeResult,
 } from '@shared/ipc';
@@ -73,6 +77,18 @@ const api: DesktopApi = {
         ipcRenderer.removeListener('lyric:prefs', listener);
       };
     },
+    startDrag: (): void => {
+      ipcRenderer.send('lyric:drag-start');
+    },
+    dragMove: (delta: { dx: number; dy: number }): void => {
+      ipcRenderer.send('lyric:drag-move', delta);
+    },
+    endDrag: (): void => {
+      ipcRenderer.send('lyric:drag-end');
+    },
+    setUnlockArea: (rect: LyricUnlockArea | null): void => {
+      ipcRenderer.send('lyric:unlock-area', rect);
+    },
   },
 
   nowPlaying: {
@@ -128,6 +144,37 @@ const api: DesktopApi = {
     },
     ack: (line: string): void => {
       ipcRenderer.send('taskbar-preview:ack', line);
+    },
+  },
+
+  tray: {
+    pushState: (state: TrayMenuState): void => {
+      ipcRenderer.send('tray:push-state', state);
+    },
+    getState: (): Promise<TrayMenuState | null> => ipcRenderer.invoke('tray:get-state'),
+    onState: (callback: (state: TrayMenuState) => void): (() => void) => {
+      const listener = (_event: Electron.IpcRendererEvent, state: TrayMenuState): void =>
+        callback(state);
+      ipcRenderer.on('tray:state', listener);
+      return () => {
+        ipcRenderer.removeListener('tray:state', listener);
+      };
+    },
+    reportSize: (size: TrayMenuWindowSize): Promise<void> =>
+      ipcRenderer.invoke('tray:report-size', size),
+    sendCommand: (command: TrayCommand): void => {
+      ipcRenderer.send('tray:command', command);
+    },
+    onCommand: (callback: (command: TrayCommand) => void): (() => void) => {
+      const listener = (_event: Electron.IpcRendererEvent, command: TrayCommand): void =>
+        callback(command);
+      ipcRenderer.on('tray:command', listener);
+      return () => {
+        ipcRenderer.removeListener('tray:command', listener);
+      };
+    },
+    hide: (): void => {
+      ipcRenderer.send('tray:hide');
     },
   },
 

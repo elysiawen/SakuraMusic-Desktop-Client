@@ -143,6 +143,7 @@ async function confirmDelete(): Promise<void> {
 
       <TrackList
         :tracks="items"
+        :source-playlist-id="playlistId"
         title="曲目"
         removable
         empty-text="这个歌单还是空的。在别的列表里右键曲目（或点行尾「…」），从「添加到歌单」加进来。"

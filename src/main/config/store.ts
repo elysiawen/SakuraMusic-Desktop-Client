@@ -48,6 +48,8 @@ function defaultConfig(): DesktopConfig {
     // 默认「显现」：没唱到的字透明，唱到才出现。
     lyricWordMode: 'reveal',
     lyricShowTrans: true,
+    // 默认单行：只显示当前句，和其它桌面歌词工具的默认表现一致。
+    lyricTwoLine: false,
     lyricX: null,
     lyricY: null,
     mainWindowBounds: null,
@@ -142,6 +144,7 @@ function sanitize(input: Partial<DesktopConfig> | null | undefined): DesktopConf
         ? raw.lyricWordMode
         : fallback.lyricWordMode,
     lyricShowTrans: raw.lyricShowTrans !== false,
+    lyricTwoLine: raw.lyricTwoLine === true,
     lyricX: position(raw.lyricX),
     lyricY: position(raw.lyricY),
     mainWindowBounds: bounds(raw.mainWindowBounds),

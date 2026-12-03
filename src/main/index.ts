@@ -1,12 +1,12 @@
-import { app, BrowserWindow, dialog, Menu, Tray } from 'electron';
+import { app, BrowserWindow, dialog, Tray } from 'electron';
 import { join } from 'node:path';
 import { APP_ID, APP_NAME } from '@shared/constants';
-import type { DesktopConfig, DesktopConfigPatch } from '@shared/ipc';
+import type { DesktopConfig } from '@shared/ipc';
 // 托盘图标与窗口/安装包图标同源。
 import appIcon from '../../build/icon.png?asset';
 import { startBff, type BffHandle } from './bff/server';
 import { cleanupTempFiles } from './cache/index';
-import { getConfig, saveConfig } from './config/store';
+import { getConfig } from './config/store';
 import { closeDatabase, initDatabase } from './db';
 import { closeDesktopLyric, syncDesktopLyric } from './lyric';
 import { pruneMissingFiles } from './offline/store';
@@ -14,6 +14,7 @@ import { installMenu } from './menu';
 import { registerIpc } from './ipc';
 import { closeNowPlayingWindow, initNowPlayingWindow } from './nowPlayingWindow';
 import { registerAppProtocol, registerAppScheme } from './protocol';
+import { hideTrayMenu, initTrayMenu, isTrayMenuOpen, setTrayMenuConfig, showTrayMenu } from './trayMenu';
 import { createMainWindow } from './windows/main';
 import {
   disposeTaskbarPreview,
@@ -50,65 +51,34 @@ if (!hasLock) {
     showMainWindow();
   });
 
-  /** 配置变了之后的统一收尾：同步歌词窗口、刷新托盘、广播给所有窗口。 */
+  /** 配置变了之后的统一收尾：同步歌词窗口、刷新任务栏预览、广播给所有窗口。 */
   const applyConfigChanged = (config: DesktopConfig): void => {
     syncDesktopLyric(config);
     syncTaskbarPreview(config);
-    refreshTray();
+    setTrayMenuConfig(config);
     for (const win of BrowserWindow.getAllWindows()) {
       if (!win.isDestroyed()) win.webContents.send('lyric:prefs', config);
     }
   };
 
-  const applyPatch = (patch: DesktopConfigPatch): void => {
-    applyConfigChanged(saveConfig(patch));
-  };
-
-  function refreshTray(): void {
-    if (!tray) return;
-    const config = getConfig();
-    const taskbarPreviewItem: Electron.MenuItemConstructorOptions = {
-      label: '任务栏预览',
-      type: 'checkbox',
-      checked: config.taskbarPreview,
-      click: (item) => applyPatch({ taskbarPreview: item.checked }),
-    };
-    tray.setContextMenu(
-      Menu.buildFromTemplate([
-        { label: '显示主界面', click: showMainWindow },
-        { type: 'separator' },
-        {
-          label: '桌面歌词',
-          type: 'checkbox',
-          checked: config.desktopLyric,
-          click: (item) => applyPatch({ desktopLyric: item.checked }),
-        },
-        {
-          // 锁定后鼠标穿透，这是穿透状态下唯一的解锁入口之一。
-          label: '锁定歌词',
-          type: 'checkbox',
-          enabled: config.desktopLyric,
-          checked: config.lyricLocked,
-          click: (item) => applyPatch({ lyricLocked: item.checked }),
-        },
-        ...(process.platform === 'win32' ? [taskbarPreviewItem] : []),
-        { type: 'separator' },
-        {
-          label: '退出',
-          // before-quit 会置 quitting 并关闭 BFF，这里只触发退出流程。
-          click: () => app.quit(),
-        },
-      ]),
-    );
-  }
-
   const ensureTray = (): void => {
     // macOS 遵循平台习惯：关窗不退出，靠 Dock/activate 重开，不做托盘。
     if (tray || process.platform === 'darwin') return;
-    tray = new Tray(appIcon);
-    tray.setToolTip(APP_NAME);
-    refreshTray();
-    tray.on('click', showMainWindow);
+    const created = new Tray(appIcon);
+    tray = created;
+    created.setToolTip(APP_NAME);
+    created.on('click', () => {
+      // 菜单开着时左键托盘先收起菜单，不把主窗口叫起来（对齐系统托盘行为）。
+      if (isTrayMenuOpen()) {
+        hideTrayMenu();
+        return;
+      }
+      showMainWindow();
+    });
+    // 右键弹出自绘菜单窗口：定位、失焦关闭都对齐系统菜单，但外观可自定义。
+    created.on('right-click', () => showTrayMenu());
+    initTrayMenu(created);
+    setTrayMenuConfig(getConfig());
   };
 
   const openMainWindow = (): void => {

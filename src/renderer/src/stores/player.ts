@@ -38,6 +38,8 @@ interface PersistedPlayerState {
   queue?: UnifiedTrack[];
   index?: number;
   position?: number;
+  /** 当前队列来源的本地歌单 id；侧栏据此在对应歌单封面上标「正在播放」。 */
+  sourcePlaylistId?: string | null;
   /** 上次的电台现场：刷新后还能接着自动续歌（服务端会话丢了会自动新建一个）。 */
   radio?: { platform: Platform; session: string; hasMore: boolean };
 }
@@ -204,6 +206,8 @@ export const usePlayerStore = defineStore('player', () => {
   );
   const lyric = ref<LyricResult>({ lrc: '', trans: '', roma: '' });
   const lyricLoading = ref(false);
+  /** 歌词请求令牌：切歌/清空后再回来的旧响应直接丢弃。 */
+  let lyricToken = 0;
   const usingDirect = ref(false);
   /** 当前这一首用的是不是一起听里对方提供的会员地址。 */
   const usingShared = ref(false);
@@ -214,6 +218,14 @@ export const usePlayerStore = defineStore('player', () => {
   const sharedBy = ref<{ userId: string; name: string } | null>(null);
   /** 当前这一首的本地缓存状态：只有整首缓存才算命中，否则是纯拉流。 */
   const audioCache = ref<'full' | null>(null);
+  /**
+   * 当前队列来源的本地歌单 id（null = 不是从本地歌单起播的）。
+   * 侧栏据此在对应歌单封面上标「正在播放」。只在换队列 / 起播时改写，
+   * 队列内切歌（next/prev/playAt）不会动它。
+   */
+  const sourcePlaylistId = ref<string | null>(
+    typeof persisted.sourcePlaylistId === 'string' ? persisted.sourcePlaylistId : null,
+  );
 
   /**
    * loading 的保险丝：不管哪个分支把它点亮，10s 内没等到 playing / pause / error
@@ -283,7 +295,12 @@ export const usePlayerStore = defineStore('player', () => {
       typeof persisted.position === 'number' && persisted.position > 0 ? persisted.position : 0;
     pendingSeek = currentTime.value;
     const restored = queue.value[index.value];
-    if (restored) duration.value = restored.durationMs / 1000;
+    if (restored) {
+      duration.value = restored.durationMs / 1000;
+      // 恢复现场时不会起播，start() 里的歌词加载也就不会发生；
+      // 这里主动按当前音源拉一次，冷启动打开全屏播放/桌面歌词就能直接显示。
+      void loadLyric(activeSource.value);
+    }
   }
 
   // 电台现场跟着队列一起回来：队列里的歌还在，快放完时就能接着自动续。
@@ -315,6 +332,7 @@ export const usePlayerStore = defineStore('player', () => {
       queue: capped.queue,
       index: capped.index,
       position: currentTime.value,
+      sourcePlaylistId: sourcePlaylistId.value,
       radio: radio.value
         ? {
             platform: radio.value.platform,
@@ -633,14 +651,17 @@ export const usePlayerStore = defineStore('player', () => {
 
   async function loadLyric(source: TrackSource | null): Promise<void> {
     if (!source) return;
+    const token = ++lyricToken;
     lyricLoading.value = true;
     lyric.value = { lrc: '', trans: '', roma: '' };
     try {
-      lyric.value = await musicApi.lyric(source.platform, source.id);
+      const result = await musicApi.lyric(source.platform, source.id);
+      // 期间又切了歌/清了队列：旧响应不能覆盖当前歌词。
+      if (token === lyricToken) lyric.value = result;
     } catch {
-      lyric.value = { lrc: '', trans: '', roma: '' };
+      if (token === lyricToken) lyric.value = { lrc: '', trans: '', roma: '' };
     } finally {
-      lyricLoading.value = false;
+      if (token === lyricToken) lyricLoading.value = false;
     }
   }
 
@@ -965,9 +986,15 @@ export const usePlayerStore = defineStore('player', () => {
       });
   }
 
-  async function playTrack(track: UnifiedTrack, list?: UnifiedTrack[]): Promise<void> {
+  async function playTrack(
+    track: UnifiedTrack,
+    list?: UnifiedTrack[],
+    sourcePlaylist?: string,
+  ): Promise<void> {
     // 单独点一首 / 换一张列表都是明确的新意图，电台流到此结束。
     stopRadio();
+    // 记录队列来源：传了歌单 id 就标上，没传（搜索/收藏/历史等）就清掉。
+    sourcePlaylistId.value = sourcePlaylist ?? null;
     if (list && list.length > 0) {
       queue.value = [...list];
       index.value = Math.max(
@@ -987,10 +1014,15 @@ export const usePlayerStore = defineStore('player', () => {
     await start();
   }
 
-  async function playQueue(list: UnifiedTrack[], startIndex = 0): Promise<void> {
+  async function playQueue(
+    list: UnifiedTrack[],
+    startIndex = 0,
+    sourcePlaylist?: string,
+  ): Promise<void> {
     if (list.length === 0) return;
     // 用户明确换了队列，电台流到此为止；否则会一直往别人的歌单后面追加电台歌。
     stopRadio();
+    sourcePlaylistId.value = sourcePlaylist ?? null;
     queue.value = [...list];
     index.value = Math.min(Math.max(0, startIndex), list.length - 1);
     pendingSeek = 0;
@@ -1293,6 +1325,9 @@ export const usePlayerStore = defineStore('player', () => {
     loading.value = false;
     currentTime.value = 0;
     duration.value = 0;
+    // 作废在途的歌词请求，别让它回来又把已清空的歌词填上。
+    lyricToken += 1;
+    lyricLoading.value = false;
     lyric.value = { lrc: '', trans: '', roma: '' };
     loadedKey = null;
     usingShared.value = false;
@@ -1376,6 +1411,7 @@ export const usePlayerStore = defineStore('player', () => {
     initialTracks: UnifiedTrack[] = [],
   ): Promise<UnifiedTrack[]> {
     stopRadio();
+    sourcePlaylistId.value = null;
     radio.value = { platform, session: '', loading: false, hasMore: true };
 
     let list = [...initialTracks];
@@ -1515,6 +1551,8 @@ export const usePlayerStore = defineStore('player', () => {
     /** 当前这首用的是谁分享的会员（账号级共享）；null = 自己的账号。 */
     sharedBy,
     audioCache,
+    /** 当前队列来源的本地歌单 id（null = 非本地歌单起播）；侧栏封面标记用。 */
+    sourcePlaylistId,
     current,
     activeSource,
     progress,

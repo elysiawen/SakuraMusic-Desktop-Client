@@ -10,13 +10,23 @@ import type {
   SaveServerInput,
   ServerProbeResult,
   TaskbarPreviewImage,
+  TrayCommand,
+  TrayMenuState,
+  TrayMenuWindowSize,
 } from '@shared/ipc';
 import { clearSessionCookie } from './auth/cookieVault';
 import { clearCache, getCacheStats, trimCache } from './cache/index';
 import { queryAudioCacheState } from './cache/audio';
 import { clearServer, getConfig, saveConfig, saveServer } from './config/store';
 import { normalizeBaseUrl } from './config/url';
-import { getLyricState, pushLyricState } from './lyric';
+import {
+  beginLyricDrag,
+  endLyricDrag,
+  getLyricState,
+  moveLyricDrag,
+  pushLyricState,
+  setLyricUnlockArea,
+} from './lyric';
 import {
   closeNowPlayingWindow,
   focusNowPlayingWindow,
@@ -26,6 +36,7 @@ import {
   pushNowPlayingState,
 } from './nowPlayingWindow';
 import { logTaskbarPreview, setTaskbarPreviewImage } from './windows/taskbarPreview';
+import { applyTrayWindowSize, getTrayMenuState, hideTrayMenu, pushTrayMenuState } from './trayMenu';
 import { probeServer } from './bff/gateway';
 
 interface IpcContext {
@@ -34,11 +45,51 @@ interface IpcContext {
   onConfigChanged?: (config: DesktopConfig) => void;
 }
 
+/** 供托盘原生菜单调用：动作分发与渲染进程走同一套逻辑。 */
+let registeredContext: IpcContext | null = null;
+
+export function dispatchTrayCommand(command: TrayCommand): void {
+  const context = registeredContext;
+  if (!context || !command || typeof command !== 'object') return;
+
+  switch (command.type) {
+    case 'hide':
+      hideTrayMenu();
+      return;
+    case 'toggleDesktopLyric':
+      // 直接落盘即可：onConfigChanged 会同步歌词窗口并广播给所有窗口。
+      context.onConfigChanged?.(saveConfig({ desktopLyric: !getConfig().desktopLyric }));
+      return;
+    case 'toggleLyricLocked': {
+      const config = getConfig();
+      if (!config.desktopLyric) return;
+      context.onConfigChanged?.(saveConfig({ lyricLocked: !config.lyricLocked }));
+      return;
+    }
+    case 'quit':
+      app.quit();
+      return;
+    default:
+      break;
+  }
+
+  // 其余动作需要播放器/路由/登录态，统一交给主窗口执行。
+  const main = context.getMainWindow();
+  if (!main || main.isDestroyed()) return;
+  if (command.type === 'openSettings' || command.type === 'switchAccount') {
+    if (main.isMinimized()) main.restore();
+    main.show();
+    main.focus();
+  }
+  main.webContents.send('tray:command', command);
+}
+
 function windowOf(event: IpcMainInvokeEvent): BrowserWindow | null {
   return BrowserWindow.fromWebContents(event.sender);
 }
 
 export function registerIpc(context: IpcContext): void {
+  registeredContext = context;
   ipcMain.handle('config:get', (): DesktopConfig => getConfig());
 
   ipcMain.handle(
@@ -80,6 +131,7 @@ export function registerIpc(context: IpcContext): void {
       lyricOpacity,
       lyricWordMode,
       lyricShowTrans,
+      lyricTwoLine,
       taskbarPreview,
     } = patch ?? {};
     const next = saveConfig({
@@ -98,6 +150,7 @@ export function registerIpc(context: IpcContext): void {
       lyricOpacity,
       lyricWordMode,
       lyricShowTrans,
+      lyricTwoLine,
       taskbarPreview,
     });
     // 额度调小后立刻按 LRU 压回去，设置页的占用统计也会随之下降。
@@ -114,6 +167,18 @@ export function registerIpc(context: IpcContext): void {
   });
 
   ipcMain.handle('lyric:get-state', (): DesktopLyricState | null => getLyricState());
+
+  // 歌词窗口拖动：窗口不再是原生拖拽区（否则右键会弹 Windows 系统菜单），
+  // 改由渲染端上报指针位移，主进程按位移挪窗口。
+  ipcMain.on('lyric:drag-start', (): void => beginLyricDrag());
+  ipcMain.on('lyric:drag-move', (_event, delta: { dx: number; dy: number }): void => {
+    if (!delta || typeof delta !== 'object') return;
+    moveLyricDrag(delta.dx, delta.dy);
+  });
+  ipcMain.on('lyric:drag-end', (): void => endLyricDrag());
+  ipcMain.on('lyric:unlock-area', (_event, rect: unknown): void => {
+    setLyricUnlockArea(rect as { x: number; y: number; width: number; height: number } | null);
+  });
 
   // 主窗口画好的任务栏预览卡片与按钮图标 → 主进程（仅 Windows 使用）。
   ipcMain.on('taskbar-preview:push', (_event, image: TaskbarPreviewImage): void => {
@@ -169,6 +234,29 @@ export function registerIpc(context: IpcContext): void {
       }
       main.webContents.send('np:command', command);
     }
+  });
+
+  // ---- 自绘托盘菜单 ----
+
+  ipcMain.on('tray:push-state', (_event, state: TrayMenuState): void => {
+    if (!state || typeof state !== 'object') return;
+    pushTrayMenuState(state);
+  });
+
+  ipcMain.handle('tray:get-state', (): TrayMenuState | null => getTrayMenuState());
+
+  // 菜单窗口挂载后上报卡片实际尺寸：主进程把窗口收缩到刚好包住卡片并定位。
+  ipcMain.handle('tray:report-size', (_event, size: TrayMenuWindowSize): void => {
+    if (!size || typeof size !== 'object') return;
+    applyTrayWindowSize(size.width, size.height);
+  });
+
+  ipcMain.on('tray:hide', (): void => {
+    hideTrayMenu();
+  });
+
+  ipcMain.on('tray:command', (_event, command: TrayCommand): void => {
+    dispatchTrayCommand(command);
   });
 
   ipcMain.handle('dialog:choose-directory', async (event): Promise<string | null> => {

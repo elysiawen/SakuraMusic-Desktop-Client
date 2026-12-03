@@ -10,6 +10,7 @@ import { usePopoverDragGuard } from '@/composables/usePopoverDragGuard';
 import { useToast } from '@/composables/useToast';
 import { useLibraryStore } from '@/stores/library';
 import { useOfflineStore } from '@/stores/offline';
+import { usePlayerStore } from '@/stores/player';
 import { useRoomStore } from '@/stores/room';
 import { cachedImage } from '@/utils/cacheImage';
 // 品牌标识直接用应用图标（与安装包、任务栏图标同一份资源）。
@@ -41,6 +42,7 @@ const toast = useToast();
 const room = useRoomStore();
 const library = useLibraryStore();
 const offline = useOfflineStore();
+const player = usePlayerStore();
 
 type LibraryTab = 'favorites' | 'history' | 'downloads';
 
@@ -107,6 +109,11 @@ function openPlaylist(id: string): void {
 
 function isActivePlaylist(id: string): boolean {
   return activeName.value === 'playlist' && String(route.params.id ?? '') === id;
+}
+
+/** 当前播放队列是否来自这个歌单；侧栏封面据此显示「正在播放」标记。 */
+function isPlayingPlaylist(id: string | number): boolean {
+  return !!player.current && player.sourcePlaylistId === String(id);
 }
 
 /* ----------------------- 歌单右键 / 三点菜单 ----------------------- */
@@ -289,6 +296,14 @@ function isActiveShortcut(tab: LibraryTab): boolean {
               loading="lazy"
             />
             <AppIcon v-else name="list" :size="12" />
+            <span
+              v-if="isPlayingPlaylist(playlist.id)"
+              class="now-playing-badge"
+              :class="{ paused: !player.playing }"
+              aria-hidden="true"
+            >
+              <i></i><i></i><i></i>
+            </span>
           </span>
           <span class="playlist-name">{{ playlist.name }}</span>
           <!-- span 而非 button：外层已是 button，嵌套按钮是非法 HTML。 -->
@@ -584,6 +599,7 @@ function isActiveShortcut(tab: LibraryTab): boolean {
 }
 
 .playlist-cover {
+  position: relative;
   display: grid;
   flex: none;
   width: 26px;
@@ -611,6 +627,50 @@ function isActiveShortcut(tab: LibraryTab): boolean {
   width: 100%;
   height: 100%;
   object-fit: cover;
+}
+
+/* 当前播放队列来自此歌单时，整个封面覆盖一层均衡器「正在播放」标记。 */
+.now-playing-badge {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  background: rgba(0, 0, 0, 0.45);
+  backdrop-filter: blur(1px);
+}
+
+.now-playing-badge i {
+  width: 2px;
+  height: 4px;
+  border-radius: 1px;
+  background: #fff;
+  animation: sidebar-eq 0.9s ease-in-out infinite;
+}
+
+.now-playing-badge i:nth-child(2) {
+  animation-delay: 0.15s;
+}
+
+.now-playing-badge i:nth-child(3) {
+  animation-delay: 0.3s;
+}
+
+/* 暂停时停在固定高度，暗示「已暂停」而非静默消失。 */
+.now-playing-badge.paused i {
+  animation-play-state: paused;
+  height: 7px;
+}
+
+@keyframes sidebar-eq {
+  0%,
+  100% {
+    height: 4px;
+  }
+  50% {
+    height: 13px;
+  }
 }
 
 .playlist-name {

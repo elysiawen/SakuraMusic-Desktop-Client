@@ -59,6 +59,8 @@ interface PersonalSnapshot {
   position: number;
   playing: boolean;
   mode: PlayMode;
+  /** 个人队列来源的本地歌单 id，退出房间时一并还原，别把侧栏标记弄丢。 */
+  sourcePlaylistId: string | null;
 }
 
 function readStoredRoom(): string | null {
@@ -240,6 +242,7 @@ export const useRoomStore = defineStore('room', () => {
       position: player.currentTime,
       playing: player.playing,
       mode: player.mode,
+      sourcePlaylistId: player.sourcePlaylistId,
     };
     /*
      * 入房前就暂停落盘：服务端会在响应到达之前把房间快照推过来，那一刻播放器已被房间
@@ -367,6 +370,8 @@ export const useRoomStore = defineStore('room', () => {
     const roomTrackKey = view.queue[view.index]?.key ?? null;
     player.queue = view.queue.map(toUnified);
     player.index = loadedKey && loadedKey === roomTrackKey ? view.index : -1;
+    // 队列已换成房间共享队列，不再来自某个本地歌单，清掉侧栏的「正在播放」标记。
+    player.sourcePlaylistId = null;
   }
 
   function applyRoom(

@@ -29,7 +29,7 @@ interface StoredTheme {
   petals?: boolean;
 }
 
-const STORAGE_KEY = 'sakura.desktop.theme';
+export const STORAGE_KEY = 'sakura.desktop.theme';
 
 function loadStored(): StoredTheme {
   try {
@@ -116,6 +116,14 @@ export const useThemeStore = defineStore('theme', () => {
     petals.value = !petals.value;
   }
 
+  /** 重新从 localStorage 读取并应用。供独立窗口（托盘菜单等）跨窗口同步主题色。 */
+  function reload(): void {
+    const stored = loadStored();
+    if (isMode(stored.mode)) mode.value = stored.mode;
+    if (isPalette(stored.palette)) palette.value = stored.palette;
+    if (stored.petals !== undefined) petals.value = stored.petals;
+  }
+
   return {
     mode,
     palette,
@@ -123,6 +131,7 @@ export const useThemeStore = defineStore('theme', () => {
     resolvedMode,
     paletteInfo,
     init,
+    reload,
     setMode,
     setPalette,
     togglePetals,

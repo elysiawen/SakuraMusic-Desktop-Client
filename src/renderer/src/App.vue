@@ -4,6 +4,7 @@ import { useRouter } from 'vue-router';
 import ToastHost from '@/components/common/ToastHost.vue';
 import { useDesktopLyricSync } from '@/composables/useDesktopLyricSync';
 import { useTaskbarPreview } from '@/composables/useTaskbarPreview';
+import { useTrayMenuSync } from '@/composables/useTrayMenuSync';
 import { useAuthStore } from '@/stores/auth';
 import { usePlayerStore } from '@/stores/player';
 
@@ -15,6 +16,8 @@ const player = usePlayerStore();
 useDesktopLyricSync();
 // Windows 任务栏缩略图预览：卡片素材与缩略图按钮命令，非 Windows 内部直接返回。
 useTaskbarPreview();
+// 自绘托盘菜单：推播放快照、执行菜单发来的动作。
+useTrayMenuSync();
 
 /**
  * 会话过期统一在 API 客户端里派发事件，这里只负责收尾：

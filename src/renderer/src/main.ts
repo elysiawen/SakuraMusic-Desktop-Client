@@ -4,8 +4,9 @@ import { APP_NAME } from '@shared/constants';
 import App from './App.vue';
 import LyricWindow from './lyric/LyricWindow.vue';
 import NowPlayingWindow from './nowPlaying/NowPlayingWindow.vue';
+import TrayMenu from './tray/TrayMenu.vue';
 import { router } from './router';
-import { useThemeStore } from './stores/theme';
+import { STORAGE_KEY, useThemeStore } from './stores/theme';
 import { finishBootWhenReady, hideBootSplash } from './utils/bootSplash';
 import './styles/index.css';
 
@@ -19,7 +20,9 @@ document.title =
     ? `${APP_NAME} - NowPlaying`
     : windowKind === 'lyric'
       ? `${APP_NAME} - Lyric`
-      : APP_NAME;
+      : windowKind === 'tray'
+        ? `${APP_NAME} - 托盘菜单`
+        : APP_NAME;
 
 // 桌面歌词窗口用同一个入口：`?window=lyric` 时只挂歌词视图，不加载整个应用。
 if (windowKind === 'lyric') {
@@ -36,6 +39,20 @@ if (windowKind === 'lyric') {
   const app = createApp(NowPlayingWindow);
   app.use(pinia);
   app.use(router);
+  app.mount('#app');
+} else if (windowKind === 'tray') {
+  // 托盘菜单：只挂菜单组件，但需要 theme store 让开关等颜色跟随全局主题色。
+  hideBootSplash();
+  const pinia = createPinia();
+  const theme = useThemeStore(pinia);
+  theme.init();
+  // 跨窗口同步：主窗修改主题色会持久化到 localStorage，托盘窗口作为独立渲染
+  // 进程通过 storage 事件感知并重读，保证菜单打开时颜色与主窗实时一致。
+  window.addEventListener('storage', (event) => {
+    if (event.key === STORAGE_KEY) theme.reload();
+  });
+  const app = createApp(TrayMenu);
+  app.use(pinia);
   app.mount('#app');
 } else {
   const pinia = createPinia();

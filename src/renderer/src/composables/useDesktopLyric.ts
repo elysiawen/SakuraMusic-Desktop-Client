@@ -30,11 +30,8 @@ export function useDesktopLyric(): {
   const enabled = computed(() => config.value?.desktopLyric === true);
 
   async function toggle(): Promise<void> {
-    // 重新打开时顺手解除锁定，免得窗口出现在奇怪状态。
-    config.value = await window.sakura.updateConfig({
-      desktopLyric: !enabled.value,
-      lyricLocked: false,
-    });
+    // 锁定状态跟随配置保留：重新打开后仍是上次的锁定/解锁状态。
+    config.value = await window.sakura.updateConfig({ desktopLyric: !enabled.value });
   }
 
   return { enabled, toggle };
