@@ -198,6 +198,7 @@ onBeforeUnmount(() => {
           aria-label="搜索"
           @focus="historyOpen = true"
           @click="historyOpen = true"
+          @input="historyOpen = false"
           @keydown.esc="historyOpen = false"
         />
         <button
