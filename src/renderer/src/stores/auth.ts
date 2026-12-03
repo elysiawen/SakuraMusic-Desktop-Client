@@ -115,6 +115,24 @@ export const useAuthStore = defineStore('auth', () => {
     }
   }
 
+  /** 扫码登录：二维码已在手机端确认，用 token 换取会话。 */
+  async function loginWithQr(token: string): Promise<void> {
+    busy.value = true;
+    errorMessage.value = '';
+    try {
+      await apiRequest<{ user: SakuraUser }>(
+        `/api/auth/qr/${encodeURIComponent(token)}/login`,
+        { method: 'POST' },
+      );
+      await loadMe();
+    } catch (error) {
+      errorMessage.value = error instanceof Error ? error.message : '扫码登录失败';
+      throw error;
+    } finally {
+      busy.value = false;
+    }
+  }
+
   /** 退出 / 改密 / 删号共用：清空内存里的身份，并让主进程丢掉本机会话。 */
   async function dropSession(): Promise<void> {
     user.value = null;
@@ -187,6 +205,7 @@ export const useAuthStore = defineStore('auth', () => {
     changeServer,
     login,
     register,
+    loginWithQr,
     logout,
     updateProfile,
     changePassword,

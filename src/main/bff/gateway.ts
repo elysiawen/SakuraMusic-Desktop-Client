@@ -72,10 +72,17 @@ function buildOptions(
   const isHttps = url.protocol === 'https:';
 
   const cookie = sessionCookieHeader();
+  // 统一客户端标识：后台会话列表靠它一眼分出桌面端与系统。
+  const clientPlatform =
+    process.platform === 'win32'
+      ? 'Windows'
+      : process.platform === 'darwin'
+        ? 'macOS'
+        : 'Linux';
   const merged: HeaderMap = {
     Accept: 'application/json',
     'Accept-Encoding': 'identity',
-    'User-Agent': `SakuraDesktop/${app.getVersion()}`,
+    'User-Agent': `SakuraMusic/${app.getVersion()} (Desktop; ${clientPlatform})`,
     ...headers,
   };
   if (cookie) merged.Cookie = cookie;

@@ -1,6 +1,8 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { computed, onBeforeUnmount, ref } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
+import QRCode from 'qrcode';
+import { ApiError, apiRequest } from '@/api/client';
 import AppIcon from '@/components/common/AppIcon.vue';
 import SakuraPetals from '@/components/common/SakuraPetals.vue';
 import BareTitleBar from '@/components/layout/BareTitleBar.vue';
@@ -8,7 +10,7 @@ import { useToast } from '@/composables/useToast';
 import { useAuthStore } from '@/stores/auth';
 import { useThemeStore } from '@/stores/theme';
 
-type AuthTab = 'login' | 'register';
+type AuthTab = 'login' | 'qr' | 'register';
 
 const auth = useAuthStore();
 const theme = useThemeStore();
@@ -27,16 +29,147 @@ const canSubmit = computed(
   () => username.value.trim().length >= 3 && password.value.length >= 8 && !submitting.value,
 );
 
-const headline = computed(() => (tab.value === 'login' ? '欢迎回来。' : '从这里开始。'));
-const lede = computed(() =>
-  tab.value === 'login'
+const headline = computed(() => {
+  if (tab.value === 'qr') return '扫一扫，直接进来。';
+  return tab.value === 'login' ? '欢迎回来。' : '从这里开始。';
+});
+const lede = computed(() => {
+  if (tab.value === 'qr') return '用已登录的手机端扫码确认，这台电脑就会接上同一个账号。';
+  return tab.value === 'login'
     ? '登录后即可读取你在服务器上的歌单、收藏与设备状态。'
-    : '注册一个账号，把两个平台的音乐收进同一个地方。',
+    : '注册一个账号，把两个平台的音乐收进同一个地方。';
+});
+
+const tabLabel = computed(() =>
+  tab.value === 'login' ? '登录' : tab.value === 'qr' ? '扫码登录' : '注册',
 );
 
-function switchTab(next: AuthTab): void {
-  tab.value = next;
+/* ------------------------------ 扫码登录 ------------------------------ */
+
+type QrPhase = 'idle' | 'loading' | 'pending' | 'scanned' | 'confirmed' | 'expired' | 'cancelled' | 'error';
+
+interface QrCreateResult {
+  token: string;
+  payload: string;
+  expiresAt: string;
 }
+
+interface QrState {
+  status: 'pending' | 'scanned' | 'confirmed' | 'consumed' | 'expired' | 'cancelled';
+  user: { username: string; nickname: string } | null;
+}
+
+const qrPhase = ref<QrPhase>('idle');
+const qrImage = ref('');
+const qrScanner = ref<QrState['user']>(null);
+const qrError = ref('');
+let qrToken = '';
+let qrTimer: ReturnType<typeof setTimeout> | null = null;
+
+function clearQrTimer(): void {
+  if (qrTimer !== null) {
+    clearTimeout(qrTimer);
+    qrTimer = null;
+  }
+}
+
+function stopQr(): void {
+  clearQrTimer();
+  const token = qrToken;
+  qrToken = '';
+  if (token) {
+    void apiRequest(`/api/auth/qr/${encodeURIComponent(token)}`, { method: 'DELETE' }).catch(
+      () => undefined,
+    );
+  }
+}
+
+async function startQr(): Promise<void> {
+  stopQr();
+  qrPhase.value = 'loading';
+  qrError.value = '';
+  qrScanner.value = null;
+  try {
+    const result = await apiRequest<QrCreateResult>('/api/auth/qr', { method: 'POST' });
+    qrToken = result.token;
+    // 固定白底深码，避免深色主题下二维码对比度不足扫不出来。
+    qrImage.value = await QRCode.toDataURL(result.payload, {
+      width: 300,
+      margin: 1,
+      color: { dark: '#1b1f2a', light: '#ffffff' },
+    });
+    qrPhase.value = 'pending';
+    scheduleQrPoll();
+  } catch (error) {
+    qrPhase.value = 'error';
+    qrError.value = error instanceof Error ? error.message : '二维码生成失败';
+  }
+}
+
+function scheduleQrPoll(): void {
+  clearQrTimer();
+  qrTimer = setTimeout(pollQr, 1400);
+}
+
+async function pollQr(): Promise<void> {
+  qrTimer = null;
+  if (!qrToken) return;
+  const token = qrToken;
+  try {
+    const state = await apiRequest<QrState>(`/api/auth/qr/${encodeURIComponent(token)}`);
+    if (qrToken !== token) return;
+
+    if (state.status === 'pending') {
+      qrPhase.value = 'pending';
+    } else if (state.status === 'scanned') {
+      qrPhase.value = 'scanned';
+      qrScanner.value = state.user;
+    } else if (state.status === 'confirmed') {
+      qrPhase.value = 'confirmed';
+      clearQrTimer();
+      try {
+        await auth.loginWithQr(token);
+        qrToken = '';
+        toast.success('扫码登录成功');
+        const target =
+          typeof route.query.redirect === 'string' && route.query.redirect.startsWith('/')
+            ? route.query.redirect
+            : '/';
+        await router.replace(target);
+      } catch (error) {
+        qrToken = '';
+        qrPhase.value = 'expired';
+        qrError.value = error instanceof Error ? error.message : '登录失败，请刷新二维码重试';
+      }
+      return;
+    } else {
+      qrPhase.value = state.status === 'cancelled' ? 'cancelled' : 'expired';
+      clearQrTimer();
+      qrToken = '';
+      return;
+    }
+  } catch (error) {
+    if (qrToken !== token) return;
+    // 服务端明确说二维码不存在 / 已失效时停掉轮询；网络抖动才继续重试。
+    if (error instanceof ApiError && (error.status === 404 || error.code.startsWith('qr_'))) {
+      qrPhase.value = 'expired';
+      qrError.value = error.message;
+      qrToken = '';
+      clearQrTimer();
+      return;
+    }
+    qrError.value = error instanceof Error ? error.message : '网络波动，正在重试';
+  }
+  scheduleQrPoll();
+}
+
+function switchTab(next: AuthTab): void {
+  if (tab.value === 'qr' && next !== 'qr') stopQr();
+  tab.value = next;
+  if (next === 'qr') void startQr();
+}
+
+onBeforeUnmount(stopQr);
 
 async function submit(): Promise<void> {
   if (!canSubmit.value) return;
@@ -70,7 +203,7 @@ async function changeServer(): Promise<void> {
 <template>
   <div class="auth-page">
     <SakuraPetals v-if="theme.petals" />
-    <BareTitleBar :label="tab === 'login' ? '登录' : '注册'" />
+    <BareTitleBar :label="tabLabel" />
 
     <div class="auth-layout">
       <section class="brand-panel">
@@ -90,7 +223,7 @@ async function changeServer(): Promise<void> {
       </section>
 
       <section class="auth-card glass-strong">
-        <div class="tabs" role="tablist" aria-label="登录或注册">
+        <div class="tabs" role="tablist" aria-label="登录、扫码或注册">
           <button
             type="button"
             role="tab"
@@ -105,6 +238,16 @@ async function changeServer(): Promise<void> {
             type="button"
             role="tab"
             class="tab"
+            :class="{ active: tab === 'qr' }"
+            :aria-selected="tab === 'qr'"
+            @click="switchTab('qr')"
+          >
+            扫码
+          </button>
+          <button
+            type="button"
+            role="tab"
+            class="tab"
             :class="{ active: tab === 'register' }"
             :aria-selected="tab === 'register'"
             @click="switchTab('register')"
@@ -113,7 +256,7 @@ async function changeServer(): Promise<void> {
           </button>
         </div>
 
-        <form class="auth-form" @submit.prevent="submit">
+        <form v-if="tab !== 'qr'" class="auth-form" @submit.prevent="submit">
           <div class="field">
             <label class="field-label" for="username">用户名</label>
             <input
@@ -172,7 +315,40 @@ async function changeServer(): Promise<void> {
           </button>
         </form>
 
-        <p class="switch-hint">
+        <div v-else class="qr-login">
+          <div class="qr-frame">
+            <img v-if="qrImage" :src="qrImage" alt="扫码登录二维码" />
+            <div v-if="qrPhase === 'loading'" class="qr-overlay">正在生成二维码…</div>
+            <div v-else-if="qrPhase === 'scanned'" class="qr-overlay">
+              <strong>已扫码</strong>
+              <span>{{ qrScanner?.nickname || qrScanner?.username }} 请在手机上确认</span>
+            </div>
+            <div v-else-if="qrPhase === 'confirmed'" class="qr-overlay">
+              <strong>正在登录…</strong>
+            </div>
+            <div
+              v-else-if="qrPhase === 'expired' || qrPhase === 'cancelled' || qrPhase === 'error'"
+              class="qr-overlay"
+            >
+              <strong>
+                {{
+                  qrPhase === 'expired'
+                    ? '二维码已过期'
+                    : qrPhase === 'cancelled'
+                      ? '二维码已取消'
+                      : '二维码生成失败'
+                }}
+              </strong>
+              <button class="btn btn-ghost qr-refresh" type="button" @click="startQr">
+                刷新二维码
+              </button>
+            </div>
+          </div>
+          <p class="qr-hint">打开 Sakura Music 手机端 → 我的 → 扫一扫登录</p>
+          <p v-if="qrError && qrPhase !== 'expired'" class="qr-error">{{ qrError }}</p>
+        </div>
+
+        <p v-if="tab !== 'qr'" class="switch-hint">
           <template v-if="tab === 'login'">
             还没有账号？
             <button type="button" @click="switchTab('register')">注册一个</button>
@@ -185,7 +361,8 @@ async function changeServer(): Promise<void> {
 
         <footer class="card-footer">
           <AppIcon name="lock" :size="13" />
-          <span>密码只发送到你自己的服务器，不会经过第三方。</span>
+          <span v-if="tab !== 'qr'">密码只发送到你自己的服务器，不会经过第三方。</span>
+          <span v-else>二维码 2 分钟内有效，确认后这台电脑会自动登录。</span>
         </footer>
       </section>
     </div>
@@ -292,7 +469,7 @@ async function changeServer(): Promise<void> {
 
 .tabs {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(3, 1fr);
   gap: 4px;
   padding: 4px;
   border: 1px solid var(--border);
@@ -316,6 +493,74 @@ async function changeServer(): Promise<void> {
   background: var(--surface-strong);
   color: var(--text);
   box-shadow: var(--shadow-sm);
+}
+
+/* 扫码登录：二维码固定白底深码，不跟随深色主题。 */
+.qr-login {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  margin-top: 22px;
+  padding-bottom: 4px;
+}
+
+.qr-frame {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 244px;
+  height: 244px;
+  padding: 10px;
+  border-radius: var(--radius-lg);
+  background: #fff;
+  box-shadow: var(--shadow-md);
+}
+
+.qr-frame img {
+  width: 100%;
+  height: 100%;
+  border-radius: 8px;
+}
+
+.qr-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
+  padding: 20px;
+  border-radius: var(--radius-lg);
+  background: rgba(255, 255, 255, 0.94);
+  color: #2a2f3a;
+  font-size: 13px;
+  line-height: 1.6;
+  text-align: center;
+}
+
+.qr-overlay strong {
+  font-size: 15px;
+}
+
+.qr-refresh {
+  padding: 6px 12px;
+  font-size: 12px;
+}
+
+.qr-hint {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-faint);
+  text-align: center;
+}
+
+.qr-error {
+  margin: 0;
+  font-size: 12px;
+  color: var(--danger);
+  text-align: center;
 }
 
 .auth-form {
