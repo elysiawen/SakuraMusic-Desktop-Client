@@ -73,6 +73,9 @@ export const connectApi = {
       body: { deviceId, state },
     }),
 
+  /** 对时：往返测量服务端此刻的时间（见 docs/connect-protocol.md 6.4）。 */
+  time: () => apiRequest<{ serverNow: number }>('/api/connect/time', { method: 'POST' }),
+
   sendCommand: (input: {
     deviceId: string;
     target: string;

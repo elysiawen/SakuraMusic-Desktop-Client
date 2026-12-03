@@ -1130,6 +1130,19 @@ export const usePlayerStore = defineStore('player', () => {
     persistSoon();
   }
 
+  /**
+   * 微调播放速率（跟随同步用）。
+   *
+   * 小偏差靠 1±0.05 追比 seek 便宜得多：seek 要重新缓冲、会卡一下，而 ±5% 在
+   * `preservesPitch` 下只是轻微变速，听感上几乎察觉不到。用完必须复位为 1。
+   */
+  function setPlaybackRate(rate: number): void {
+    const element = ensureAudio();
+    const next = Math.min(1.1, Math.max(0.9, rate));
+    if (element.playbackRate === next) return;
+    element.playbackRate = next;
+  }
+
   function toggleMute(): void {
     const element = ensureAudio();
     element.muted = !element.muted;
@@ -1516,6 +1529,7 @@ export const usePlayerStore = defineStore('player', () => {
     toggle,
     seek,
     setVolume,
+    setPlaybackRate,
     toggleMute,
     setMode,
     /** 房间期间暂停个人现场落盘（退出房间时恢复并写回一次）。 */
