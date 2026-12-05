@@ -694,6 +694,8 @@ export interface MiPlayRuntimeStatus {
   durationSeconds?: number;
   /** 是否暂停。注意 `phase` 在暂停时仍是 `streaming`。 */
   paused?: boolean;
+  /** 这首放完了（AU 全部送完且都播到了）。自动切歌靠它。 */
+  finished?: boolean;
 }
 
 /**
@@ -760,4 +762,10 @@ export interface MiPlayApi {
    * 没有这个反馈，几秒内就能把队列灌爆，一丢帧就等于丢歌。
    */
   queueDepth: (id: string) => Promise<number>;
+  /**
+   * 告诉主进程「这首的 AU 已经推完了」。
+   *
+   * 主进程据此判断播完并触发自动切歌。
+   */
+  sourceEnded: (id: string) => void;
 }

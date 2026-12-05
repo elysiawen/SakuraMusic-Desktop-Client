@@ -155,19 +155,30 @@ export const useMiPlayCoordinator = defineStore('miplay-coordinator', () => {
      * 让 miplay store 能重启音频管线。
      *
      * 管线住在 composable 里，store 拿不到，所以用回调注入。
-     * seek 时 store 调这里：从目标位置重新解码编码。
+     * seek / 切歌都走这里：从目标位置重新解码编码。
+     *
+     * **不要先 `capture.stop()` 再 `capture.start()`。**
+     *
+     * `stop()` 会清掉 PCM 缓存（`cachedSrc` / `cachedPcm`），
+     * 于是切歌要重新 fetch + `decodeAudioData` 整首歌（36 MB FLAC 约 1 秒），
+     * 电视那边还在放上一首，用户看到的就是「切歌不生效，要拖一下进度条才切」。
+     *
+     * 而拖进度条走的是 `player.seek()` → `miplay.seek()` → 这里，
+     * 之前那次缓存还在（因为 `seek()` 不调 stop），所以立刻生效——
+     * 这正是「拖一下进度条就切过来了」的原因。
+     *
+     * `capture.start()` 自己会 `closeResources()`（同步关编码器和 AudioContext）
+     * 并取新 token，不需要外部先 stop。缓存也就保住了。
      */
     miplay.setAudioRestarter((id, startMs) => {
       const src = currentAudioSrc();
       if (!src) {
-        console.warn('[MiPlay] seek 后没有可用音频源');
+        console.warn('[MiPlay] 重启音频管线时没有可用音频源');
         return;
       }
-      console.log(`[MiPlay] seek 到 ${startMs} ms，重启音频管线`);
-      void capture.stop().then(() => {
-        void capture.start(id, src, { startS: startMs / 1000 }).catch((e) => {
-          console.error('[MiPlay] seek 后音频管线失败:', e);
-        });
+      console.log(`[MiPlay] 从 ${startMs} ms 重启音频管线`);
+      void capture.start(id, src, { startS: startMs / 1000 }).catch((e) => {
+        console.error('[MiPlay] 重启音频管线失败:', e);
       });
     });
 
@@ -233,26 +244,40 @@ export const useMiPlayCoordinator = defineStore('miplay-coordinator', () => {
         lastPlaying = playing;
       },
     );
+    /*
+     * 注意这个 watcher 和切歌的关系。
+     *
+     * `player.start()` 在推新歌之前会先 `playing.value = false`，
+     * 于是这里会 `capture.suspend()`。而新管线的编码循环开头就是
+     * `while (suspended) await sleep(50)`——新歌推不出任何 AU，没声音。
+     *
+     * 解法在 `miplay.playTrack()`：切歌分支里重启管线**之前**
+     * 先 `miplay.play(deviceId)`，那会把 `player.playing` 翻回 true，
+     * 这个 watcher 随即 `capture.resume()`。
+     *
+     * 两者顺序不能反，否则 suspend 会落在 resume 之后。
+     */
 
-    // 3. player 切歌 → 停旧管线、重启编码、重上报元数据
+    /*
+     * 3. player 切歌 → 重推元数据。
+     *
+     * **不在这里重启音频管线。**
+     *
+     * 这个 watcher 在 `next()` 改 index 的瞬间就触发了，那时 `start()`
+     * 还在解析新歌地址（`resolvePlay` 要走网络），`element.src` 仍是上一首。
+     * 此时重启管线会把**旧歌再编码一遍**推给电视——用户看到的就是
+     * 「手动下一首还是这首歌」。
+     *
+     * 真正的重启由 `miplay.playTrack()` 负责：它在解析完成、`element.src`
+     * 已换成新歌之后才被调用。这里只补元数据。
+     */
     watch(
       () => player.current?.key,
       async () => {
         const id = miplay.activeId;
         if (!id) return;
         try {
-          // 切歌从 0 开始
-          await window.sakura.miplay.seekToStart(id, 0);
           await pushMediaInfo(id);
-
-          // 新曲目要重新解码编码
-          await capture.stop();
-          const src = currentAudioSrc();
-          if (src) {
-            void capture.start(id, src).catch((e) => {
-              console.error('[MiPlay] 切歌后音频管线失败:', e);
-            });
-          }
         } catch { /* ignore */ }
       },
     );

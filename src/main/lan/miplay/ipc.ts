@@ -5,6 +5,7 @@
  * 开关由主进程配置 `miplayEnabled` 驱动——关掉时所有通道返回空值/直接拒绝。
  */
 
+import { ipcMain } from 'electron';
 import { MiPlayManager, type MiPlayRendererInfo, type MiPlayRuntimeStatus } from './manager.js';
 import { createIpcGate } from '../ipcGate';
 
@@ -114,6 +115,30 @@ export function registerMiPlayIpc(initialEnabled = true): void {
         lyricsBase64: typeof o.lyricsBase64 === 'string' ? o.lyricsBase64 : undefined,
       });
     }
+  });
+
+  /**
+   * 渲染侧编码结束（这首没有更多 AU 了）。
+   *
+   * 没有这个信号，主进程分不清「送完」和「还在编码」，
+   * 就没法判断播完，自动切下一首永远不会触发。
+   *
+   * **必须用 `ipcMain.on`，不能用 `handle`。**
+   *
+   * 渲染侧是 `ipcRenderer.send`（单向通知，不关心返回值），
+   * 而 `handle` 内部是 `ipcMain.handle`，只响应 `invoke`。
+   * 两者通道名一样但对不上，`send` 过来的消息主进程永远收不到——
+   * 自动切歌就永远不触发。
+   */
+  /*
+   * 先摘掉旧的，避免 registerMiPlayIpc 被重复调用时累积监听器。
+   * `ipcMain.on` 不像 `ipcMain.handle` 那样会覆盖同名通道，
+   * 重复注册会让同一帧被处理多次。
+   */
+  ipcMain.removeAllListeners('miplay:source-ended');
+  ipcMain.on('miplay:source-ended', (_event, id: unknown) => {
+    if (!enabled) return;
+    if (typeof id === 'string') manager.markSourceEnded(id);
   });
 
   handle('miplay:release', async (id: unknown): Promise<void> => {

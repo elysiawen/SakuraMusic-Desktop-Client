@@ -119,13 +119,34 @@ export class MiPlayManager {
     const info = this.cache.get(id);
     if (!info) throw new Error(`设备 ${id} 未发现，请先扫描或手动添加`);
 
-    // 如果已有会话在跑，先 stop
+    /*
+     * 先注册会话，再启动。
+     *
+     * 顺序不能反。`session.start()` 要跑完整套握手（0x0028 → 0x1403）
+     * 加上反向连接和 RTSP，通常两三秒。这期间如果 `sessions` 里还没有它，
+     * `status()` 会返回 null → 渲染侧 `refresh()` 返回 false →
+     * 轮询失败计数每 1.5 秒加一，五次之后就 `detachRemote()`，
+     * 把 `remote` 清空、声音退回本机。
+     *
+     * 用户看到的是：手动切歌后歌名封面都换好了，但声音从电脑出来。
+     *
+     * 先 `set` 进去，`status()` 在握手期间就能返回 `bootstrapping` 状态，
+     * 轮询不会失败。
+     */
     const existing = this.sessions.get(id);
     if (existing) existing.stop();
 
     const session = new MiPlaySession(info.host, { audioSrc, audioHeaders });
-    await session.start();
     this.sessions.set(id, session);
+
+    try {
+      await session.start();
+    } catch (e) {
+      // 起不来就摘掉，别在表里留一个坏会话让轮询一直读到错误状态
+      this.sessions.delete(id);
+      throw e;
+    }
+
     return { ...session.status, id };
   }
 
@@ -151,6 +172,15 @@ export class MiPlayManager {
    */
   queueDepth(id: string): number {
     return this.sessions.get(id)?.queueDepth ?? 0;
+  }
+
+  /**
+   * 渲染侧编码结束（这首没有更多 AU 了）。
+   *
+   * 主进程据此判断播完，播完才能让渲染侧切下一首。
+   */
+  markSourceEnded(id: string): void {
+    this.sessions.get(id)?.markSourceEnded();
   }
 
   /* ---------- 播放控制 ---------- */

@@ -11,11 +11,9 @@ Thumbs.db
 smoke*.png
 mock.log
 
+# VS Code Local History 扩展自动生成的快照
+.history/
 
+# 本地诊断脚本（协议比对、字节级校验、链路检查），不进仓库
 /diag
-
-# 诊断脚本 esbuild 出来的中间产物
-diag/*.mjs
-!diag/run_all_diag.mjs
-
 

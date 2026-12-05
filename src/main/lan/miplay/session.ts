@@ -313,6 +313,8 @@ export interface MiPlaySessionStatus {
   durationSeconds: number;
   /** 是否暂停。注意 phase 在暂停时仍是 'streaming'。 */
   paused: boolean;
+  /** 这首放完了（所有 AU 送完且都播到了）。 */
+  finished: boolean;
 }
 
 export class MiPlaySession {
@@ -339,6 +341,8 @@ export class MiPlaySession {
   private timeOffsetUs = 0;
   private playbackDelayUs: number;
   private ausWritten = 0;
+  /** 最后一次成功送出 AU 的墙钟时刻（µs）。用于 AU 送完后继续推算播放位置。 */
+  private lastSendUs = 0;
   private lastPtsUs = 0;
   private error = '';
   private mediaTitle = '';
@@ -354,6 +358,19 @@ export class MiPlaySession {
    * 重新灌 14 帧只会让跳转多等 300 ms。
    */
   private hotSeek = false;
+  /**
+   * 这首放完了吗。
+   *
+   * 推流模式下电视不会主动告诉我们「播完」——它只会静下来等新数据。
+   * 判定条件：所有 AU 都送出去了、队列空了、而且已经过了
+   * 「最后一个 AU 播到电视」的时刻。
+   *
+   * 没有这个标志，`phase` 会永远停在 'streaming'，
+   * 渲染侧的 `output.stopped` 永远是 false，自动切下一首就永远不会触发。
+   */
+  private finished = false;
+  /** 渲染侧是否已经编码结束（没有更多 AU）。 */
+  private sourceEnded = false;
   /** 下一次取到 AU 时要不要重置节奏基准（seekToStart 置位）。 */
   private pendingReanchor = false;
   /** 最近一次上报的完整元数据，PLAY 之后补推用。 */
@@ -704,13 +721,18 @@ export class MiPlaySession {
     this.positionTimer = setInterval(() => {
       if (this.stopped || !this.ctrl || this.paused) return;
       try {
-        // 已经送出去的媒体时长（含中途投送的起始偏移）
-        const sentUs = this.basePositionUs + this.streamSentCount * AU_US;
-
-        // 扣掉还在缓冲里、电视尚未播到的那一段
-        const playingUs = Math.max(0, sentUs - this.playbackDelayUs);
-
-        const posMs = Math.round(playingUs / 1000);
+        /*
+         * 用 `currentPositionMs()`，不要在这里重算一遍。
+         *
+         * 之前这里手写了「已送出 − 缓冲」的公式，和 `currentPositionMs()`
+         * 是两份实现。后来给 `currentPositionMs()` 加了
+         * 「AU 送完后按墙钟推进」和「streamSentCount 为 0 时返回起点」，
+         * 这里没同步——结果本机进度条（走 status.positionSeconds）
+         * 和电视收到的 SET_POSITION 是两套数字，越到结尾差得越多。
+         *
+         * 一份实现，两处共用。
+         */
+        const posMs = this.currentPositionMs();
         this.lastReportedPositionMs = posMs;
         this.ctrl.setPosition(posMs);
       } catch { /* 链路可能已断 */ }
@@ -847,8 +869,26 @@ export class MiPlaySession {
         const au = await this.source.nextAu(1000);
 
         if (!au) {
-          // 队列空但还在播（可能用户切换曲目了，正在过渡），再等一会
+          /*
+           * 队列空。
+           *
+           * 三种情况要分开：
+           *   1. 渲染侧已经编码完了（`sourceEnded`）→ 等最后一个 AU 播到，
+           *      然后置 finished，让渲染侧切下一首；
+           *   2. 还在编码（刚开始解码/编码慢）→ 继续等；
+           *   3. 用户切歌中 → 继续等。
+           *
+           * 之前这里无条件 continue，`phase` 永远停在 'streaming'，
+           * 渲染侧 `output.stopped` 永远 false，自动切下一首永远不触发。
+           */
+          this.checkFinished();
           continue;
+        }
+
+        // 又有数据了：说明是切歌/seek，清掉播完标记
+        if (this.finished) {
+          this.finished = false;
+          this.sourceEnded = false;
         }
 
         // 暂停中：丢掉 AU，但不退出（恢复后从当前时间继续）
@@ -892,6 +932,7 @@ export class MiPlaySession {
 
         this.streamSentCount++;
         this.ausWritten++;
+        this.lastSendUs = this.cfg.nowUs();
       }
     } catch (err) {
       this.error = err instanceof Error ? err.message : String(err);
@@ -1002,6 +1043,52 @@ export class MiPlaySession {
     this.sendTimeOffset(this.timeOffsetUs);
     this.hotSeek = hot;
     this.pendingReanchor = true;
+    // 重新开始：清掉播完标记
+    this.finished = false;
+    this.sourceEnded = false;
+
+    /*
+     * 清掉暂停态。
+     *
+     * 暂停时切歌 / 拖进度条，`paused` 还留着 true：
+     *   - `currentPositionMs()` 直接返回 `lastReportedPositionMs`，位置不动；
+     *   - `streamLoop` 里「暂停中：丢掉 AU」会把新推来的 AU 全丢掉；
+     *   - `startPositionReporting` 也整个跳过。
+     *
+     * 表现就是：暂停状态下切歌，新歌一点声音都没有，进度条也不动。
+     * seek 是一个明确的「从这里重新开始」的意图，理应解除暂停。
+     */
+    this.paused = false;
+
+    /*
+     * 位置归零，但**不要动 `mediaDurationMs`**。
+     *
+     * 清位置是必要的：切歌后那一瞬 `lastReportedPositionMs` 还停在上一首
+     * 播到的位置（比如 220000），配上新歌的短时长就会读到 100%，
+     * 进度条「跳一下到顶」。
+     *
+     * 但时长**绝对不能清**：拖动进度条走的也是这个方法，
+     * 清成 0 之后 `status.durationSeconds` 变成 0，
+     * 滑杆失去量程——用户反馈的「进度条拖不动」就是这个。
+     *
+     * 时长由 `setMediaInfo` 负责更新，切歌时渲染侧会推新的过来；
+     * 这中间短暂沿用上一首的时长是安全的，比滑杆卡死好得多。
+     */
+    this.lastReportedPositionMs = Math.round(Math.max(0, startMs));
+
+    /*
+     * 重置 `lastSendUs`。
+     *
+     * 不重置的话，切歌后 `sourceEnded` 还是 true（旧歌的状态）、
+     * `streamSentCount` 已经归零、而 `lastSendUs` 还停在上一首最后
+     * 一次送出的时刻。`currentPositionMs()` 会算：
+     *
+     *     elapsedUs = now - lastSendUs        // 可能好几秒
+     *     playingUs = 0 - delay + elapsedUs   // 直接冲到总时长
+     *
+     * 于是进度条在「0」和「到顶」之间来回跳——用户说的「蹦迪」。
+     */
+    this.lastSendUs = this.cfg.nowUs();
 
     console.log(
       `[miplay] 重新锚定时钟，起始位置 ${Math.round(startMs)} ms` +
@@ -1042,7 +1129,51 @@ export class MiPlaySession {
        * 渲染侧要判断「现在在不在放」必须看这个，不能看 phase。
        */
       paused: this.paused,
+      /** 这首放完了（所有 AU 送完且都播到了）。 */
+      finished: this.finished,
     };
+  }
+
+  /**
+   * 渲染侧编码结束（没有更多 AU 了）。
+   *
+   * 由 IPC 调用。主进程据此判断「这首放完了」。
+   */
+  markSourceEnded(): void {
+    this.sourceEnded = true;
+    console.log(`[miplay] 渲染侧编码结束（已送 ${this.ausWritten} AU），等待播完`);
+    this.checkFinished();
+  }
+
+  /**
+   * 判断这首是不是播完了，是就置 `finished`。
+   *
+   * 条件三条：
+   *   1. 渲染侧说没更多 AU 了（`sourceEnded`）；
+   *   2. 本地队列已经空了（全送出去了）；
+   *   3. 最后一个 AU 也已经播到电视——即「已送出时长 − 缓冲」达到了
+   *      这首的时长。
+   *
+   * 第 3 条不能省：AU 送完不等于播完，电视那边还压着 `playbackDelayUs`
+   * 的缓冲没放。
+   */
+  private checkFinished(): void {
+    if (this.finished || !this.sourceEnded) return;
+    if (this.source.length() > 0) return;
+
+    // 已经播到的位置（毫秒）
+    const playedMs = this.currentPositionMs();
+    const totalMs = this.mediaDurationMs;
+
+    // 不知道总时长时，用已送出的时长兜底
+    const targetMs = totalMs > 0
+      ? totalMs
+      : Math.round((this.basePositionUs + this.streamSentCount * AU_US) / 1000) - this.playbackDelayUs / 1000;
+
+    if (playedMs + 100 >= targetMs) {
+      this.finished = true;
+      console.log(`[miplay] 播完（${playedMs} / ${Math.round(targetMs)} ms）`);
+    }
   }
 
   /**
@@ -1055,9 +1186,48 @@ export class MiPlaySession {
    */
   private currentPositionMs(): number {
     if (this.paused) return Math.round(this.lastReportedPositionMs);
+
+    /*
+     * 刚 seek / 切歌完，还没有任何 AU 送出去。
+     *
+     * 这时 `streamSentCount === 0`，公式会算出 `basePositionUs - delay`
+     * （负数，被钳成 0 或很小的值），而电视那边其实已经从 `startMs`
+     * 开始播了。两者对不上，进度条就跳一下。
+     *
+     * 直接返回起始位置，等第一个 AU 送出后再走正常公式。
+     */
+    if (this.streamSentCount === 0) {
+      return Math.round(this.basePositionUs / 1000);
+    }
+
     const sentUs = this.basePositionUs + this.streamSentCount * AU_US;
-    const playingUs = Math.max(0, sentUs - this.playbackDelayUs);
-    return Math.round(playingUs / 1000);
+
+    /*
+     * AU 送完之后，播放点要按墙钟继续往前走。
+     *
+     * 只用 `streamSentCount` 的话，最后一个 AU 送出去之后它就冻住了，
+     * 播放位置永远停在「总时长 − 缓冲」——差那 800 ms 永远追不上，
+     * `checkFinished` 的 `playedMs + 100 >= targetMs` 永远不成立，
+     * 自动切下一首就永远不触发。
+     *
+     * 送完之后改用「最后一次送出时刻 + 已经过去的时间」推算：
+     * 电视没有新数据可播，就照着已送出的内容匀速往前放。
+     */
+    let playingUs = sentUs - this.playbackDelayUs;
+
+    if (this.sourceEnded) {
+      // 送完的时刻（墙钟）
+      const sentEndedUs = this.basePositionUs + this.streamSentCount * AU_US;
+      // 从「送完那一刻的播放点」开始，按真实时间往后走
+      const elapsedUs = Math.max(0, this.cfg.nowUs() - this.lastSendUs);
+      playingUs = sentEndedUs - this.playbackDelayUs + elapsedUs;
+      // 不能超过这首的总时长
+      if (this.mediaDurationMs > 0) {
+        playingUs = Math.min(playingUs, this.mediaDurationMs * 1000);
+      }
+    }
+
+    return Math.round(Math.max(0, playingUs) / 1000);
   }
 
   /* ---------- 清理 ---------- */

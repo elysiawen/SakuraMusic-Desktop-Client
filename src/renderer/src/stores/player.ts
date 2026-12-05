@@ -541,6 +541,16 @@ export const usePlayerStore = defineStore('player', () => {
       // 电台续播按「队列还剩几首」判断，与音频进度无关，解析新地址期间也照常检查。
       maybeRefill();
       if (resolvingSource) return;
+      /*
+       * 远端接管时，进度以设备为准，本机 audio 的位置一律不采信。
+       *
+       * 投送后本机 `<audio>` 是静音暂停的，它的 `currentTime` 停在投送那一刻，
+       * 而 `applyRemoteStatus` 每秒把设备位置写进 `currentTime`。
+       * 两个来源互相覆盖，进度条就在两个值之间来回跳——用户说的「蹦迪」。
+       *
+       * 同理 `playing` 也不能被本机 audio 的状态带偏。
+       */
+      if (remote.value) return;
       // playing 事件在某些缓冲恢复路径上可能不来；进度在走就说明确实在播。
       if (!element.paused && !playing.value) playing.value = true;
       currentTime.value = element.currentTime;
@@ -1072,7 +1082,11 @@ export const usePlayerStore = defineStore('player', () => {
       .then((fresh) => {
         if (!fresh) {
           remoteFailures += 1;
+          console.warn(
+            `[remote] refresh 失败 ${remoteFailures}/${REMOTE_MAX_FAILURES}`,
+          );
           if (remoteFailures >= REMOTE_MAX_FAILURES) {
+            console.warn('[remote] 连续失败达上限，收回本机播放');
             toast.error('设备失去响应，已收回本机播放');
             void detachRemote(true);
           }
@@ -1081,8 +1095,9 @@ export const usePlayerStore = defineStore('player', () => {
         remoteFailures = 0;
         applyRemoteStatus(output);
       })
-      .catch(() => {
+      .catch((e: unknown) => {
         remoteFailures += 1;
+        console.warn('[remote] refresh 抛错:', e);
       });
   }
 
@@ -1228,39 +1243,21 @@ export const usePlayerStore = defineStore('player', () => {
     if (!track) return;
 
     /*
-     * 远端接管时，起播不走本机 audio：把这一首推给设备，然后立刻返回。
-     * 进度、时长由轮询写回，控制条照样动。
+     * 远端接管时**也要解析音频地址**。
+     *
+     * 之前这里直接 `remote.value.playTrack()` 然后 return，
+     * 结果是切歌（下一首 / 自动切歌）时：
+     *   - 界面歌名换成了新的；
+     *   - 但 `<audio>` 的 src 还停在上一首；
+     *   - miplay 的 coordinator 从 `element.src` 取音频去编码，
+     *     于是把**旧歌又编码了一遍推给电视**。
+     *
+     * 用户看到的就是「手动下一首还是这首歌」。
+     *
+     * 现在远端模式走完整的解析流程拿到新 src，再交给设备。
      */
-    if (remote.value) {
-      loading.value = true;
-      error.value = '';
-      const at = pendingSeek;
-      pendingSeek = 0;
-      currentTime.value = at;
-      /*
-       * 先用曲目自带的时长填上，别等轮询：设备上报要一两秒，
-       * 这期间进度条是空的，看起来像「没投上」。
-       */
-      duration.value = track.durationMs > 0 ? track.durationMs / 1000 : 0;
-      /*
-       * 用 activeSource 而不是 track.sources[0]：前者考虑了用户的平台偏好，
-       * 和本机播放取歌词用的是同一套规则。用 [0] 会在「偏好 QQ 但默认源是网易」
-       * 时取到另一家的歌词，出现歌词和实际音频对不上的情况。
-       */
-      void loadLyric(activeSource.value);
-      updateMediaSession(track);
-      const ok = await remote.value.playTrack(track, at);
-      loading.value = false;
-      playing.value = ok;
-      /*
-       * 新的一首推上去了：换一个推送序号，这样「播完已处理」的凭证自动失效。
-       * 单曲循环会把同一首再推一遍，靠曲目 key 记的话第二次放完会被当成
-       * 「已经处理过」，于是又停在那里不动。
-       */
-      if (ok) remotePlaybackToken += 1;
-      if (!ok) error.value = '推送失败';
-      return;
-    }
+    const remoteOutput = remote.value;
+
 
     const source = activeSource.value;
     if (!source) {
@@ -1306,7 +1303,8 @@ export const usePlayerStore = defineStore('player', () => {
         srcSwapped = true;
         loadedKey = track.key;
         element.volume = volume.value;
-        element.muted = muted.value;
+        // 远端接管时本机必须静音：声音只从设备出
+        element.muted = remoteOutput ? true : muted.value;
         usingDirect.value = false;
         usingShared.value = false;
         directFallback = null;
@@ -1326,6 +1324,14 @@ export const usePlayerStore = defineStore('player', () => {
         void loadLyric(source);
         updateMediaSession(track);
 
+        if (remoteOutput) {
+          playing.value = false;
+          const ok = await remoteOutput.playTrack(track, currentTime.value);
+          playing.value = ok;
+          if (ok) remotePlaybackToken += 1;
+          if (!ok) error.value = '推送失败';
+          return;
+        }
         beginPlayback(element, token);
         return;
       }
@@ -1363,7 +1369,8 @@ export const usePlayerStore = defineStore('player', () => {
         srcSwapped = true;
         loadedKey = track.key;
         element.volume = volume.value;
-        element.muted = muted.value;
+        // 远端接管时本机必须静音：声音只从设备出
+        element.muted = remoteOutput ? true : muted.value;
         trial.value = shared.trial === true;
         actualQuality.value = shared.quality ?? resolved?.actualQuality ?? quality.value;
 
@@ -1378,6 +1385,14 @@ export const usePlayerStore = defineStore('player', () => {
         void loadLyric(source);
         updateMediaSession(track);
 
+        if (remoteOutput) {
+          playing.value = false;
+          const ok = await remoteOutput.playTrack(track, currentTime.value);
+          playing.value = ok;
+          if (ok) remotePlaybackToken += 1;
+          if (!ok) error.value = '推送失败';
+          return;
+        }
         beginPlayback(element, token);
 
         if (shared.trial) toast.info('共享的会员也拿不到完整音源，只能试听');
@@ -1405,7 +1420,8 @@ export const usePlayerStore = defineStore('player', () => {
       srcSwapped = true;
       loadedKey = track.key;
       element.volume = volume.value;
-      element.muted = muted.value;
+      // 远端接管时本机必须静音：声音只从设备出
+      element.muted = remoteOutput ? true : muted.value;
       trial.value = resolved.trial;
       actualQuality.value = resolved.actualQuality ?? quality.value;
 
@@ -1418,6 +1434,25 @@ export const usePlayerStore = defineStore('player', () => {
       probeAudioCache(source.platform, source.id, actualQuality.value, token);
       void loadLyric(source);
       updateMediaSession(track);
+
+      /*
+       * 远端接管：把这一首推给设备，本机不播。
+       *
+       * 这一支以前漏了，`beginPlayback()` 会把本机 `<audio>` 真的播起来，
+       * 于是切歌后声音从电脑出、而电视那边还停在上一首。
+       *
+       * `element.src` 在上面已经换成新歌地址了，所以
+       * `playTrack` 里 `currentAudioSrc()` 取到的是新歌——
+       * 音频管线重新编码的就是新歌。
+       */
+      if (remoteOutput) {
+        playing.value = false;
+        const ok = await remoteOutput.playTrack(track, currentTime.value);
+        playing.value = ok;
+        if (ok) remotePlaybackToken += 1;
+        if (!ok) error.value = '推送失败';
+        return;
+      }
 
       beginPlayback(element, token);
 

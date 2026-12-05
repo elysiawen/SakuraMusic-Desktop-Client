@@ -245,21 +245,79 @@ export const useMiPlayStore = defineStore('miplay', () => {
        * 会话建立和音频管线由 coordinator 负责（它监听 `player.current`
        * 和 `activeId`）。这里只需要确认会话在、并把起点对齐。
        */
+      /**
+       * 开始播放某首曲目（切歌也走这里）。
+       *
+       * 三件事：
+       *   1. 会话不在就建（`cast`）；
+       *   2. 会话已在就**重锚时钟**——新歌要从 0 开始，不能接着上一首的进度；
+       *   3. 通知 coordinator 重新编码新曲目。
+       *
+       * 第 2、3 步是「手动下一首还是同一首歌」的修复：
+       * 之前这里只 `cast`，会话已存在时什么都不做，于是电视继续播旧的那首，
+       * 而界面已经跳到下一首了。
+       */
       async playTrack(track: UnifiedTrack, startSeconds: number): Promise<boolean> {
         void track;
-        void startSeconds; // 起点对齐由 coordinator 的 watcher 负责
         try {
           /*
-           * 只负责建会话，别的都不做。
+           * 会话不在就建。
            *
-           * 起点对齐交给 coordinator 的 activeId watcher：它读
-           * `element.currentTime`，用那个位置起管线并 seekToStart。
+           * 会话已在（切歌）时**不要在这里重锚时钟**：
+           * coordinator 的 `player.current.key` watcher 会做这件事，
+           * 顺序是 seekToStart(0) → pushMediaInfo → stop → start。
            *
-           * 这里**绝不能**再 seek 一次——那会 stop() 掉刚起来的管线
-           * 再重新解码，而 stop() 会让旧 token 失效，
-           * 结果一个 AU 都推不上去（表现为「握手元数据都正常但没声音」）。
+           * 这里再调一次 seekToStart 会和 watcher 打架，
+           * 而 restartAudio 会 stop() 掉刚起来的管线，导致没声音。
            */
-          if (activeId.value !== deviceId) await cast(deviceId);
+          const at = Math.max(0, Math.round(startSeconds * 1000));
+
+          if (activeId.value !== deviceId) {
+            /*
+             * 首次投送：建会话。
+             *
+             * 音频管线由 coordinator 的 `activeId` watcher 启动——
+             * 这里不能再启动一次，否则两条循环同时往一个会话推 AU。
+             */
+            await cast(deviceId);
+          } else {
+            /*
+             * 切歌（手动下一首 / 自动切歌）：会话已经在。
+             *
+             * 这里必须**自己**重启管线，不能指望 coordinator 的
+             * `player.current.key` watcher——那个 watcher 在 `next()` 改
+             * index 的瞬间就触发了，那时 `start()` 还在解析新歌地址，
+             * `element.src` 仍是上一首，重新编码出来的是旧歌。
+             *
+             * 而 `playTrack` 是在解析完成、`element.src` 已换好之后才被调用的，
+             * 此时取 src 才是新歌。
+             *
+             * **先恢复播放态。**
+             *
+             * `start()` 在调这里之前先设了 `playing.value = false`，
+             * 那会触发 coordinator 的 `player.playing` watcher →
+             * `capture.suspend()`。而新管线的编码循环开头就是
+             * `while (suspended) await sleep(50)`，于是推不出任何 AU，
+             * 新歌一点声音都没有。
+             */
+            await window.sakura.miplay.seekToStart(deviceId, at);
+            /*
+             * 先让 player 回到「在播」状态。
+             *
+             * `start()` 在调这里之前设了 `playing.value = false`，
+             * coordinator 的 `player.playing` watcher 会因此
+             * `capture.suspend()`；而它的 `await pause()` 是 IPC，
+             * 所以 `suspend()` 一定晚于 `restartAudio()` 启动的 `start()`。
+             * 新管线的编码循环开头 `while (suspended)` 就卡住了，没声音。
+             *
+             * 这里把 `playing` 翻回 true，watcher 随即 `capture.resume()`。
+             * 顺序必须在 `restartAudio` 之前——它是同步调用，
+             * 会立刻开始 `capture.start()`。
+             */
+            player.playing = true;
+            await window.sakura.miplay.play(deviceId);
+            restartAudio?.(deviceId, at);
+          }
           return true;
         } catch (e) {
           console.error('[MiPlay] playTrack 失败:', e);
@@ -306,7 +364,21 @@ export const useMiPlayStore = defineStore('miplay', () => {
 
       get stopped(): boolean {
         const state = statuses.value[deviceId];
-        return !state || state.phase === 'stopped' || state.phase === 'error';
+        if (!state) return true;
+        /*
+         * 三种「停了」：
+         *   1. 会话已经停了 / 出错；
+         *   2. 这一首放完了（`finished`）——推流模式下电视不会主动回报
+         *      「播完」，是主进程按「AU 送完 + 队列空 + 播到时长」算出来的。
+         *
+         * 第 2 条是自动切下一首的关键：少了它，`phase` 永远停在 'streaming'，
+         * `stopped` 永远 false，`applyRemoteStatus` 里的切歌分支永远不进去。
+         */
+        return (
+          state.phase === 'stopped' ||
+          state.phase === 'error' ||
+          state.finished === true
+        );
       },
 
       async setVolume(level: number): Promise<void> {

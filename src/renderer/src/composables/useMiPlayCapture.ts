@@ -155,6 +155,13 @@ export function useMiPlayCapture(): MiPlayCapture {
   /** 编码 [startAu, endAu) 这一段，中间按批做背压。 */
   async function encodeRange(token: number, startAu: number, endAu: number): Promise<void> {
     if (!encoder) return;
+    /*
+     * `pcm` 可能已经被并发的 start() 清空（它开头会 `pcm = []`）。
+     * 空数组时 `pcm[pcm.length - 1]` 是 `pcm[-1]` → `undefined`，
+     * 下面读 `src.length` 会抛 TypeError，整条管线挂掉。
+     */
+    if (pcm.length === 0) return;
+
     const AudioDataCtor = (window as unknown as { AudioData: WC }).AudioData;
 
     for (let k = startAu; k < endAu; k++) {
@@ -164,6 +171,7 @@ export function useMiPlayCapture(): MiPlayCapture {
       const planar = new Float32Array(SAMPLES_PER_AU * CHANNELS);
       for (let c = 0; c < CHANNELS; c++) {
         const src = pcm[Math.min(c, pcm.length - 1)];
+        if (!src) continue;
         const n = Math.max(0, Math.min(SAMPLES_PER_AU, src.length - base));
         if (n > 0) planar.set(src.subarray(base, base + n), c * SAMPLES_PER_AU);
       }
@@ -209,7 +217,16 @@ export function useMiPlayCapture(): MiPlayCapture {
     running = true;
     suspended = false;
     cursor = 0;
-    pcm = [];
+    /*
+     * 不要 `pcm = []`。
+     *
+     * 旧循环（如果还在跑）持有的是同一个模块级变量。这里清空会让它
+     * 在 `encodeRange` 里读到 `pcm[-1]` → undefined → TypeError。
+     *
+     * 新循环马上会在下面重新赋值 `pcm`；旧循环靠 `token !== loopToken`
+     * 在下一个检查点自己退出，不需要在这里破坏它的数据。
+     */
+    totalAu = 0;
 
     try {
       /*
@@ -291,6 +308,19 @@ export function useMiPlayCapture(): MiPlayCapture {
         try { await encoder.flush(); } catch { /* 已关 */ }
       }
       console.log(`[MiPlay] 编码结束，共 ${cursor} AU`);
+
+      /*
+       * 告诉主进程「没有更多 AU 了」。
+       *
+       * 主进程据此判断这首是否播完（AU 送完 ≠ 播完，还要等缓冲放完），
+       * 播完之后才会让渲染侧切下一首。不通知的话它会一直以为还在编码，
+       * 自动切歌永远不触发。
+       */
+      try {
+        window.sakura.miplay.sourceEnded(id);
+      } catch (e) {
+        console.warn('[MiPlay] sourceEnded 失败:', e);
+      }
     } catch (e) {
       console.error('[MiPlay] 音频管线失败:', e);
       throw e;

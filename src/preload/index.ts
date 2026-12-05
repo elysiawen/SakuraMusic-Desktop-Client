@@ -153,6 +153,9 @@ const api: DesktopApi = {
     /** 待发 AU 数，渲染进程用它做背压。 */
     queueDepth: (id: string): Promise<number> =>
       ipcRenderer.invoke('miplay:queue-depth', id) as Promise<number>,
+    sourceEnded: (id: string): void => {
+      ipcRenderer.send('miplay:source-ended', id);
+    },
   },
 
   lyric: {

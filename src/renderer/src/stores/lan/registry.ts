@@ -171,7 +171,7 @@ export function useLanProtocols(options: LanProtocolsOptions = {}): {
   const protocols: LanProtocol[] = [
     {
       key: 'miplay',
-      label: '小米妙播',
+      label: 'MiPlay',
       desc: '小米电视与音箱的音频推送协议。本机音频由 WebCodecs 编码后主动推流到设备，不经过 CDN。关闭后不再扫描 8899 端口。',
       get enabled() {
         return miplay.enabled;
