@@ -406,7 +406,7 @@ export const useDlnaStore = defineStore('dlna', () => {
         ...nowPlaying.value,
         [rendererId]: corrected,
       };
-      if (volume) volumes.value = { ...volumes.value, [rendererId]: volume };
+      if (volume) applyDeviceVolume(rendererId, volume);
       poller.succeed(rendererId);
     } catch {
       poller.fail(rendererId);
@@ -501,7 +501,7 @@ export const useDlnaStore = defineStore('dlna', () => {
     tick: async (rendererId) => {
       try {
         const volume = await api().getVolume(rendererId);
-        volumes.value = { ...volumes.value, [rendererId]: volume };
+        applyDeviceVolume(rendererId, volume);
       } catch {
         // 音量读不到不是掉线，只是这台设备这会儿没答。静默跳过。
       }
@@ -782,33 +782,34 @@ export const useDlnaStore = defineStore('dlna', () => {
 
   /* ---------------- 音量 ---------------- */
 
+  function applyDeviceVolume(rendererId: string, next: DlnaVolume): void {
+    volumes.value = { ...volumes.value, [rendererId]: next };
+  }
+
   async function readVolume(rendererId: string): Promise<DlnaVolume | null> {
     try {
       const volume = await api().getVolume(rendererId);
-      volumes.value = { ...volumes.value, [rendererId]: volume };
+      applyDeviceVolume(rendererId, volume);
       return volume;
     } catch {
       return null;
     }
   }
 
-  /**
-   * 已经提示过「这次调整没生效」的设备。
-   *
-   * 拖动滑杆会连续触发很多次，每次都弹一遍提示会盖满屏幕，
-   * 所以每台设备只提醒一次。
-   *
-   * **不再用它锁死滑杆**：早期版本把「设了但回读没变」当成
-   * 「设备不支持音量调节」，直接把滑杆禁用，结果设备其实调得动，
-   * 只是生效慢了一拍——用户看到的是一个永远锁定的控件。
-   */
-  const volumeUnsupported = ref<Record<string, boolean>>({});
-
   async function setVolume(rendererId: string, value: number): Promise<void> {
+    /*
+     * 先乐观更新：拖动时界面立刻跟随手指，不用等一次 IPC 往返。
+     * 真正的结果以 IPC 回读为准——设备接受就落地，忽略就回到设备真实值。
+     */
+    const current = volumes.value[rendererId];
+    volumes.value = {
+      ...volumes.value,
+      [rendererId]: { volume: value, mute: current?.mute ?? null },
+    };
+
     try {
-      // 回读实际值：有的设备会把音量夹到自己的上限（比如只到 80）。
       const volume = await api().setVolume(rendererId, value);
-      volumes.value = { ...volumes.value, [rendererId]: volume };
+      applyDeviceVolume(rendererId, volume);
 
       /*
        * 拖音量条要顺手解除静音。
@@ -820,16 +821,6 @@ export const useDlnaStore = defineStore('dlna', () => {
       if (value > 0 && volume.mute === true) {
         await setMute(rendererId, false);
       }
-
-      /*
-       * 设备没接受这次调整（主进程已做过延时重试才判定）。
-       * 只提示一次，**不禁用滑杆**——设备可能只是响应慢，
-       * 下次拖就生效了；锁死反而让用户以为功能坏了。
-       */
-      if (volume.ignored && !volumeUnsupported.value[rendererId]) {
-        volumeUnsupported.value = { ...volumeUnsupported.value, [rendererId]: true };
-        toast.info('这台设备没响应音量调整，可以再拖一次试试，或用电视自己的遥控器');
-      }
     } catch (cause) {
       toast.error(describe(cause));
     }
@@ -838,7 +829,7 @@ export const useDlnaStore = defineStore('dlna', () => {
   async function setMute(rendererId: string, mute: boolean): Promise<void> {
     try {
       const volume = await api().setMute(rendererId, mute);
-      volumes.value = { ...volumes.value, [rendererId]: volume };
+      applyDeviceVolume(rendererId, volume);
     } catch (cause) {
       toast.error(describe(cause));
     }
@@ -890,7 +881,6 @@ export const useDlnaStore = defineStore('dlna', () => {
     isCasting,
     lastRoute,
     volumes,
-    volumeUnsupported,
     nowPlaying,
     hasDevices,
 

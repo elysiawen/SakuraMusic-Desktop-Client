@@ -1,0 +1,126 @@
+/**
+ * 小米妙播 IPC 层。
+ *
+ * 前缀 `miplay:`，通道与 cast/dlna 保持一致风格。
+ * 开关由主进程配置 `miplayEnabled` 驱动——关掉时所有通道返回空值/直接拒绝。
+ */
+
+import { MiPlayManager, type MiPlayRendererInfo, type MiPlayRuntimeStatus } from './manager.js';
+import { createIpcGate } from '../ipcGate';
+
+const manager = new MiPlayManager();
+
+// 闸门：关了就不让进。配置变更时动态切换 enabled 值。
+let enabled = true;
+const handle = createIpcGate(() => enabled);
+
+
+export function setMiPlayEnabled(next: boolean): void {
+  enabled = next;
+  if (!next) {
+    // 关掉时把所有活跃会话停掉（类似 Cast/Dlna 关开关的行为）
+    manager.clear();
+  }
+}
+
+export function registerMiPlayIpc(initialEnabled = true): void {
+  enabled = initialEnabled;
+
+  handle('miplay:discover', async (timeoutMs?: unknown): Promise<MiPlayRendererInfo[]> => {
+    const timeout = typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) ? timeoutMs : 5000;
+    return manager.discover(timeout);
+  });
+
+  handle('miplay:known', (): MiPlayRendererInfo[] => manager.known());
+
+  handle('miplay:listen-error', (): string => manager.error);
+
+  handle('miplay:local-addresses', (): Array<{ address: string; iface: string }> => manager.localAddresses());
+
+  handle('miplay:add-by-address', (address: unknown): MiPlayRendererInfo => {
+    if (typeof address !== 'string' || !address.trim()) throw new Error('地址不能为空');
+    return manager.addByAddress(address.trim());
+  });
+
+  handle('miplay:cast', async (id: unknown, audioSrc?: unknown): Promise<MiPlayRuntimeStatus> => {
+    if (typeof id !== 'string' || !id.trim()) throw new Error('设备 id 不能为空');
+    const src = typeof audioSrc === 'string' && audioSrc.trim() ? audioSrc.trim() : undefined;
+
+    // audioSrc 只作记录用：解码和编码都在渲染进程（WebCodecs）做，
+    // 主进程只负责把 AU 打包成 TS/RTP 推出去。
+    return await manager.cast(id.trim(), src);
+  });
+
+  handle('miplay:status', (id: unknown): MiPlayRuntimeStatus | null => {
+    if (typeof id !== 'string') return null;
+    return manager.status(id);
+  });
+
+  handle('miplay:active-ids', (): string[] => manager.activeIds());
+
+  handle('miplay:push-frame', (id: unknown, au: unknown, ptsUs: unknown): void => {
+    if (typeof id !== 'string') return;
+    if (!(au instanceof Buffer || au instanceof Uint8Array)) return;
+    const pts = typeof ptsUs === 'number' && Number.isFinite(ptsUs) ? ptsUs : 0;
+    manager.pushFrame(id, au instanceof Buffer ? au : Buffer.from(au), pts);
+  });
+
+  handle('miplay:queue-depth', (id: unknown): number => {
+    if (typeof id !== 'string') return 0;
+    return manager.queueDepth(id);
+  });
+
+  handle('miplay:play', (id: unknown): void => {
+    if (typeof id === 'string') manager.resume(id);
+  });
+  handle('miplay:pause', (id: unknown): void => {
+    if (typeof id === 'string') manager.pause(id);
+  });
+  handle('miplay:seek-to-start', (id: unknown, startMs: unknown): void => {
+    if (typeof id !== 'string') return;
+    const ms = typeof startMs === 'number' && Number.isFinite(startMs) && startMs > 0
+      ? startMs
+      : 0;
+    manager.seekToStart(id, ms);
+  });
+  handle('miplay:set-volume', (id: unknown, level: unknown): void => {
+    if (typeof id === 'string' && typeof level === 'number') manager.setVolume(id, level);
+  });
+  handle('miplay:set-muted', (id: unknown, muted: unknown): void => {
+    if (typeof id === 'string' && typeof muted === 'boolean') manager.setMuted(id, muted);
+  });
+  /**
+   * 上报曲目元数据。
+   *
+   * 兼容两种调用：旧的 `(id, title, artist)` 和新的 `(id, MiPlayMediaInfo)`。
+   * 新形式带封面/专辑/时长/歌词——没有这些电视上的播放卡片基本是空白的。
+   */
+  handle('miplay:set-media-info', (id: unknown, titleOrInfo: unknown, artist: unknown): void => {
+    if (typeof id !== 'string') return;
+
+    if (typeof titleOrInfo === 'string') {
+      manager.setMediaInfo(id, titleOrInfo, typeof artist === 'string' ? artist : '');
+      return;
+    }
+    if (titleOrInfo && typeof titleOrInfo === 'object') {
+      const o = titleOrInfo as Record<string, unknown>;
+      if (typeof o.title !== 'string') return;
+      manager.setMediaInfo(id, {
+        title: o.title,
+        artist: typeof o.artist === 'string' ? o.artist : '',
+        album: typeof o.album === 'string' ? o.album : undefined,
+        durationMs: typeof o.durationMs === 'number' ? o.durationMs : undefined,
+        coverBase64: typeof o.coverBase64 === 'string' ? o.coverBase64 : undefined,
+        lyricsBase64: typeof o.lyricsBase64 === 'string' ? o.lyricsBase64 : undefined,
+      });
+    }
+  });
+
+  handle('miplay:release', async (id: unknown): Promise<void> => {
+    if (typeof id === 'string') await manager.release(id);
+  });
+}
+
+export function disposeMiPlay(): void {
+  manager.clear();
+}

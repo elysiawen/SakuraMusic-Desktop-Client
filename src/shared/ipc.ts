@@ -52,6 +52,13 @@ export interface DesktopConfig {
    * 两者各自维护自己的发现与控制通道。
    */
   castEnabled: boolean;
+  /**
+   * 小米妙播子协议开关。
+   *
+   * 本机 WebCodecs 编码 AAC-LC 主动推流到设备。
+   * 关闭后不再扫描 8899 端口，已投放的会停止。
+   */
+  miplayEnabled: boolean;
   /** 音频流缓存上限（MB）；0 表示不缓存，-1 表示不限。 */
   audioCacheMb: number;
   /** 封面缓存上限（MB）；0 表示不缓存，-1 表示不限。 */
@@ -150,6 +157,7 @@ export interface DesktopConfigPatch {
   closeToTray?: boolean;
   dlnaEnabled?: boolean;
   castEnabled?: boolean;
+  miplayEnabled?: boolean;
   audioCacheMb?: number;
   coverCacheMb?: number;
   lyricCacheDays?: number;
@@ -368,14 +376,6 @@ export interface DlnaNowPlaying {
 export interface DlnaVolume {
   volume: number | null;
   mute: boolean | null;
-  /**
-   * 设备没有接受这次调整（只在 `setVolume` 的返回里有意义）。
-   *
-   * 注意：这**不代表设备不支持音量控制**。设备侧生效可能有延迟，
-   * 也可能夹取到自己的上限。界面只在为 true 时轻提示一次，
-   * 不要据此禁用滑杆——早期版本就是这么错的。
-   */
-  ignored?: boolean;
 }
 
 export interface DlnaApi {
@@ -626,10 +626,138 @@ export interface DesktopApi {
   dlna: DlnaApi;
   /** 局域网里的 Google Cast 设备。与 `dlna` 各自独立开关。 */
   cast: CastApi;
+  /** 小米妙播投送（主进程推 AAC，与 DLNA/Cast 设备拉 URL 的模式不同）。 */
+  miplay: MiPlayApi;
   lyric: LyricApi;
   /** 弹出式播放窗口（独立播放窗口）的窗口间通道。 */
   nowPlaying: NowPlayingApi;
   taskbarPreview: TaskbarPreviewApi;
   /** 自绘托盘菜单的窗口间通道。 */
   tray: TrayApi;
+}
+
+/* =============================================================
+ * 小米妙播（MiPlay）
+ *
+ * 与 Cast/Dlna 的根本区别：
+ * - Cast/Dlna：renderer 给设备 URL，设备自己从 CDN 拉
+ * - MiPlay：renderer 侧 WebCodecs 编码 AAC-LC 48kHz → 主进程
+ *          → 本地 TCP listener → 音箱反向连入 → 推流
+ *
+ * 所以 cast() 不接受曲目，只是建立连接。播放控制是控制推流线程。
+ * ============================================================= */
+
+/** 一台小米妙播设备（跨进程契约）。 */
+export interface MiPlayRenderer {
+  /** 设备稳定 IP。 */
+  id: string;
+  name: string;
+  model: string;
+  host: string;
+  controlPort: number;
+  /** 设备来源：mDNS 扫到的还是 8899 端口扫描兜底的。 */
+  source: 'mdns' | 'port-scan';
+}
+
+/** 活跃会话的运行期状态（renderer 轮询用）。 */
+export interface MiPlayRuntimeStatus {
+  /** 设备 id（host）。 */
+  id: string;
+  phase:
+    | 'connecting'
+    | 'bootstrapping'
+    | 'preparing'
+    | 'waiting_reverse'
+    | 'rtsp_handshake'
+    | 'streaming'
+    | 'paused'
+    | 'stopped'
+    | 'error';
+  sourceName: string;
+  playbackDelayUs: number;
+  timeOffsetUs: number;
+  ausWritten: number;
+  lastPtsUs: number;
+  error: string;
+  /** renderer 侧 setMediaInfo 上报的标题/艺术家（可选）。 */
+  title?: string;
+  artist?: string;
+  /**
+   * 电视此刻播到的位置（秒）。
+   *
+   * 推流模式下设备不回报进度，由主进程按「已送出 − 缓冲」算出来。
+   * 本机进度条靠它推进：远端接管后本机 `<audio>` 静音，
+   * `timeupdate` 不触发，`currentTime` 自己不会走。
+   */
+  positionSeconds?: number;
+  /** 曲目总时长（秒）。0 = 还不知道。 */
+  durationSeconds?: number;
+  /** 是否暂停。注意 `phase` 在暂停时仍是 `streaming`。 */
+  paused?: boolean;
+}
+
+/**
+ * 投送曲目的完整元数据。
+ *
+ * 电视上那张播放卡片要显示封面、歌名、歌手、专辑、时长和歌词，
+ * 只给 title/artist 会得到一张几乎空白的卡片。
+ */
+export interface MiPlayMediaInfo {
+  title: string;
+  artist?: string;
+  album?: string;
+  /** 毫秒。 */
+  durationMs?: number;
+  /** data URL 或裸 base64（不含 `data:` 前缀）的 JPEG/PNG 封面。 */
+  coverBase64?: string;
+  /** base64(UTF-8 LRC) 歌词。没有就省略，别传空串。 */
+  lyricsBase64?: string;
+}
+
+export interface MiPlayApi {
+  discover: (timeoutMs?: number) => Promise<MiPlayRenderer[]>;
+  known: () => Promise<MiPlayRenderer[]>;
+  addByAddress: (address: string) => Promise<MiPlayRenderer>;
+  localAddresses: () => Promise<Array<{ address: string; iface: string }>>;
+  listenError: () => Promise<string>;
+  /**
+   * 发起投送。
+   *
+   * `audioSrc` 是音频来源（`sakura://`、http(s)、`blob:`），
+   * 渲染进程会 fetch 它并用 WebCodecs 解码编码，主进程只负责打包推流。
+   */
+  cast: (id: string, audioSrc?: string) => Promise<MiPlayRuntimeStatus>;
+  status: (id: string) => Promise<MiPlayRuntimeStatus | null>;
+  activeIds: () => Promise<string[]>;
+  play: (id: string) => Promise<void>;
+  pause: (id: string) => Promise<void>;
+  setVolume: (id: string, level: number) => Promise<void>;
+  setMuted: (id: string, muted: boolean) => Promise<void>;
+  release: (id: string) => Promise<void>;
+  /**
+   * 上报曲目元数据。
+   *
+   * 只传 title/artist 是旧签名，仍支持；完整信息用 MiPlayMediaInfo。
+   * 封面和歌词都要电视能显示，缺了它们电视上只有一个空白的播放卡片。
+   */
+  setMediaInfo: (
+    id: string,
+    titleOrInfo: string | MiPlayMediaInfo,
+    artist?: string,
+  ) => Promise<void>;
+  /**
+   * 重锚定时钟（切歌 / seek）。
+   *
+   * `startMs` 是曲目内的起始位置；非 0 时 PTS 和进度条都从这里起算。
+   */
+  seekToStart: (id: string, startMs?: number) => Promise<void>;
+  /** renderer WebCodecs 编码的 AAC AU → 主进程。 */
+  pushFrame: (id: string, au: Buffer | Uint8Array, ptsUs: number) => void;
+  /**
+   * 待发 AU 数，供渲染进程做背压。
+   *
+   * 渲染进程编码一首歌只要两三秒，主进程按 46 AU/秒往外送。
+   * 没有这个反馈，几秒内就能把队列灌爆，一丢帧就等于丢歌。
+   */
+  queueDepth: (id: string) => Promise<number>;
 }

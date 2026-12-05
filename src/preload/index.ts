@@ -15,6 +15,9 @@ import type {
   DlnaTrackInput,
   DlnaVolume,
   LyricUnlockArea,
+  MiPlayMediaInfo,
+  MiPlayRenderer,
+  MiPlayRuntimeStatus,
   NowPlayingCommand,
   TaskbarPreviewCommand,
   TaskbarPreviewImage,
@@ -107,6 +110,49 @@ const api: DesktopApi = {
     setMuted: (id: string, muted: boolean): Promise<void> =>
       ipcRenderer.invoke('cast:set-muted', id, muted),
     release: (id: string): Promise<void> => ipcRenderer.invoke('cast:release', id),
+  },
+
+  miplay: {
+    discover: (timeoutMs?: number): Promise<MiPlayRenderer[]> =>
+      ipcRenderer.invoke('miplay:discover', timeoutMs),
+    known: (): Promise<MiPlayRenderer[]> => ipcRenderer.invoke('miplay:known'),
+    addByAddress: (address: string): Promise<MiPlayRenderer> =>
+      ipcRenderer.invoke('miplay:add-by-address', address),
+    localAddresses: (): Promise<Array<{ address: string; iface: string }>> =>
+      ipcRenderer.invoke('miplay:local-addresses'),
+    listenError: (): Promise<string> => ipcRenderer.invoke('miplay:listen-error'),
+    cast: (id: string, audioSrc?: string): Promise<MiPlayRuntimeStatus> =>
+      ipcRenderer.invoke('miplay:cast', id, audioSrc),
+    status: (id: string): Promise<MiPlayRuntimeStatus | null> =>
+      ipcRenderer.invoke('miplay:status', id),
+    activeIds: (): Promise<string[]> => ipcRenderer.invoke('miplay:active-ids'),
+    play: (id: string): Promise<void> => ipcRenderer.invoke('miplay:play', id),
+    pause: (id: string): Promise<void> => ipcRenderer.invoke('miplay:pause', id),
+    setVolume: (id: string, level: number): Promise<void> =>
+      ipcRenderer.invoke('miplay:set-volume', id, level),
+    setMuted: (id: string, muted: boolean): Promise<void> =>
+      ipcRenderer.invoke('miplay:set-muted', id, muted),
+    release: (id: string): Promise<void> => ipcRenderer.invoke('miplay:release', id),
+    /**
+     * 上报曲目元数据。可传旧的 (id, title, artist)，也可传完整的 MiPlayMediaInfo。
+     * 完整形式带封面/专辑/时长/歌词，电视上那张播放卡片才有内容。
+     */
+    setMediaInfo: (
+      id: string,
+      titleOrInfo: string | MiPlayMediaInfo,
+      artist?: string,
+    ): Promise<void> => ipcRenderer.invoke('miplay:set-media-info', id, titleOrInfo, artist),
+    seekToStart: (id: string, startMs?: number): Promise<void> =>
+      ipcRenderer.invoke('miplay:seek-to-start', id, startMs ?? 0),
+    /** renderer WebCodecs 编码好的 AAC AU 推给主进程 MiPlaySession。 */
+    pushFrame: (id: string, au: Buffer | Uint8Array, ptsUs: number): void => {
+      // 注意：invoke 是 async，但我们不想每帧都 await（48000/1024 ≈ 46 帧/秒）
+      // 用 send 更合适，但 send 不等待响应。这里用 invoke 但不 await，让 IPC 队列自己排。
+      void ipcRenderer.invoke('miplay:push-frame', id, au, ptsUs);
+    },
+    /** 待发 AU 数，渲染进程用它做背压。 */
+    queueDepth: (id: string): Promise<number> =>
+      ipcRenderer.invoke('miplay:queue-depth', id) as Promise<number>,
   },
 
   lyric: {

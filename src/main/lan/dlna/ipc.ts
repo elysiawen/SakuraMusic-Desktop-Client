@@ -163,18 +163,15 @@ export function registerDlnaIpc(initialEnabled: boolean): void {
     const value = Number(volume);
     if (!Number.isFinite(value)) throw new Error('音量必须是数字');
     return manager.withRetry(id, async (renderer) => {
+      await renderer.setVolume(value);
       /*
-       * 用 setVolumeAndConfirm 而不是「设完立刻回读」：
-       * 设备侧生效有延迟，立刻回读会拿到旧值，进而被误判成
-       * 「这台设备不支持音量调节」，把滑杆永久锁死。
+       * 回读一次：设备可能把音量夹到自己的上限（有的只到 80），界面要以设备为准。
+       *
+       * 回读值**不作为「是否生效」的判据**：部分电视（如这台小米电视）
+       * 的 SetVolume 已经生效，但 GetVolume 长期返回设置前的旧值。
+       * 拿它判失败只会误报「设备没响应」，显示层会自行过滤陈旧回读。
        */
-      const { volume: state, effective } = await renderer.setVolumeAndConfirm(value);
-      return {
-        volume: state.volume,
-        mute: state.mute,
-        // 设备没接受这次调整。上层只提示一次，不锁滑杆。
-        ignored: !effective,
-      };
+      return renderer.getVolume();
     });
   });
 

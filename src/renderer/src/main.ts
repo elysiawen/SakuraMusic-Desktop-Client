@@ -8,6 +8,7 @@ import TrayMenu from './tray/TrayMenu.vue';
 import { router } from './router';
 import { STORAGE_KEY, useThemeStore } from './stores/theme';
 import { finishBootWhenReady, hideBootSplash } from './utils/bootSplash';
+import { useMiPlayCoordinator } from './stores/lan/miplayCoordinator';
 import './styles/index.css';
 
 // 页面 origin 固定为 sakura://app，localStorage 由浏览器原生持久化，
@@ -64,6 +65,10 @@ if (windowKind === 'lyric') {
   app.use(pinia);
   app.use(router);
   app.mount('#app');
+
+  // MiPlay 协调器：桥接 player store ↔ WebCodecs 编码管线 ↔ 主进程投送。
+  // 只在主窗口启动（NowPlaying / Lyric / Tray 都不参与）。
+  useMiPlayCoordinator(pinia).init();
 
   // 加载层留到首屏路由就绪（含 /api/auth/me 与首屏懒加载组件）再撤。
   finishBootWhenReady(router.isReady());

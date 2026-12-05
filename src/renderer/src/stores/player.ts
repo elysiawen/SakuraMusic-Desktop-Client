@@ -2182,6 +2182,8 @@ export const usePlayerStore = defineStore('player', () => {
     attachAnalyser,
     /** 逐帧级播放位置（歌词扫光用）。 */
     preciseTime,
+    /** 外部（如 MiPlay WebCodecs）取底层 HTMLAudioElement。 */
+    audioElement: ensureAudio,
     cycleMode,
     setQuality,
     setPreferredPlatform,

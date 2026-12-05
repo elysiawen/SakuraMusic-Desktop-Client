@@ -10,3 +10,12 @@ Thumbs.db
 .idea/
 smoke*.png
 mock.log
+
+
+/diag
+
+# 诊断脚本 esbuild 出来的中间产物
+diag/*.mjs
+!diag/run_all_diag.mjs
+
+

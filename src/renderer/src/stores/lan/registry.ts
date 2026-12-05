@@ -2,8 +2,10 @@ import type { Component } from 'vue';
 import { computed, ref, type ComputedRef } from 'vue';
 import CastDeviceCard from '@/components/lan/CastDeviceCard.vue';
 import DlnaDeviceCard from '@/components/lan/DlnaDeviceCard.vue';
+import MiPlayDeviceCard from '@/components/lan/MiPlayDeviceCard.vue';
 import { useCastStore } from '@/stores/lan/cast';
 import { useDlnaStore } from '@/stores/lan/dlna';
+import { useMiPlayStore } from '@/stores/lan/miplay';
 
 /**
  * 局域网投放的协议注册表。
@@ -161,11 +163,62 @@ export function useLanProtocols(options: LanProtocolsOptions = {}): {
 } {
   const dlna = useDlnaStore();
   const cast = useCastStore();
+  const miplay = useMiPlayStore();
 
   /** 最近一次手动添加用的协议，用于提示语。 */
   const lastManual = ref<string | null>(null);
 
   const protocols: LanProtocol[] = [
+    {
+      key: 'miplay',
+      label: '小米妙播',
+      desc: '小米电视与音箱的音频推送协议。本机音频由 WebCodecs 编码后主动推流到设备，不经过 CDN。关闭后不再扫描 8899 端口。',
+      get enabled() {
+        return miplay.enabled;
+      },
+      get devices() {
+        return miplay.renderers;
+      },
+      get localAddresses() {
+        return miplay.localAddresses;
+      },
+      get scanning() {
+        return miplay.scanning;
+      },
+      get scanned() {
+        return miplay.scanned;
+      },
+      get error() {
+        return miplay.error;
+      },
+      get activeId() {
+        return miplay.activeId;
+      },
+      get activeState() {
+        const id = miplay.activeId;
+        const st = id ? miplay.statuses[id] ?? null : null;
+        if (!st) return null;
+        // phase → LanPlaybackState.state
+        let state = 'NO_MEDIA_PRESENT';
+        if (st.phase === 'streaming') state = 'PLAYING';
+        else if (st.phase === 'paused') state = 'PAUSED_PLAYBACK';
+        else if (['connecting', 'bootstrapping', 'preparing', 'waiting_reverse', 'rtsp_handshake'].includes(st.phase)) state = 'TRANSITIONING';
+        else if (['stopped', 'error'].includes(st.phase)) state = 'STOPPED';
+        return { state, positionSeconds: st.positionSeconds ?? 0, durationSeconds: st.durationSeconds ?? 0 };
+      },
+      card: MiPlayDeviceCard,
+      setEnabled: (next) => miplay.setEnabled(next),
+      scan: () => miplay.scan(),
+      ensureScanned: () => miplay.ensureScanned(),
+      addManually: (text) => miplay.addByAddress(text),
+      dispose: () => miplay.dispose(),
+      manualHint: '设备 IP，例如 192.168.50.218（端口 8899）',
+      /*
+       * MiPlay 的 match 只认显式带 8899 的。
+       * 纯 IP 不带端口优先给 Cast（它能扫所有设备），Cast 关了会 fallback 到这里。
+       */
+      match: (text) => /^\d{1,3}(\.\d{1,3}){3}:8899$/.test(text),
+    },
     {
       key: 'dlna',
       label: 'DLNA',
