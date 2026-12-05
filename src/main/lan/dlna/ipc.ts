@@ -1,4 +1,3 @@
-import { ipcMain } from 'electron';
 import type {
   DlnaCastResult,
   DlnaNowPlaying,
@@ -7,7 +6,8 @@ import type {
   DlnaVolume,
 } from '@shared/ipc';
 import { castTrack, readNowPlaying } from '../playable.js';
-import { localIPv4Addresses } from './discovery';
+import { localIPv4Addresses } from '../localNet';
+import { createIpcGate } from '../ipcGate';
 import { RendererManager, type RendererSummary } from './manager';
 import { Renderer } from './renderer';
 
@@ -56,18 +56,10 @@ function assertEnabled(): void {
 /**
  * 包一层开关检查。
  *
- * 逐个 handler 里手写 `assertEnabled()` 容易漏（新增通道时最危险），
- * 统一包一层，关掉时任何通道都进不来。
+ * 实现在 `../ipcGate.ts`：Cast 侧原本也有一份相同的包装，
+ * 合并到一处避免新增通道时漏掉闸门。
  */
-function handle<T extends unknown[], R>(
-  channel: string,
-  handler: (...args: T) => R | Promise<R>,
-): void {
-  ipcMain.handle(channel, async (_event, ...args) => {
-    assertEnabled();
-    return handler(...(args as T));
-  });
-}
+const handle = createIpcGate(assertEnabled);
 
 function toRenderer(summary: RendererSummary): DlnaRenderer {
   return {
@@ -110,6 +102,14 @@ export function registerDlnaIpc(initialEnabled: boolean): void {
   });
 
   handle('dlna:known', (): DlnaRenderer[] => manager.known().map(toRenderer));
+
+  /**
+   * 监听失败的原因（1900 端口被占用、防火墙拦 UDP 等）。
+   *
+   * 与 `cast:listen-error` 对齐：`discover` 的契约是「扫到哪些设备」，
+   * 混进错误信息会让调用方到处判空。界面在扫完一轮后顺手取一次即可。
+   */
+  handle('dlna:listen-error', (): string => manager.error);
 
   handle('dlna:add-by-location', async (location: unknown): Promise<DlnaRenderer> => {
     const text = String(location ?? '').trim();
@@ -163,9 +163,18 @@ export function registerDlnaIpc(initialEnabled: boolean): void {
     const value = Number(volume);
     if (!Number.isFinite(value)) throw new Error('音量必须是数字');
     return manager.withRetry(id, async (renderer) => {
-      await renderer.setVolume(value);
-      // 设完回读一次：设备可能夹取到自己的范围（有的只到 80），界面要以设备为准。
-      return renderer.getVolume();
+      /*
+       * 用 setVolumeAndConfirm 而不是「设完立刻回读」：
+       * 设备侧生效有延迟，立刻回读会拿到旧值，进而被误判成
+       * 「这台设备不支持音量调节」，把滑杆永久锁死。
+       */
+      const { volume: state, effective } = await renderer.setVolumeAndConfirm(value);
+      return {
+        volume: state.volume,
+        mute: state.mute,
+        // 设备没接受这次调整。上层只提示一次，不锁滑杆。
+        ignored: !effective,
+      };
     });
   });
 

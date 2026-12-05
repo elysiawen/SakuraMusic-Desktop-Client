@@ -341,6 +341,13 @@ export interface DlnaCastResult {
 export interface DlnaNowPlaying {
   /** `PLAYING` / `PAUSED_PLAYBACK` / `STOPPED` / `TRANSITIONING` / `NO_MEDIA_PRESENT`。 */
   state: string;
+  /**
+   * 传输层状态，`OK` 表示没出错。
+   *
+   * 有些设备播完后会一直停在 `TRANSITIONING`，光看 `state` 会误判成
+   * 「缓冲中」。真实状态要结合进度是否推进来判断。
+   */
+  transportStatus: string;
   hasMedia: boolean;
   title: string;
   artist: string;
@@ -361,6 +368,14 @@ export interface DlnaNowPlaying {
 export interface DlnaVolume {
   volume: number | null;
   mute: boolean | null;
+  /**
+   * 设备没有接受这次调整（只在 `setVolume` 的返回里有意义）。
+   *
+   * 注意：这**不代表设备不支持音量控制**。设备侧生效可能有延迟，
+   * 也可能夹取到自己的上限。界面只在为 true 时轻提示一次，
+   * 不要据此禁用滑杆——早期版本就是这么错的。
+   */
+  ignored?: boolean;
 }
 
 export interface DlnaApi {
@@ -368,6 +383,13 @@ export interface DlnaApi {
   discover: (timeoutMs?: number) => Promise<DlnaRenderer[]>;
   /** 取最近一次扫描的结果，不重新发组播。 */
   known: () => Promise<DlnaRenderer[]>;
+  /**
+   * 监听失败的原因；正常时为空串。
+   *
+   * 用来区分「局域网里没有设备」和「SSDP 根本没跑起来」——
+   * 后者是协议层失败，用户需要知道该去关哪个服务。
+   */
+  listenError: () => Promise<string>;
   /** 手填地址接入（SSDP 被过滤 / 跨网段时的兜底）。 */
   addByLocation: (location: string) => Promise<DlnaRenderer>;
   /** 本机局域网地址，用于提示当前在哪个网段。 */

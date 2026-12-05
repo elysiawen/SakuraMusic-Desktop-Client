@@ -1,5 +1,4 @@
 import dgram from 'node:dgram';
-import { networkInterfaces } from 'node:os';
 import { pickTagTrimmed } from './xml';
 
 /**
@@ -53,9 +52,14 @@ function headerValue(text: string, name: string): string {
  *
  * 广播 + 组播**两个目标都发**：多数设备只听组播，但少数（尤其老旧电视）只认
  * `255.255.255.255` 广播。实测那台 Redmi 电视两种都回，但这不是普遍规律。
+ *
+ * `onSocketError` 用来把「socket 根本没起来」和「局域网里没有设备」区分开：
+ * 前者是协议层失败（无网卡、1900 端口被占、防火墙拦 UDP），用户需要知道
+ * 该去关哪个服务；不区分的话界面只会说「没有找到设备」，方向完全错了。
  */
 export function searchRenderers(
   timeoutMs = DEFAULT_SEARCH_MS,
+  onSocketError?: (message: string) => void,
 ): Promise<SsdpHit[]> {
   return new Promise((resolve) => {
     const socket = dgram.createSocket({ type: 'udp4', reuseAddr: true });
@@ -100,7 +104,21 @@ export function searchRenderers(
       });
     });
 
-    socket.on('error', () => finish());
+    /*
+     * socket 层失败要报出去：`EADDRINUSE` 说明 1900 被别的 SSDP 服务占了，
+     * `EACCES` 是被防火墙 / 权限拦了。两种情况都不会有设备应答，
+     * 但和「局域网里真的没有电视」是两回事。
+     */
+    socket.on('error', (error: NodeJS.ErrnoException) => {
+      const message =
+        error.code === 'EADDRINUSE'
+          ? 'SSDP 端口 1900 被占用（可能有别的 DLNA 软件在跑）'
+          : error.code === 'EACCES'
+            ? 'SSDP 被系统拒绝（防火墙拦了 UDP 1900）'
+            : `SSDP 监听失败：${error.message}`;
+      onSocketError?.(message);
+      finish();
+    });
 
     socket.bind(() => {
       try {
@@ -189,21 +207,12 @@ export function watchAnnouncements(
 }
 
 /**
- * 取本机所有可用于局域网通信的 IPv4 地址。
+ * 本机 IPv4 地址。
  *
- * 用来给用户提示「当前在哪个网段」，也用于判断渲染器是否同网段
- * （跨网段时 SSDP 发现不到，但手填 IP 仍可能可用）。
+ * 实现在 `../localNet.ts`：Cast 侧原本也有一份逐字相同的代码，
+ * 合并到一处避免两边显示的网段不一致。
  */
-export function localIPv4Addresses(): Array<{ address: string; iface: string; netmask: string }> {
-  const out: Array<{ address: string; iface: string; netmask: string }> = [];
-  for (const [iface, list] of Object.entries(networkInterfaces())) {
-    for (const item of list ?? []) {
-      if (item.family !== 'IPv4' || item.internal) continue;
-      out.push({ address: item.address, iface, netmask: item.netmask });
-    }
-  }
-  return out;
-}
+export { localIPv4Addresses } from '../localNet';
 
 /** 从 device description 里取 friendlyName（发现列表要显示的名字）。 */
 export function friendlyNameOf(descriptionXml: string): string {

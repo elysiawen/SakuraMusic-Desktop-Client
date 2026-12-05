@@ -1,5 +1,4 @@
 import dgram from 'node:dgram';
-import { networkInterfaces } from 'node:os';
 
 /**
  * mDNS 发现（RFC 6762），只做 Cast / AirPlay 需要的那一小部分。
@@ -260,6 +259,16 @@ export function watchMdnsService(
 
     let touched = false;
 
+    /*
+     * 服务名归一成小写并带前导点，用于后缀匹配。
+     *
+     * DNS 名字大小写不敏感（RFC 4343），设备偶尔会用不同大小写回同一个服务名，
+     * 直接 `===` 会漏。
+     */
+    const suffix = `.${service.toLowerCase()}`;
+    /** 这条记录的名字是不是属于我们要的那个服务。 */
+    const belongs = (name: string): boolean => name.toLowerCase().endsWith(suffix);
+
     for (const record of records) {
       // A 记录先收着：SRV 可能比它早到。
       if (record.type === TYPE_A && record.address) {
@@ -269,8 +278,22 @@ export function watchMdnsService(
       }
 
       if (record.type === TYPE_SRV && record.port && record.target) {
+        /*
+         * **必须过滤服务名**。
+         *
+         * 5353 是共享端口，同一张网卡上所有 mDNS 应答都会进这个 socket：
+         * 我们问 `_googlecast._tcp.local`，Apple TV 却会连它的
+         * `_airplay._tcp.local` / `_raop._tcp.local` 记录一起答回来。
+         * 不过滤的话那台 Apple TV 会被当成 Cast 设备（端口 5000、没有 id、
+         * 型号退化成 "Google Cast"），用户点投放只会收到 ECONNREFUSED。
+         *
+         * 判据用「记录名以 `.<service>` 结尾」：服务实例的 SRV 名恒为
+         * `<实例名>.<服务名>`，而实例名里即便带点也不影响后缀匹配。
+         */
+        if (!belongs(record.name)) continue;
+
         // SRV 的 name 是实例全名，去掉服务后缀就是实例名。
-        const instance = record.name.replace(`.${service}`, '');
+        const instance = record.name.slice(0, -(suffix.length));
         const entry = partial.get(instance) ?? {};
         entry.host = record.target;
         entry.port = record.port;
@@ -281,7 +304,9 @@ export function watchMdnsService(
       }
 
       if (record.type === TYPE_TXT && record.kv) {
-        const instance = record.name.replace(`.${service}`, '');
+        // TXT 同理：别的服务的 TXT 不该混进来。
+        if (!belongs(record.name)) continue;
+        const instance = record.name.slice(0, -(suffix.length));
         const entry = partial.get(instance) ?? {};
         entry.txt = record.kv;
         partial.set(instance, entry);
@@ -380,15 +405,10 @@ export function scanMdnsService(service: string, timeoutMs = 2500): Promise<Mdns
   });
 }
 
-/** 本机可用的 IPv4 地址，用于提示「在哪个网段」。 */
-export function localIPv4Addresses(): Array<{ address: string; iface: string; netmask: string }> {
-  const out: Array<{ address: string; iface: string; netmask: string }> = [];
-  for (const [iface, addrs] of Object.entries(networkInterfaces())) {
-    for (const info of addrs ?? []) {
-      if (info.family === 'IPv4' && !info.internal) {
-        out.push({ address: info.address, iface, netmask: info.netmask });
-      }
-    }
-  }
-  return out;
-}
+/**
+ * 本机可用的 IPv4 地址，用于提示「在哪个网段」。
+ *
+ * 实现在 `../localNet.ts`：DLNA 侧原本也有一份逐字相同的代码，
+ * 合并到一处避免两边显示的网段不一致。
+ */
+export { localIPv4Addresses } from '../localNet';

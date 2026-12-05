@@ -5,6 +5,7 @@ import AppIcon from '@/components/common/AppIcon.vue';
 import { usePopoverDragGuard } from '@/composables/usePopoverDragGuard';
 import { useAuthStore } from '@/stores/auth';
 import { useHomeStore } from '@/stores/home';
+import { usePlayerStore } from '@/stores/player';
 import { PALETTES, useThemeStore, type ThemeMode } from '@/stores/theme';
 import { cachedImage } from '@/utils/cacheImage';
 
@@ -12,6 +13,7 @@ const isMac = window.sakura.platform === 'darwin';
 const theme = useThemeStore();
 const auth = useAuthStore();
 const home = useHomeStore();
+const player = usePlayerStore();
 const route = useRoute();
 const router = useRouter();
 
@@ -252,6 +254,19 @@ onBeforeUnmount(() => {
       </button>
     </div>
 
+    <!-- 中间：声音正在别的设备上放。点一下收回本机。 -->
+    <button
+      v-if="player.isRemote"
+      type="button"
+      class="output-chip no-drag"
+      :title="`正在 ${player.remote?.label ?? '设备'} 上播放，点击收回本机`"
+      @click="player.detachRemote(true)"
+    >
+      <span class="output-dot" />
+      <AppIcon name="cast" :size="11" />
+      <span class="output-name">{{ player.remote?.label ?? '设备' }}</span>
+    </button>
+
     <div class="titlebar-actions no-drag">
       <!-- 账户：头像 + 昵称，点进去是设置里的账户信息 -->
       <button class="account" type="button" :title="nickname" @click="openAccount">
@@ -371,6 +386,8 @@ onBeforeUnmount(() => {
   min-width: 0;
 }
 
+/* ---------------- 后退/刷新 ---------------- */
+
 .nav-button {
   display: grid;
   width: 30px;
@@ -392,6 +409,67 @@ onBeforeUnmount(() => {
 .nav-button:disabled {
   cursor: default;
   opacity: 0.6;
+}
+
+/* ---------------- 投放状态 chip ---------------- */
+
+.output-chip {
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
+  display: inline-flex;
+  max-width: 140px;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
+  border-radius: 13px;
+  background: color-mix(in srgb, var(--accent) 10%, var(--surface-hover));
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.2px;
+  cursor: pointer;
+  z-index: 1;
+  transition:
+    background var(--dur-fast) var(--ease),
+    border-color var(--dur-fast) var(--ease),
+    box-shadow var(--dur-fast) var(--ease);
+}
+
+.output-chip:hover {
+  background: color-mix(in srgb, var(--accent) 18%, var(--surface-hover));
+  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  box-shadow: 0 0 0 3px var(--accent-softer);
+}
+
+/* 小绿点：呼吸动画，表示「正在播放」。 */
+.output-dot {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: 50%;
+  background: #22c55e;
+  box-shadow: 0 0 0 2px color-mix(in srgb, #22c55e 25%, transparent);
+  animation: breathe 2s ease-in-out infinite;
+}
+
+@keyframes breathe {
+  0%, 100% {
+    box-shadow: 0 0 0 2px color-mix(in srgb, #22c55e 25%, transparent);
+    opacity: 1;
+  }
+  50% {
+    box-shadow: 0 0 0 5px color-mix(in srgb, #22c55e 10%, transparent);
+    opacity: 0.7;
+  }
+}
+
+.output-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .spinning {

@@ -216,6 +216,13 @@ export async function castTrack(
 export interface NowPlaying {
   /** 渲染器自己的传输状态。 */
   state: string;
+  /**
+   * `CurrentTransportStatus`。
+   *
+   * `OK` 表示传输层没出错。有些设备播完后会一直报 `TRANSITIONING`
+   * 而实际声音在放，这时只能靠「进度是否在推进」来判断真实状态。
+   */
+  transportStatus: string;
   /** 当前是否有媒体载入。 */
   hasMedia: boolean;
   title: string;
@@ -248,6 +255,7 @@ export async function readNowPlaying(renderer: Renderer): Promise<NowPlaying> {
 
   return {
     state: transport.state,
+    transportStatus: transport.status,
     hasMedia: media.nrTracks > 0,
     title: parsed?.title ?? '',
     artist: parsed?.artist ?? '',

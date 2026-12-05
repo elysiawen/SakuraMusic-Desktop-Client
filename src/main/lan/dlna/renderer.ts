@@ -1,6 +1,11 @@
 import { instanceArg, soap } from './soap';
 import { pickTagAll, pickTagTrimmed } from './xml';
 
+/** 等一小会儿。用于「设完音量后隔一会儿再回读」这类设备侧异步生效的场景。 */
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 /**
  * 一台 DLNA 渲染器。
  *
@@ -256,6 +261,60 @@ export class Renderer {
     const args = `${instanceArg(0)}<Channel>Master</Channel><DesiredVolume>${clamped}</DesiredVolume>`;
     const result = await soap(this.controlUrl(RCS), RCS, 'SetVolume', args);
     if (!result.ok) throw soapError('SetVolume', result);
+  }
+
+  /**
+   * 设音量并确认是否真的生效。
+   *
+   * 为什么不能设完立刻回读：很多设备（实测那台 Redmi 电视）接受
+   * `SetVolume` 后内部是**异步**生效的，紧接着的 `GetVolume` 拿到的
+   * 还是旧值。早期版本据此判定「设备不支持音量调节」，把滑杆锁死了——
+   * 但设备其实调得动，只是回读慢了一拍。
+   *
+   * 所以这里做短暂重试：等一小段时间再回读，只有**多次都读不到目标值**
+   * 才认为没生效。这样既不会误判，也不会因为设备夹取上限
+   * （比如只到 80）就认定失败——那种情况回读值稳定且合法，按「已生效」处理。
+   */
+  async setVolumeAndConfirm(
+    volume: number,
+    options: { attempts?: number; intervalMs?: number } = {},
+  ): Promise<{ volume: VolumeState; effective: boolean }> {
+    const clamped = Math.min(100, Math.max(0, Math.round(volume)));
+
+    // 先记下改动前的值，后面用来判断「到底有没有变」。
+    const before = await this.getVolume();
+
+    await this.setVolume(clamped);
+
+    const attempts = options.attempts ?? 4;
+    const intervalMs = options.intervalMs ?? 250;
+
+    let latest = await this.getVolume();
+    // 回读值可读且与目标一致：直接确认。
+    if (latest.volume === clamped) return { volume: latest, effective: true };
+
+    /*
+     * 设备夹取了自己的上限（目标 100 读回 80）：
+     * 值稳定、合法，说明**调节是生效的**，只是范围不同。
+     * 这种情况不能判成「不支持」，否则滑杆会被永久锁死。
+     */
+    const changedFromBefore = latest.volume !== null && latest.volume !== before.volume;
+
+    for (let i = 1; i < attempts; i += 1) {
+      await delay(intervalMs);
+      latest = await this.getVolume();
+
+      if (latest.volume === clamped) return { volume: latest, effective: true };
+      if (latest.volume !== null && latest.volume !== before.volume) {
+        return { volume: latest, effective: true };
+      }
+    }
+
+    /*
+     * 只有「目标值读不到、且相对改动前也毫无变化」才算不生效。
+     * 判成 false 时上层只提示一次，不锁死滑杆——设备可能只是响应慢。
+     */
+    return { volume: latest, effective: changedFromBefore };
   }
 
   /**

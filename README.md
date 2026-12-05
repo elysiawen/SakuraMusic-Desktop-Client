@@ -48,6 +48,14 @@ The five full-screen layouts can also be opened in a **standalone player window*
 - Multi-device presence rides a single SSE connection. State is broadcast sparsely (only on play / pause / track / queue / mode / volume / follow changes, plus a drift-correcting resync) and progress is inferred from a server-clock offset, so there is no periodic resync traffic. Remote control of another device covers play / pause / next / previous / seek / volume / mode, queue operations (jump, remove, append) and **take-over** (the target hands its queue and position back). **Follow** mirrors another device's playback; follow chains resolve to the source so mirrors don't stack, and a 15 s grace period tolerates momentary reconnects without breaking sync.
 - Personal radio is mutually exclusive with Listen Together **only on the device holding the room seat**: a spectator device (another device on the same account is playing) can still start and continue its own radio; creating / joining / taking the seat back still requires leaving the radio first
 
+**Local Casting** (DLNA + Google Cast)
+- Any mix of DLNA (UPnP AVTransport) and Google Cast devices can be cast to simultaneously — both protocol stacks funnel through a shared `RemoteOutput` interface, merged at the player by a **fanout output** that behaves like a single device. Transport actions (play / pause / seek / track change) broadcast to every alive child; if one fails the others keep going.
+- Each device card has its own volume slider — devices are independently adjustable. The bottom-bar volume slider broadcasts the same value to every device. Individual cards can also be removed mid-stream (power button on the card); the remaining devices continue unaffected. Clicking the top-bar cast chip (next to search, with a breathing green dot) retakes audio to the local player.
+- Device lifecycle: `activeIds` tracks what the user is actively casting to. When a poller hits its failure threshold (`maxFailures`, per device), the dead renderer is removed from `activeIds`, dropped from the fanout group, and an error toast fires — if that was the last device, the player detaches and resumes locally. Manual removal (card power button) uses `silent=true` so no toast is shown. `detachRemote()` clears `remote` **before** releasing, so UI (top-bar chip, bottom-bar remote status) updates instantly; the device Stop/Pause is fired out-and-forget.
+- Player-side remote operations are protected by a `remoteVolumeIntentUntil` window (currently **3 s**): after the player sets volume on a device, poller reads during that window are classified as "intent value", "pre-intent old value", or "somebody changed it" — so slider positions don't bounce back while the device catches up asynchronously, but real remote control (e.g. a physical TV remote changing volume) can still be detected and synced back.
+- Track-end detection for remote play does **not** rely on "progress == duration" (DLNA devices often zero both after playout). Instead the per-device `EvidenceBook` accumulates signals: position stops advancing, reported duration zeroes out, poller sees STOPPED — several consecutive corroborating samples trigger the next-track callback.
+- Pollers are per-device with independent failure counts. `restartOnStart: true` (Cast) clears counts on each cast; `restartOnStart: false` (DLNA) clears once at `start()` so a fresh cast isn't penalized by stale failures. Dead devices are filtered out of the alive set, so they can't block the EvidenceBook end-of-track decision.
+
 **Interaction conventions**
 - All browsing lists share one track row implementation: a three-dot button or right-click opens the same menu, with "Add to playlist" kept in a submenu
 - Sidebar playlists support right-click / three-dot as well (open, edit info, delete with confirmation)
@@ -155,16 +163,19 @@ node scripts/cdp-flow.mjs
 - Not code-signed: Windows SmartScreen will warn, macOS requires right-click → Open
 - Gateway protocol specs are maintained in the gateway repository; this repo contains only the client implementation
 - M6 polish and release work is still in progress
+- **Some DLNA devices' RCS service does not reflect physical remote control**: the UPnP `GetVolume` / `GetMute` calls return the last programmatic value set via SOAP rather than the actual hardware state; `SetMute` / `SetVolume` no-ops don't trigger internal state refresh; and no SSDP `upnp:event` subscription is available. Typical victims include certain Redmi TV models. In practice, Sakura's poller will keep reading the stale value and the volume slider cannot sync back from the device side; a track change (which triggers a `SetAVTransportURI`) refreshes it once. This is a device-firmware issue, not a client limitation. Google Cast devices generally report remote-control changes promptly through their protocol.
 
 ## Project Layout
 
 ```
 src/
   main/        Main process: BFF, config, session, IPC, offline download + desktop lyric / now-playing windows
+    lan/       DLNA IPC handler (SOAP calls, renderer discovery via SSDP)
     db/        Local SQLite: kv (config / credentials), offline index, response + media cache metadata
     windows/   Window creation, rounded corners, Windows taskbar thumbnail preview
   preload/     Minimal desktop capabilities exposed via contextBridge
   renderer/    Vue 3 desktop UI
+    stores/lan/ DLNA store, Google Cast store, fanout output (multi-device merge), polling + failure bookkeeping, per-track EvidenceBook for remote play-end detection, device-card adapter
     components/nowPlaying/
                Full-screen player styles (nowPlaying/modes, machi, nebbia, lumiere, pixi)
   shared/      Types and constants shared between main and renderer

@@ -19,6 +19,8 @@ import { useToast } from '@/composables/useToast';
 import { cachedImage } from '@/utils/cacheImage';
 import { QUALITY_ORDER } from '@/utils/track';
 import { useOfflineStore } from './offline';
+import type { RemoteOutput } from './lan/output';
+import { createFanoutOutput, isGroupOutput } from './lan/fanout';
 
 export type RepeatMode = 'off' | 'all' | 'one';
 export type PlayMode = 'order' | 'all' | 'one' | 'shuffle';
@@ -190,6 +192,67 @@ export const usePlayerStore = defineStore('player', () => {
   const error = ref('');
   const currentTime = ref(0);
   const duration = ref(0);
+
+  /* ---------------- 输出路由 ---------------- */
+
+  /**
+   * 当前声音从哪出来。
+   *
+   * 非空表示「设备接管」：本机不再驱动 audio 元素，而是把
+   * 播放/暂停/进度/切歌全部转给远端设备。控制条、队列、模式
+   * 仍然是同一套，用户感觉不到差别——这正是 DLNA 投屏软件的做法。
+   */
+  const remote = ref<RemoteOutput | null>(null);
+
+  /** 远端状态轮询定时器。 */
+  let remoteTimer: number | undefined;
+  /** 连续读不到设备状态时累计的次数，超阈值就认为设备掉了。 */
+  let remoteFailures = 0;
+  /** 正在为远端设备推下一首：挡住轮询在推歌期间重复触发。 */
+  let advancing = false;
+  /**
+   * 「播完」只处理一次的凭证。
+   *
+   * 用「第几次推送」而不是曲目 key 来记：单曲循环会把**同一首**再推一遍，
+   * 按 key 记的话第二次放完就会被当成「已经处理过」，于是又停在那里不动。
+   *
+   * 设备播完后状态会一直是 STOPPED，轮询每 1.5 秒还会再来一次；不记这一笔，
+   * 队尾那一首会被反复处理，电视上会弹一串失败提示。
+   */
+  let remotePlaybackToken = 0;
+  let remoteEndedToken = -1;
+  const REMOTE_POLL_MS = 1500;
+  const REMOTE_MAX_FAILURES = 5;
+
+  /**
+   * 用户刚调过音量/静音，到这一刻之前不要用设备回读值覆盖。
+   *
+   * 设备侧 `SetVolume` 是**异步**生效的，而轮询每 1.5 秒读一次 `GetVolume`。
+   * 两者一撞，用户拖到 30、轮询读到还没生效的 80，滑杆就弹回去了。
+   * 用户看到的是「调了没反应，切歌才同步」——切歌绕过了轮询，所以能同步。
+   *
+   * 4 秒足够覆盖「设备生效延迟 + 一两轮轮询」。到期后回写恢复，
+   * 遥控器调音量仍然能同步过来。
+   *
+   * 关键：保护窗口**只防「本机 intent 刚发出去、设备还没跟上」这一种情况**，
+   * 不能把用户在被投送的客户端上（电视遥控器、另一台 App）调的音量也挡掉。
+   * 所以除了 intent 截止时间，还要记录 intent 值和 intent 之前的旧值，
+   * 这样保护期内如果读到一个「既不是 intent、也不是旧值」的设备侧音量，
+   * 说明是**遥控器改的**，必须立即同步。
+   */
+  let remoteVolumeIntentUntil = 0;
+  /** 本次 intent 下发给设备的 0–100 整数。 */
+  let remoteVolumeIntentValue: number | null = null;
+  /** intent 下发前 player.volume 的整数快照，用来判断设备侧读到的是不是旧值。 */
+  let remoteVolumePrevValue: number | null = null;
+  let remoteMuteIntentUntil = 0;
+  let remoteMuteIntentValue: boolean | null = null;
+  let remoteMutePrevValue: boolean | null = null;
+  const REMOTE_VOLUME_INTENT_MS = 3000;
+
+  /** 是否处于「远端接管」模式。 */
+  const isRemote = computed(() => remote.value !== null);
+
   const volume = ref(typeof persisted.volume === 'number' ? persisted.volume : 0.8);
   const muted = ref(persisted.muted === true);
   const quality = ref<Quality>(isQuality(persisted.quality) ? persisted.quality : 'high');
@@ -627,10 +690,21 @@ export const usePlayerStore = defineStore('player', () => {
    * 沉浸式歌词的行内扫光按它走会一格一格跳，这里直接读元素时钟。
    */
   function preciseTime(): number {
+    /*
+     * 远端接管时本机 audio 是暂停的，读它的时钟会一直停在旧值，
+     * 沉浸歌词就卡住不动了。这时用轮询写回的 currentTime。
+     */
+    if (remote.value) return currentTime.value;
     return audio ? audio.currentTime : currentTime.value;
   }
 
   function revertToLoaded(): void {
+    /*
+     * 远端接管时不能用本机 audio 的位置回滚：它停在旧值上，
+     * 会把界面拽回上一次本机播放的地方。远端模式下位置以轮询为准。
+     */
+    if (remote.value) return;
+
     const element = ensureAudio();
     const at = loadedKey ? queue.value.findIndex((item) => item.key === loadedKey) : -1;
     if (at >= 0) {
@@ -781,9 +855,412 @@ export const usePlayerStore = defineStore('player', () => {
     void pending.then(done, done);
   }
 
+  /* ---------------- 远端输出 ---------------- */
+
+  /**
+   * 把播放交给远端设备。
+   *
+   * 调用后本机 audio 元素立即暂停——否则同一首歌会在两处同时响。
+   * 从当前进度接着放，切过去不会重头开始。
+   *
+   * **已经在投放时，这个调用是「再加一台」而不是「换一台」**：
+   * 用户点第二台设备的投放，期望的是两台一起响，不是第一台停掉。
+   * 追加逻辑在 `addRemoteTarget` 里。
+   */
+  async function attachRemote(output: RemoteOutput): Promise<boolean> {
+    const track = current.value;
+    if (!track) {
+      toast.error('当前没有在放的歌');
+      return false;
+    }
+
+    /*
+     * 一起听期间不允许把声音投到局域网设备。
+     *
+     * 房间的「播完切下一首」依赖本机 audio 的 ended 事件，而远端接管后
+     * 本机根本不播——投过去房间就再也不会自动切歌，所有人卡在同一首。
+     * 与其让用户遇到这种半死不活的状态，不如直接挡住。
+     */
+    if (roomEndedHook) {
+      toast.error('一起听期间不能投放到局域网设备，请先退出房间');
+      return false;
+    }
+
+    // 已经在投放了：这一台是加进去，不是替换掉原来的。
+    if (remote.value) {
+      const added = await addRemoteTarget(output);
+      if (!added) return false;
+      /*
+       * 新设备要从**当前进度**开始，不是从头。
+       * 否则用户加第二台时会听到「从头开始」的错位。
+       */
+      const ok = await output.playTrack(track, currentTime.value);
+      if (!ok) {
+        // 这一台没起来：把它摘掉，别让组里留一台不出声的。
+        removeRemoteTarget(output.id);
+        toast.error('这台设备投放失败');
+        return false;
+      }
+      void output.setVolume(Math.round(volume.value * 100)).catch(() => {
+        // 设备可能不支持音量，忽略。
+      });
+      return true;
+    }
+
+    // 先把本机声音停掉，避免解析地址那几秒里两处同时出声。
+    const element = ensureAudio();
+    if (!element.paused) element.pause();
+    playing.value = false;
+
+    const startAt = currentTime.value;
+
+    /*
+     * 先挂上再推：`playTrack` 内部会判断「是不是已经被接管」来决定
+     * 要不要自己开轮询。晚挂的话 store 会多开一个定时器，
+     * 同一台设备就被问两遍。
+     */
+    remote.value = output;
+
+    const ok = await output.playTrack(track, startAt);
+    if (!ok) {
+      // 推送失败就退回本地，别让用户面对一个「什么都不响」的界面。
+      remote.value = null;
+      toast.error('投放失败，已退回本机播放');
+      return false;
+    }
+
+    /*
+     * 把本机音量同步给设备。
+     *
+     * 不做这一步，控制条显示的 80 和电视实际的 20 会对不上——
+     * 用户拖一下滑杆才会「跳」到本机的值，看起来像滑杆坏了。
+     * 失败不提示：有些设备不接受音量，那不是致命错误。
+     */
+    void output.setVolume(Math.round(volume.value * 100)).catch(() => {
+      // 设备可能不支持音量，忽略。
+    });
+
+    playing.value = true;
+    startRemotePolling();
+    return true;
+  }
+
+  /**
+   * 往当前投放组里再加一台设备。
+   *
+   * 三种情况：
+   * 1. 组里已经有这台 → 什么都不做，返回 true（幂等，重复点投放不算错）；
+   * 2. 当前只有一台设备（单个输出）→ 把它和新的那台**合成一个组**，
+   *    这样 `player` 才能同时控制两台；
+   * 3. 当前已经是组 → 直接 `add`。
+   *
+   * 第 2 步是关键：单设备时 `remote` 是一个普通输出，没法往里加东西，
+   * 得先升级成 `GroupOutput`。
+   */
+  async function addRemoteTarget(output: RemoteOutput): Promise<boolean> {
+    const currentOutput = remote.value;
+    if (!currentOutput) return false;
+
+    // 已经在组里了：重复点投放不是错误。
+    if (currentOutput.targets.includes(output.id)) return true;
+
+    if (isGroupOutput(currentOutput)) {
+      currentOutput.add(output);
+      return true;
+    }
+
+    /*
+     * 单台升级成组。
+     *
+     * 注意：不能先 release 旧的——那会把正在放的那台停掉。
+     * 这里是把旧输出**装进**新组里继续用，设备完全不受影响。
+     */
+    const group = createFanoutOutput([currentOutput, output]);
+    remote.value = group;
+    return true;
+  }
+
+  /**
+   * 把一台设备从投放组里摘掉，并停掉它。
+   *
+   * 用于「只停这一台」：组里还有别的设备时，用户点某张卡片的电源键
+   * 应该只让那台停下，不是整组一起停。
+   *
+   * 摘掉之后组里空了，就整体退回本机播放。
+   */
+  async function removeRemoteTarget(id: string): Promise<void> {
+    const output = remote.value;
+    if (!output || !output.targets.includes(id)) return;
+
+    // 只剩这一台：整组退出，退回本机。
+    if (output.targets.length <= 1) {
+      await detachRemote(false);
+      return;
+    }
+
+    if (!isGroupOutput(output)) return;
+
+    /*
+     * 先停这一台，再从组里摘。
+     *
+     * 顺序反过来的话，`alive` 已经变成 false，`release` 会跳过它，
+     * 设备就继续放着了。
+     */
+    const child = output.children.find((item) => item.id === id);
+    if (child) {
+      await child.release().catch(() => {
+        // 设备可能已经掉线，摘掉这件事本身仍然算完成。
+      });
+    }
+    output.remove(id);
+  }
+
+  /**
+   * 结束远端接管，把声音收回本机。
+   *
+   * `keepPlaying` 为 true 时从设备当前进度接着在本机放，
+   * 用户切回来不会听到重头开始。
+   */
+  async function detachRemote(keepPlaying = true): Promise<void> {
+    const output = remote.value;
+    if (!output) return;
+
+    const at = currentTime.value;
+    const wasPlaying = playing.value;
+
+    stopRemotePolling();
+
+    /*
+     * 先清 remote，再 fire-and-forget release。
+     *
+     * 旧注释说「先 release 再清 remote」是怕 release 判断「是不是还在接管」
+     * 来决定停止路径，但现在 fanout.release() 和各单设备 release() 已经
+     * 不依赖 remote 状态了——它们只做 Stop/Pause 指令并发。
+     *
+     * 这样做的好处：
+     * - 顶栏 chip、底栏 remote 状态、任何依赖 isRemote 的 UI **瞬间消失**
+     * - 不会被设备死了之后 SOAP Stop 超时（几秒）卡 UI
+     *
+     * release 失败也不影响——设备已经死了，Stop 指令发过去没人接也无所谓。
+     */
+    remote.value = null;
+    void output.release().catch(() => {});
+
+    if (!keepPlaying || !wasPlaying) {
+      playing.value = false;
+      return;
+    }
+
+    // 从设备停下的位置接着在本机放。
+    pendingSeek = at;
+    await start();
+  }
+
+  /** 拉一次远端状态，写回控制条。 */
+  function syncRemoteState(): void {
+    const output = remote.value;
+    if (!output) return;
+
+    /*
+     * 先让设备刷新一次数据，再读 `status()`。
+     *
+     * 顺序不能反：`status()` 只是读缓存，不刷新的话控制条会一直
+     * 停在投送那一刻的值，看起来像「卡住了」。
+     */
+    void output
+      .refresh()
+      .then((fresh) => {
+        if (!fresh) {
+          remoteFailures += 1;
+          if (remoteFailures >= REMOTE_MAX_FAILURES) {
+            toast.error('设备失去响应，已收回本机播放');
+            void detachRemote(true);
+          }
+          return;
+        }
+        remoteFailures = 0;
+        applyRemoteStatus(output);
+      })
+      .catch(() => {
+        remoteFailures += 1;
+      });
+  }
+
+  /** 把设备状态写进控制条，并判断是否该切下一首。 */
+  function applyRemoteStatus(output: RemoteOutput): void {
+    // 期间可能已经解除了接管，别再往界面上写。
+    if (remote.value !== output) return;
+
+    const status = output.status();
+    if (!status) return;
+
+    currentTime.value = status.position;
+    duration.value = status.duration;
+    playing.value = status.playing;
+
+    /*
+     * 音量 / 静音跟着设备走。
+     *
+     * 不做这一步，用户拿遥控器把电视调小之后，控制条上的音量还停在
+     * 投放时推过去的那个值——看起来像「同步坏了」。`volume` 是本机偏好
+     * 的持久化值，接管期间它应该反映**设备实际**的音量。
+     *
+     * 按整数刻度比较（0–100），不用小数：`0.31 - 0.30` 在浮点下正好
+     * 等于 `0.01`，和阈值比会卡在边界上，同一个值忽而写忽而不写。
+     * 刻度是 1 就足够——滑杆本来就是整数步长，1% 以内的抖动不该让它动。
+     *
+     * **保护窗口只防「本机刚下发 intent、设备还没跟上」这一种情况**：
+     * 设备侧 `SetVolume` 是异步生效的，轮询可能在这之前读到旧值，
+     * 不保护的话用户拖到 30、轮询读到还没生效的 80，滑杆就弹回去。
+     *
+     * 但保护窗口不能一刀切：如果设备侧读回值**既不是 intent、也不是
+     * intent 前的旧值**，说明 intent 之外有人（遥控器/另一台 App）
+     * 改了音量——这种情况必须**立即同步**，不能等保护期过了才知道。
+     * 这正是之前「被投送的客户端调音量不实时同步」的根因。
+     */
+
+    // --- 音量 ---
+    const now = Date.now();
+    const volumeProtected = remoteVolumeIntentUntil > 0 && now < remoteVolumeIntentUntil;
+    const deviceVolume = output.volume;
+    if (deviceVolume !== null) {
+      const devicePercent = Math.round(Math.min(100, Math.max(0, deviceVolume)));
+      const playerPercent = Math.round(volume.value * 100);
+
+      if (volumeProtected && remoteVolumeIntentValue !== null && remoteVolumePrevValue !== null) {
+        // 保护期内：判断设备侧读回值是哪种情况
+        if (devicePercent === remoteVolumeIntentValue) {
+          // 设备已生效，intent 使命完成，提前结束保护
+          remoteVolumeIntentUntil = 0;
+          remoteVolumeIntentValue = null;
+          remoteVolumePrevValue = null;
+          // 已和 intent 一致，不用回写
+        } else if (devicePercent === remoteVolumePrevValue) {
+          // 设备还没生效（读到 intent 前的旧值），继续保护
+          // 跳过本轮回写
+        } else {
+          // 既不是 intent 也不是旧值 → 遥控器/另一台 App 改了！
+          // 提前结束保护，立即同步
+          remoteVolumeIntentUntil = 0;
+          remoteVolumeIntentValue = null;
+          remoteVolumePrevValue = null;
+          if (Math.abs(devicePercent - playerPercent) > 1) {
+            volume.value = devicePercent / 100;
+          }
+        }
+      } else {
+        // 保护期外（或 intent 数据不完整）：直接同步
+        if (Math.abs(devicePercent - playerPercent) > 1) {
+          volume.value = devicePercent / 100;
+        }
+      }
+    }
+
+    // --- 静音（同逻辑） ---
+    const muteProtected = remoteMuteIntentUntil > 0 && now < remoteMuteIntentUntil;
+    const deviceMuted = output.muted;
+    if (muteProtected && remoteMuteIntentValue !== null && remoteMutePrevValue !== null) {
+      if (deviceMuted === remoteMuteIntentValue) {
+        remoteMuteIntentUntil = 0;
+        remoteMuteIntentValue = null;
+        remoteMutePrevValue = null;
+      } else if (deviceMuted !== remoteMutePrevValue) {
+        // 既不是 intent 也不是旧值 → 遥控器改了，提前同步
+        remoteMuteIntentUntil = 0;
+        remoteMuteIntentValue = null;
+        remoteMutePrevValue = null;
+        if (deviceMuted !== muted.value) muted.value = deviceMuted;
+      }
+      // else: 设备还没生效，继续保护
+    } else {
+      if (deviceMuted !== muted.value) muted.value = deviceMuted;
+    }
+
+    /*
+     * 设备自然播完：推下一首。
+     *
+     * 判完的依据在 `RemoteOutput.stopped` 里（各协议自己攒证据），这里只负责
+     * 「一次推送只处理一次播完」。`advancing` 挡住推歌那一两秒里的重复轮询；
+     * `remoteEndedToken` 挡住推完之后设备仍然报 STOPPED 的后续轮询——
+     * 少了它，队尾那一首会被反复处理，电视上会弹一串失败提示。
+     */
+    if (
+      output.stopped &&
+      !loading.value &&
+      !advancing &&
+      remoteEndedToken !== remotePlaybackToken
+    ) {
+      remoteEndedToken = remotePlaybackToken;
+      advancing = true;
+      /*
+       * 单曲循环要在设备上重放同一首：`next()` 是「往后走」的语义，
+       * 在单曲循环下会跳掉这首，和本机的行为对不上。
+       */
+      const task =
+        repeat.value === 'one'
+          ? (() => {
+              pendingSeek = 0;
+              currentTime.value = 0;
+              duration.value = current.value?.durationMs ? current.value.durationMs / 1000 : 0;
+              return start();
+            })()
+          : next(true);
+      void task.finally(() => {
+        advancing = false;
+      });
+    }
+  }
+
+  function startRemotePolling(): void {
+    if (remoteTimer !== undefined) return;
+    remoteFailures = 0;
+    remoteTimer = window.setInterval(syncRemoteState, REMOTE_POLL_MS);
+  }
+
+  function stopRemotePolling(): void {
+    if (remoteTimer === undefined) return;
+    window.clearInterval(remoteTimer);
+    remoteTimer = undefined;
+  }
+
   async function start(): Promise<void> {
     const track = current.value;
     if (!track) return;
+
+    /*
+     * 远端接管时，起播不走本机 audio：把这一首推给设备，然后立刻返回。
+     * 进度、时长由轮询写回，控制条照样动。
+     */
+    if (remote.value) {
+      loading.value = true;
+      error.value = '';
+      const at = pendingSeek;
+      pendingSeek = 0;
+      currentTime.value = at;
+      /*
+       * 先用曲目自带的时长填上，别等轮询：设备上报要一两秒，
+       * 这期间进度条是空的，看起来像「没投上」。
+       */
+      duration.value = track.durationMs > 0 ? track.durationMs / 1000 : 0;
+      /*
+       * 用 activeSource 而不是 track.sources[0]：前者考虑了用户的平台偏好，
+       * 和本机播放取歌词用的是同一套规则。用 [0] 会在「偏好 QQ 但默认源是网易」
+       * 时取到另一家的歌词，出现歌词和实际音频对不上的情况。
+       */
+      void loadLyric(activeSource.value);
+      updateMediaSession(track);
+      const ok = await remote.value.playTrack(track, at);
+      loading.value = false;
+      playing.value = ok;
+      /*
+       * 新的一首推上去了：换一个推送序号，这样「播完已处理」的凭证自动失效。
+       * 单曲循环会把同一首再推一遍，靠曲目 key 记的话第二次放完会被当成
+       * 「已经处理过」，于是又停在那里不动。
+       */
+      if (ok) remotePlaybackToken += 1;
+      if (!ok) error.value = '推送失败';
+      return;
+    }
 
     const source = activeSource.value;
     if (!source) {
@@ -1102,6 +1579,24 @@ export const usePlayerStore = defineStore('player', () => {
   }
 
   function play(): void {
+    // 远端接管：让设备继续，本机 audio 不参与。
+    if (remote.value) {
+      /*
+       * 设备已经停了（这一首放完了，或被电视遥控器停掉）。
+       *
+       * 这时发 `Play` 是没用的：AVTransport 停在 STOPPED 之后必须先重新
+       * `SetAVTransportURI` 才有内容可放，`Play` 只会回一个 Fault。
+       * 用户看到的就是「按了播放没反应、卡在这一首」。
+       * 所以直接重推当前这一首。
+       */
+      if (remote.value.stopped) {
+        void start();
+        return;
+      }
+      void remote.value.resume();
+      playing.value = true;
+      return;
+    }
     const element = ensureAudio();
     if (!element.src) {
       void start();
@@ -1116,13 +1611,36 @@ export const usePlayerStore = defineStore('player', () => {
   }
 
   function pause(): void {
-    const element = ensureAudio();
     // 明确暂停 = 不想听：队尾等续播的那次自动接上也一并撤掉。
     radioTailStopped = false;
+
+    if (remote.value) {
+      /*
+       * 设备已经停了就别再发 Pause：AVTransport 在 STOPPED 上收到 Pause
+       * 会回一个 Fault（701 之类），用户只会看到一串报错提示，
+       * 而他要的只是「暂停」这个结果——结果其实已经成立了。
+       */
+      if (!remote.value.stopped) void remote.value.pause();
+      playing.value = false;
+      /*
+       * 暂停不算「这一轮已经播完」：清掉凭证，让轮询在设备真的停到尾部时
+       * 仍然能触发切歌。用户按暂停时设备报的是 PAUSED_PLAYBACK，
+       * `stopped` 自己就会返回 false，所以这里清掉不会把暂停误判成播完。
+       */
+      if (!remote.value.stopped) remoteEndedToken = -1;
+      return;
+    }
+
+    const element = ensureAudio();
     if (!element.paused) element.pause();
   }
 
   function toggle(): void {
+    if (remote.value) {
+      if (playing.value) pause();
+      else play();
+      return;
+    }
     const element = ensureAudio();
     if (!element.src) {
       void start();
@@ -1133,8 +1651,20 @@ export const usePlayerStore = defineStore('player', () => {
   }
 
   function seek(seconds: number): void {
-    const element = ensureAudio();
     const target = Math.max(0, Math.min(seconds, duration.value || seconds));
+
+    // 远端接管：定位交给设备，本机只更新界面。
+    if (remote.value) {
+      currentTime.value = target;
+      /*
+       * 设备已经停在 STOPPED 时 Seek 会回 Fault：没有「当前播放位置」可定位。
+       * 界面照常把游标挪过去，等用户按播放（会重推这首）时再落到设备上。
+       */
+      if (!remote.value.stopped) void remote.value.seek(target);
+      return;
+    }
+
+    const element = ensureAudio();
 
     if (!element.src) {
       currentTime.value = target;
@@ -1154,7 +1684,34 @@ export const usePlayerStore = defineStore('player', () => {
 
   function setVolume(value: number): void {
     const next = Math.min(1, Math.max(0, value));
+
+    /*
+     * 远端接管时音量下发给设备（换算成 0–100）。
+     * 本机 audio 是暂停的，改它没有意义，反而会让「切回本机」时
+     * 突然用一个用户没设过的音量。
+     */
+    if (remote.value) {
+      /*
+       * 开一段保护期：设备侧生效有延迟，这期间轮询读到的可能还是旧值。
+       * 不保护的话，`applyRemoteStatus` 会把用户刚拖到的值覆盖回去，
+       * 滑杆弹回原位——用户以为「调了没反应」。
+       *
+       * 同时记录 intent 值和 intent 前的旧值，让保护期在「遥控器改了」
+       * 的情况下能提前解除（见 applyRemoteStatus 里的判断）。
+       *
+       * prev 必须在 volume.value 赋值前取，否则和 intent 就是同一个值了。
+       */
+      remoteVolumePrevValue = Math.round(volume.value * 100);
+      remoteVolumeIntentValue = Math.round(next * 100);
+      remoteVolumeIntentUntil = Date.now() + REMOTE_VOLUME_INTENT_MS;
+      void remote.value.setVolume(remoteVolumeIntentValue);
+      volume.value = next;
+      persistSoon();
+      return;
+    }
+
     volume.value = next;
+
     const element = ensureAudio();
     element.volume = next;
     if (next > 0 && element.muted) element.muted = false;
@@ -1169,6 +1726,8 @@ export const usePlayerStore = defineStore('player', () => {
    * `preservesPitch` 下只是轻微变速，听感上几乎察觉不到。用完必须复位为 1。
    */
   function setPlaybackRate(rate: number): void {
+    // 远端设备不接受微调速率，跟随同步在远端模式下直接跳过。
+    if (remote.value) return;
     const element = ensureAudio();
     const next = Math.min(1.1, Math.max(0.9, rate));
     if (element.playbackRate === next) return;
@@ -1176,6 +1735,25 @@ export const usePlayerStore = defineStore('player', () => {
   }
 
   function toggleMute(): void {
+    /*
+     * 远端接管时静音要下发给设备：改本机 audio 元素的话，
+     * 电视那边毫无反应，用户会以为按钮坏了。
+     */
+    if (remote.value) {
+      const next = !muted.value;
+      /*
+       * 和音量同样的保护逻辑：设备侧 SetMute 也是异步生效的，
+       * 轮询读到旧值会把用户刚设的状态覆盖回去。
+       */
+      remoteMutePrevValue = muted.value;
+      remoteMuteIntentValue = next;
+      remoteMuteIntentUntil = Date.now() + REMOTE_VOLUME_INTENT_MS;
+      muted.value = next;
+      void remote.value.setMuted(next);
+      persistSoon();
+      return;
+    }
+
     const element = ensureAudio();
     element.muted = !element.muted;
     muted.value = element.muted;
@@ -1315,6 +1893,20 @@ export const usePlayerStore = defineStore('player', () => {
     loadToken += 1;
     resolveAbort?.abort();
     resolveAbort = null;
+
+    /*
+     * 队列清空了，设备上的声音也得停。
+     * 不解除接管的话，电视会继续把当前这首放完，而界面上已经什么都没有了。
+     */
+    if (remote.value) {
+      const output = remote.value;
+      stopRemotePolling();
+      void output.release().catch(() => {
+        // 设备可能已掉线，清队列这件事本身仍算完成。
+      });
+      remote.value = null;
+    }
+
     const element = ensureAudio();
     element.pause();
     element.removeAttribute('src');
@@ -1532,6 +2124,16 @@ export const usePlayerStore = defineStore('player', () => {
     error,
     currentTime,
     duration,
+
+    // 远端输出
+    /** 当前接管播放的远端设备；null = 本机出声。多台时是一个设备组。 */
+    remote,
+    isRemote,
+    attachRemote,
+    detachRemote,
+    /** 只停某一台（组里还有别的设备时用它，别整组停）。 */
+    removeRemoteTarget,
+
     volume,
     muted,
     quality,

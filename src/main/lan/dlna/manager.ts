@@ -40,6 +40,17 @@ export class RendererManager {
   private readonly cache = new Map<string, CachedRenderer>();
   private watcher: NotifyWatcher | null = null;
   private discovering: Promise<RendererSummary[]> | null = null;
+  /**
+   * 最近一次扫描的 socket 层失败原因；正常时为空串。
+   *
+   * 与 Cast 的 `manager.error` 同义：用来区分「局域网里没有设备」和
+   * 「组播根本没跑起来」。后者是协议层失败，必须让用户看到真实原因。
+   */
+  private lastError = '';
+
+  get error(): string {
+    return this.lastError;
+  }
 
   /** 打开通告监听。重复调用无害。 */
   startWatching(): void {
@@ -79,8 +90,11 @@ export class RendererManager {
   async discover(timeoutMs = 3000): Promise<RendererSummary[]> {
     if (this.discovering) return this.discovering;
 
+    this.lastError = '';
     this.discovering = (async () => {
-      const hits = await searchRenderers(timeoutMs);
+      const hits = await searchRenderers(timeoutMs, (message) => {
+        this.lastError = message;
+      });
       const summaries = await Promise.all(hits.map((hit) => this.ingest(hit)));
       return summaries.filter((item): item is RendererSummary => item !== null);
     })();

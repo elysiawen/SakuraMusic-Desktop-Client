@@ -9,6 +9,10 @@ import type {
 import type { UnifiedTrack } from '@/api/types';
 import { usePlayerStore } from '../player';
 import { useToast } from '@/composables/useToast';
+import { EvidenceBook } from './evidence';
+import { createFanoutOutput, isGroupOutput } from './fanout';
+import type { RemoteOutput, RemoteStatus } from './output';
+import { createLanPoller, createScanGate } from './polling';
 
 /**
  * 局域网 DLNA 设备的投放状态。
@@ -28,6 +32,14 @@ import { useToast } from '@/composables/useToast';
 const POLL_MS = 1500;
 /** 设备没有响应时，连续失败这么多次就停止轮询，别一直骚扰它。 */
 const MAX_POLL_FAILURES = 5;
+
+/**
+ * 音量轮询间隔。
+ *
+ * 比状态轮询慢：用户按遥控器调音量不会像拖进度那样密集，2 秒足够跟上，
+ * 而 `GetVolume` 是每台设备一次 SOAP 往返，面板里设备多时这个频率更划算。
+ */
+const VOLUME_POLL_MS = 2000;
 
 /**
  * 把统一曲目压成 IPC 传输用的输入。
@@ -70,8 +82,19 @@ export const useDlnaStore = defineStore('dlna', () => {
    */
   const enabled = ref(false);
 
-  /** 正在投放的目标设备 id（null = 没在投）。 */
-  const activeId = ref<string | null>(null);
+  /**
+   * 正在投放的目标设备 id 列表（空数组 = 没在投）。
+   *
+   * 从单个 `activeId` 改成集合是为了「同时投到多台」：投到电视 + 音箱时，
+   * 两边都要有状态、都要能单独调音量、都要能被轮询到。
+   *
+   * 顺序有意义：第一个是「主设备」，单设备时代的所有行为都取它，
+   * 这样老路径（卡片、提示语、`activeRenderer`）不用改写。
+   */
+  const activeIds = ref<string[]>([]);
+
+  /** 主设备 id：第一个选中的那台。没在投时为 null。 */
+  const activeId = computed<string | null>(() => activeIds.value[0] ?? null);
   /** 正在投放的曲目（本地记录，设备侧回读只给标题）。 */
   const castingTrack = ref<{ title: string; artists: string; cover: string | null } | null>(null);
 
@@ -80,7 +103,28 @@ export const useDlnaStore = defineStore('dlna', () => {
   /** 各设备的音量。`null` 字段表示没读到，不能当成 0。 */
   const volumes = ref<Record<string, DlnaVolume>>({});
 
-  const casting = ref(false);
+  /**
+   * 每台设备「这一首」的播放证据。
+   *
+   * 播完的判定不能只看设备此刻报的值——放完之后它经常把进度和时长一起归零，
+   * 那样永远判不出「已经放完」，界面就卡在最后一首上。判定细节在
+   * `lan/evidence.ts`，两个协议共用。
+   */
+  const book = new EvidenceBook();
+
+  /**
+   * 正在投送中的设备。
+   *
+   * **按设备分，不能用一个全局布尔**：多台一起放时 `fanout.playTrack`
+   * 会并发给每台各调一次 `castTrack`，全局锁会让第二台直接失败。
+   *
+   * 用 `ref(new Set())` 而不是裸 Set：`ref` 会把 Set 包成响应式代理，
+   * `size` 变化才能驱动下面的 `casting` 重新求值（按钮的禁用状态靠它）。
+   */
+  const castingIds = ref(new Set<string>());
+
+  /** 有没有任何一台正在投送中（界面按钮的禁用状态用）。 */
+  const casting = computed(() => castingIds.value.size > 0);
   /** 正在投送到的设备上，上一次投送是否走了代理（FLAC 的已知问题）。 */
   const lastRoute = ref<'direct' | 'proxy' | null>(null);
 
@@ -89,20 +133,32 @@ export const useDlnaStore = defineStore('dlna', () => {
     if (enabled.value === next) return;
     enabled.value = next;
     if (!next) {
+      /*
+       * 关掉时如果这些设备正接管播放器，必须先解除接管：
+       * 否则 `player.remote` 还指着它们，控制条停在远端模式，
+       * 但设备列表已经清空——用户既看不到设备，也停不掉声音。
+       *
+       * 判断用 `targets` 而不是 `id`：多台设备合成一个输出时，
+       * `remote.id` 是合成值，拿它和单台 id 比永远不相等。
+       */
+      if (player.remote?.targets.some((id) => activeIds.value.includes(id))) {
+        void player.detachRemote(false);
+      }
+
       // 关掉：停轮询、清列表、退出投放状态。
       stopPolling();
+      volumePoller.stop();
       renderers.value = [];
       nowPlaying.value = {};
       volumes.value = {};
-      activeId.value = null;
+      activeIds.value = [];
       castingTrack.value = null;
       lastRoute.value = null;
       scanned.value = false;
+      book.clear();
+      lastPosition.clear();
     }
   }
-
-  let pollTimer: number | undefined;
-  let pollFailures = 0;
 
   const hasDevices = computed(() => renderers.value.length > 0);
   const activeRenderer = computed(
@@ -110,6 +166,13 @@ export const useDlnaStore = defineStore('dlna', () => {
   );
   const activeState = computed<DlnaNowPlaying | null>(() =>
     activeId.value ? (nowPlaying.value[activeId.value] ?? null) : null,
+  );
+
+  /** 正在投放的全部设备（按选中顺序）。 */
+  const activeRenderers = computed(() =>
+    activeIds.value
+      .map((id) => renderers.value.find((item) => item.id === id))
+      .filter((item): item is DlnaRenderer => item !== undefined),
   );
 
   /** 投送中且确实在放。 */
@@ -141,6 +204,22 @@ export const useDlnaStore = defineStore('dlna', () => {
       renderers.value = found;
       localAddresses.value = addresses;
       scanned.value = true;
+
+      /*
+       * 扫到设备就开始跟音量。
+       *
+       * 这一步不能省：音量轮询的 `targets` 读的就是 `renderers`，
+       * 列表空的时候它每轮都跳过。扫描是唯一会填充列表的地方，
+       * 所以启动点放在这里最可靠——不管用户是先开面板还是先投设备。
+       */
+      if (found.length > 0) volumePoller.start();
+
+      /*
+       * 扫完顺手取一次监听状态：1900 被占用时列表必然是空的，但那是
+       * 协议层失败，不是「局域网里没有设备」。不区分的话用户只会看到
+       * 「没有找到设备」，完全不知道是别的 DLNA 软件在抢端口。
+       */
+      error.value = await dlna.listenError().catch(() => '');
     } catch (cause) {
       error.value = describe(cause);
       // 扫描失败不该清空已有列表：可能只是这次组播丢了。
@@ -150,14 +229,7 @@ export const useDlnaStore = defineStore('dlna', () => {
   }
 
   /** 打开面板时调用：有结果就直接用，没结果才扫。 */
-  async function ensureScanned(): Promise<void> {
-    if (scanned.value) {
-      // 后台刷新一次，设备可能刚上线。
-      void scan();
-      return;
-    }
-    await scan();
-  }
+  const ensureScanned = createScanGate(scanned, scan);
 
   async function addByLocation(location: string): Promise<boolean> {
     try {
@@ -175,14 +247,26 @@ export const useDlnaStore = defineStore('dlna', () => {
 
   /* ---------------- 投送 ---------------- */
 
-  /** 把当前播放的这首投到设备。 */
-  async function castCurrent(rendererId: string): Promise<boolean> {
+  /**
+   * 把当前播放的这首投到一组设备。
+   *
+   * 单台时行为和以前完全一样（`castCurrent('a')` 就是投一台）；
+   * 传多台时它们会合成**一个**远端输出交给 `player`——对 `player` 来说
+   * 这仍然只是「一台设备」，切歌、暂停、进度、音量全都照旧走同一套逻辑。
+   */
+  async function castCurrent(rendererIds: string | string[]): Promise<boolean> {
     const track = player.current;
     if (!track) {
       toast.error('当前没有在放的歌');
       return false;
     }
-    return castTrack(rendererId, track);
+    const ids = (Array.isArray(rendererIds) ? rendererIds : [rendererIds]).filter(Boolean);
+    if (ids.length === 0) return false;
+    /*
+     * 走 attachRemote 而不是直接 castTrack：这样设备会**接管**本机播放器，
+     * 之后控制条的播放/暂停/进度/切歌都会转给它，而不是各放各的。
+     */
+    return player.attachRemote(outputFor(ids));
   }
 
   async function castTrack(rendererId: string, track: UnifiedTrack): Promise<boolean> {
@@ -191,17 +275,42 @@ export const useDlnaStore = defineStore('dlna', () => {
       toast.error('这首歌没有可用的音频来源');
       return false;
     }
-    if (casting.value) return false;
+    /*
+     * 锁必须按设备分，不能用一个全局标志。
+     *
+     * 多台一起放时 `fanout.playTrack` 会**并发**给每台调这个方法；
+     * 用全局锁的话第二台一进来就看到「正在投放」，直接返回 false——
+     * 表现是「点了第二台没反应」，而且不报错，最难查的那种。
+     */
+    if (castingIds.value.has(rendererId)) return false;
 
-    casting.value = true;
+    castingIds.value.add(rendererId);
     try {
+      /*
+       * 每首新歌都要重置播放证据：上一首的「最远进度」留着的话，
+       * 新歌一开播就会被判成「已经到了尾部」，直接跳到下一首。
+       */
+      book.reset(rendererId, input.durationMs / 1000);
+      // 同理清掉「上次进度」：留着的话新歌从 0 起播时，
+      // 设备报 TRANSITIONING 就再也不会被校正成「在播」。
+      lastPosition.delete(rendererId);
+
       const result = await api().cast(rendererId, input, player.quality);
       if (!result.ok) {
         toast.error(result.error || '投放失败');
         return false;
       }
 
-      activeId.value = rendererId;
+      /*
+       * 记进投放集合。
+       *
+       * 已经在投的别的设备要留着——多设备投放时 `playTrack` 会对每台
+       * 各调一次 `castTrack`，如果这里整体覆盖，第一台刚记上就被
+       * 第二台挤掉了，结果只有最后一台有状态。
+       */
+      if (!activeIds.value.includes(rendererId)) {
+        activeIds.value = [...activeIds.value, rendererId];
+      }
       castingTrack.value = {
         title: input.title,
         artists: input.artist,
@@ -216,17 +325,68 @@ export const useDlnaStore = defineStore('dlna', () => {
 
       // 投送成功立刻拉一次状态，别让界面空 1.5 秒。
       await refresh(rendererId);
+      /*
+       * 接管模式下也保持轮询：卡片要显示「播放中 / 进度 / 音量」，
+       * 那些数据只在 `nowPlaying` 里。player 的轮询调的就是这里的
+       * `refresh`，两边共用同一份数据，不会重复问设备。
+       */
       startPolling();
       return true;
     } catch (cause) {
       toast.error(describe(cause));
       return false;
     } finally {
-      casting.value = false;
+      castingIds.value.delete(rendererId);
     }
   }
 
   /* ---------------- 状态轮询 ---------------- */
+
+  /**
+   * 每台设备上一次看到的进度，用来判断「声音到底在不在走」。
+   *
+   * key 是 rendererId，值是上次的秒数。设备报 `TRANSITIONING` 时
+   * 只能靠它区分「真在缓冲」和「其实在播」。
+   */
+  const lastPosition = new Map<string, number>();
+
+  /**
+   * 把设备上报的原始状态校正成真实状态。
+   *
+   * 为什么需要这一步：实测那台 Redmi 电视起播后会**长期停在
+   * `TRANSITIONING`**，但声音已经在放了。界面照着报「缓冲中」，
+   * 用户会以为卡住了，反复去点播放。
+   *
+   * 判断依据是进度有没有推进：1.5 秒的轮询间隔里，如果 position
+   * 涨了，说明音频在正常解码输出，那就是在播，不是缓冲。
+   */
+  function inferPlayback(rendererId: string, state: DlnaNowPlaying): DlnaNowPlaying {
+    const previous = lastPosition.get(rendererId);
+    lastPosition.set(rendererId, state.positionSeconds);
+
+    /*
+     * 设备自己报了传输错误（解码失败、URI 不可达等）：这是硬失败，
+     * 别拿进度推进去覆盖它，否则界面会一直显示「播放中」但没声音。
+     */
+    if (state.transportStatus === 'ERROR_OCCURRED') return state;
+
+    /*
+     * 只有 TRANSITIONING 需要校正，其它状态设备报得准。
+     * 例外是 STOPPED：有些设备在播完最后一首后报 STOPPED 但进度还在动
+     * （比如接着播下一首的过渡期），进度推进同样说明在播。
+     */
+    if (state.state !== 'TRANSITIONING' && state.state !== 'STOPPED') return state;
+
+    // 没有上一轮数据（刚开始轮询）：先按设备说的来。
+    if (previous === undefined) return state;
+
+    // 进度推进了 = 真的在播。
+    if (state.positionSeconds > previous) {
+      return { ...state, state: 'PLAYING' };
+    }
+
+    return state;
+  }
 
   async function refresh(rendererId: string): Promise<void> {
     try {
@@ -234,100 +394,390 @@ export const useDlnaStore = defineStore('dlna', () => {
         api().nowPlaying(rendererId),
         api().getVolume(rendererId).catch(() => null),
       ]);
-      nowPlaying.value = { ...nowPlaying.value, [rendererId]: state };
+      const corrected = inferPlayback(rendererId, state);
+      // 先记证据再发布状态：`output.stopped` 读的就是这份证据。
+      book.note(rendererId, {
+        state: corrected.state,
+        positionSeconds: corrected.positionSeconds,
+        durationSeconds: corrected.durationSeconds,
+        errored: corrected.transportStatus === 'ERROR_OCCURRED',
+      });
+      nowPlaying.value = {
+        ...nowPlaying.value,
+        [rendererId]: corrected,
+      };
       if (volume) volumes.value = { ...volumes.value, [rendererId]: volume };
-      pollFailures = 0;
+      poller.succeed(rendererId);
     } catch {
-      pollFailures += 1;
-      if (pollFailures >= MAX_POLL_FAILURES) stopPolling();
+      poller.fail(rendererId);
     }
   }
 
-  function startPolling(): void {
-    if (pollTimer !== undefined) return;
-    pollFailures = 0;
-    pollTimer = window.setInterval(() => {
-      const id = activeId.value;
-      if (!id) return;
-      void refresh(id);
-    }, POLL_MS);
+  /**
+   * 一台设备连续失败到阈值：把它从投放集合里摘掉。
+   *
+   * 不摘的话它会一直挂在 `activeIds` 里，而它已经不再被轮询——
+   * 状态永远停在最后一帧，界面显示「播放中」但实际早断电了。
+   * 其余设备继续放，不受影响。
+   */
+  function dropRenderer(rendererId: string, silent = false): void {
+    if (!activeIds.value.includes(rendererId)) return;
+    const name = renderers.value.find((item) => item.id === rendererId)?.name ?? '设备';
+    activeIds.value = activeIds.value.filter((id) => id !== rendererId);
+    book.forget(rendererId);
+    lastPosition.delete(rendererId);
+
+    /*
+     * 把设备从 player 正在用的 fanout 组里摘掉。
+     *
+     * 只清 activeIds 的话，`player.remote` 还指着那个 fanout 组——里面的
+     * child 永远 refresh 失败，但 player 不知道组里已经空了：顶栏 chip
+     * 不消、点击播放还对着空气发指令。
+     *
+     * 注意：手动从卡片电源键移除时（silent=true），fanout.remove 会先调
+     * onChildLost 回调进来，此时 activeIds 已经 filter 过一次，再进来
+     * 第一行就 return，不会循环。
+     */
+    const remote = player.remote;
+    if (remote && isGroupOutput(remote)) {
+      // fanout.remove 可能已经被调用过（比如手动 remove 触发 onChildLost
+      // 进来时），这里加个 has 判断防重复。
+      if (remote.has(rendererId)) remote.remove(rendererId);
+      if (remote.children.length === 0) {
+        void player.detachRemote(false);
+      }
+    } else if (remote && remote.id === rendererId) {
+      void player.detachRemote(false);
+    }
+
+    if (activeIds.value.length === 0) {
+      castingTrack.value = null;
+      lastRoute.value = null;
+      stopPolling();
+    }
+    if (!silent) toast.error(`「${name}」没有响应，已从投放中移除`);
   }
 
-  function stopPolling(): void {
-    if (pollTimer === undefined) return;
-    window.clearInterval(pollTimer);
-    pollTimer = undefined;
-  }
+  /**
+   * 状态轮询。
+   *
+   * 间隔 1.5 秒：局域网里一次 `GetPositionInfo` 只有几百字节，这个频率
+   * 足够跟上遥控器。`restartOnStart: false` —— 投送前已经手动 `refresh`
+   * 过一次，表在跑就别重设相位。
+   *
+   * `targets` 只给正在投放的设备：传输状态（在放什么、进度）只有它们
+   * 才有意义，对一台没在投的设备反复问 `GetPositionInfo` 纯属浪费。
+   * **音量走另一个表**，见下面的 `volumePoller`。
+   */
+  const poller = createLanPoller({
+    intervalMs: POLL_MS,
+    maxFailures: MAX_POLL_FAILURES,
+    restartOnStart: false,
+    targets: () => activeIds.value,
+    tick: refresh,
+    onGiveUp: dropRenderer,
+  });
+
+  /**
+   * 音量轮询。
+   *
+   * 为什么单独一张表：用户调音量**最常见的场景恰恰是没在投放的时候**——
+   * 拿遥控器把电视声音调小，或者投完退出投放后又去按了遥控器。这些时候
+   * `activeIds` 是空的，上面那个 poller 什么都不做，界面上的音量就永远停在
+   * 上一次读到的值。
+   *
+   * 只问「面板里显示着、但没在投放」的设备：正在投放的那些已经由上面
+   * 的 `refresh` 每轮顺带读了音量（`GetVolume` 和 `GetPositionInfo` 并发），
+   * 这里再读一遍等于把同一台设备每秒问两遍，电视的 SOAP 处理很吃力。
+   *
+   * 失败也不摘设备——音量读不到不代表掉线，多半只是它这会儿不接受这个 action。
+   */
+  const volumePoller = createLanPoller({
+    intervalMs: VOLUME_POLL_MS,
+    maxFailures: Number.POSITIVE_INFINITY,
+    restartOnStart: false,
+    targets: () =>
+      renderers.value.map((item) => item.id).filter((id) => !activeIds.value.includes(id)),
+    tick: async (rendererId) => {
+      try {
+        const volume = await api().getVolume(rendererId);
+        volumes.value = { ...volumes.value, [rendererId]: volume };
+      } catch {
+        // 音量读不到不是掉线，只是这台设备这会儿没答。静默跳过。
+      }
+    },
+  });
+
+  const startPolling = (): void => poller.start();
+  const stopPolling = (): void => poller.stop();
 
   /* ---------------- 传输控制 ---------------- */
 
+  /** 对全部投放中的设备广播一个动作。单设备时退化成一次调用。 */
+  async function broadcastPer<T>(fn: (id: string) => Promise<T>): Promise<void> {
+    const ids = activeIds.value;
+    if (ids.length === 0) return;
+    await Promise.all(
+      ids.map(async (id) => {
+        try {
+          await fn(id);
+        } catch (cause) {
+          toast.error(describe(cause));
+        }
+      }),
+    );
+  }
+
   async function play(): Promise<void> {
-    const id = activeId.value;
-    if (!id) return;
-    try {
+    await broadcastPer(async (id) => {
       await api().play(id);
       await refresh(id);
-    } catch (cause) {
-      toast.error(describe(cause));
-    }
+    });
   }
 
   async function pause(): Promise<void> {
-    const id = activeId.value;
-    if (!id) return;
-    try {
+    await broadcastPer(async (id) => {
       await api().pause(id);
       await refresh(id);
-    } catch (cause) {
-      toast.error(describe(cause));
-    }
+    });
   }
 
   async function toggle(): Promise<void> {
+    /*
+     * 用「主设备」状态判定：多设备下要么全在放要么全在停，
+     * 拿第一台当代表就行——fanout.playTrack 是并发推的，正常情况下同步。
+     */
     if (isCasting.value) await pause();
     else await play();
   }
 
   async function stop(): Promise<void> {
-    const id = activeId.value;
-    if (!id) return;
-    try {
+    await broadcastPer(async (id) => {
       await api().stop(id);
       await refresh(id);
-    } catch (cause) {
-      toast.error(describe(cause));
-    }
+    });
   }
 
   async function seek(seconds: number): Promise<void> {
-    const id = activeId.value;
-    if (!id) return;
+    await broadcastPer(async (id) => {
+      await seekOn(id, seconds);
+    });
+  }
+
+  /** 对指定设备 seek，不依赖 `activeId`。远端输出模式下用它。 */
+  async function seekOn(rendererId: string, seconds: number): Promise<void> {
     const target = Math.max(0, Math.floor(seconds));
     const h = Math.floor(target / 3600);
     const m = Math.floor((target % 3600) / 60);
     const s = target % 60;
     const text = `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
     try {
-      await api().seek(id, text);
-      await refresh(id);
+      await api().seek(rendererId, text);
+      await refresh(rendererId);
     } catch (cause) {
       toast.error(describe(cause));
     }
   }
 
-  /** 退出投放：停掉设备并清空本地状态。 */
+  /** 退出投放：停掉所有设备并清空本地状态。 */
   async function release(): Promise<void> {
-    const id = activeId.value;
+    const ids = [...activeIds.value];
     stopPolling();
-    activeId.value = null;
+
+    /*
+     * 正在接管播放器时，交给 detachRemote 收尾：它内部会调
+     * `output.release()`，那里已经做了 stop + 清状态。
+     * 这里再 stop 一次就是对同一台设备发两遍停止指令。
+     *
+     * 用 `targets` 判断而不是 `id`：多设备时 `remote.id` 是合成值。
+     */
+    if (ids.length > 0 && player.remote?.targets.some((id) => ids.includes(id))) {
+      await player.detachRemote(false);
+      return;
+    }
+
+    activeIds.value = [];
     castingTrack.value = null;
     lastRoute.value = null;
-    if (!id) return;
-    try {
-      await api().stop(id);
-    } catch {
-      // 设备可能已经掉线，退出投放这件事本身仍然算完成。
+    for (const id of ids) {
+      book.forget(id);
+      lastPosition.delete(id);
     }
+    if (ids.length === 0) return;
+    // 并发停：串行要等好几轮往返，用户点完电视还在响。
+    await Promise.all(
+      ids.map(async (id) => {
+        try {
+          await api().stop(id);
+        } catch {
+          // 设备可能已经掉线，退出投放这件事本身仍然算完成。
+        }
+      }),
+    );
+  }
+
+  /* ---------------- 远端输出适配器 ---------------- */
+
+  /**
+   * 把一台或多台设备包装成 `player` 能用的远端输出。
+   *
+   * 这一层是「设备接管播放」的关键：`player` 只认 `RemoteOutput` 接口，
+   * 不需要知道 DLNA 的 SOAP 细节。切歌、进度、音量都从这里转下去。
+   *
+   * 多台时交给 `createFanoutOutput` 合并——`player` 仍然只看到「一台设备」，
+   * 所以切歌、播完判定、单曲循环这些逻辑一行都不用为多设备再写一遍。
+   */
+  function outputFor(rendererIds: string | string[]): RemoteOutput {
+    const ids = (Array.isArray(rendererIds) ? rendererIds : [rendererIds]).filter(Boolean);
+    const children = ids.map((id) => singleOutputFor(id));
+    if (children.length === 1) return children[0];
+
+    // 名字由 `createFanoutOutput` 动态算：组里随时可能再加一台。
+    return createFanoutOutput(children, { onChildLost: dropRenderer });
+  }
+
+  /** 单台设备的远端输出。 */
+  function singleOutputFor(rendererId: string): RemoteOutput {
+    const renderer = renderers.value.find((item) => item.id === rendererId);
+    let released = false;
+
+    return {
+      id: rendererId,
+      label: renderer?.name ?? 'DLNA 设备',
+      targets: [rendererId],
+
+      async playTrack(track: UnifiedTrack, startSeconds: number): Promise<boolean> {
+        // castTrack 内部已经做了 toInput 与错误提示，这里不重复一遍。
+        const ok = await castTrack(rendererId, track);
+        if (!ok) return false;
+
+        // 从中间开始：设备起播后再定位，避免部分设备不接受带 offset 的 URI。
+        if (startSeconds > 1) await seekOn(rendererId, startSeconds);
+        return true;
+      },
+
+      async pause(): Promise<void> {
+        try {
+          await api().pause(rendererId);
+        } catch (cause) {
+          toast.error(describe(cause));
+        }
+      },
+
+      async resume(): Promise<void> {
+        try {
+          await api().play(rendererId);
+        } catch (cause) {
+          toast.error(describe(cause));
+        }
+      },
+
+      async seek(seconds: number): Promise<void> {
+        await seekOn(rendererId, seconds);
+      },
+
+      status(): RemoteStatus | null {
+        const state = nowPlaying.value[rendererId];
+        if (!state) return null;
+        /*
+         * 时长优先用「设备报过的最长值」，其次用本地曲目的时长。
+         *
+         * 设备播完后常把 `TrackDuration` 归零，直接读它会让进度条变成 0/0，
+         * 界面看起来像「这首没在放」——而用户要的正是「放完了、该下一首」。
+         */
+        return {
+          playing: state.state === 'PLAYING',
+          position: state.positionSeconds,
+          duration: book.durationOf(rendererId, state.durationSeconds),
+          hasMedia: state.hasMedia,
+          state: state.state,
+        };
+      },
+
+      /**
+       * 读一次最新状态。
+       *
+       * store 自己已经在轮询（1.5 秒一次，卡片要用），所以这里
+       * **不再发请求**，直接把那份数据交出去。两边各发一次的话，
+       * 同一台设备每秒会被问两遍，电视的 SOAP 处理很吃力。
+       */
+      async refresh(): Promise<boolean> {
+        const state = nowPlaying.value[rendererId];
+        return state !== undefined;
+      },
+
+      /**
+       * 设备已经把这一个放完了。
+       *
+       * 判定不再依赖「设备此刻报 STOPPED 且进度等于时长」——播完以后设备上报的
+       * 进度和时长经常一起归零（甚至 `NrTracks` 变 0），照那种条件永远判不出来，
+       * 界面就卡在最后一首上：既不会自动切歌，按播放也拉不回来。
+       * 真正的依据是轮询累积出来的证据，见 `lan/evidence.ts`。
+       */
+      get stopped(): boolean {
+        const state = nowPlaying.value[rendererId];
+        if (!state) return false;
+        return book.ended(rendererId, {
+          state: state.state,
+          positionSeconds: state.positionSeconds,
+          durationSeconds: state.durationSeconds,
+          errored: state.transportStatus === 'ERROR_OCCURRED',
+        });
+      },
+
+      async setVolume(level: number): Promise<void> {
+        await setVolume(rendererId, level);
+      },
+
+      async setMuted(mute: boolean): Promise<void> {
+        await setMute(rendererId, mute);
+      },
+
+      get volume(): number | null {
+        return volumes.value[rendererId]?.volume ?? null;
+      },
+
+      /**
+       * 还在投放集合里吗。
+       *
+       * 被 `dropRenderer` 摘掉、或用户单独退出这台之后返回 false，
+       * 多设备输出据此把它排除出「还有人在放」的判断。
+       */
+      get alive(): boolean {
+        return activeIds.value.includes(rendererId);
+      },
+
+      get muted(): boolean {
+        return volumes.value[rendererId]?.mute === true;
+      },
+
+      async release(): Promise<void> {
+        if (released) return;
+        released = true;
+        /*
+         * 只把自己从投放集合里摘掉，不动别的设备。
+         *
+         * 多设备投放时 `fanout.release()` 会逐台调这里；如果每次都
+         * `stopPolling()` + 清空 `activeIds`，第一台就把整组拆了，
+         * 剩下几台的停止指令也不会再发出去。
+         */
+        activeIds.value = activeIds.value.filter((id) => id !== rendererId);
+        if (activeIds.value.length === 0) {
+          stopPolling();
+          castingTrack.value = null;
+          lastRoute.value = null;
+        }
+        book.forget(rendererId);
+        lastPosition.delete(rendererId);
+        // 清掉这台的状态缓存，避免下次再投同一台时界面闪一下旧值。
+        delete nowPlaying.value[rendererId];
+        try {
+          await api().stop(rendererId);
+        } catch {
+          // 设备可能已经掉线，停投放这件事本身仍然算完成。
+        }
+      },
+    };
   }
 
   /* ---------------- 音量 ---------------- */
@@ -343,10 +793,14 @@ export const useDlnaStore = defineStore('dlna', () => {
   }
 
   /**
-   * 已经提示过「这台设备不支持音量」的设备。
+   * 已经提示过「这次调整没生效」的设备。
    *
    * 拖动滑杆会连续触发很多次，每次都弹一遍提示会盖满屏幕，
    * 所以每台设备只提醒一次。
+   *
+   * **不再用它锁死滑杆**：早期版本把「设了但回读没变」当成
+   * 「设备不支持音量调节」，直接把滑杆禁用，结果设备其实调得动，
+   * 只是生效慢了一拍——用户看到的是一个永远锁定的控件。
    */
   const volumeUnsupported = ref<Record<string, boolean>>({});
 
@@ -357,19 +811,24 @@ export const useDlnaStore = defineStore('dlna', () => {
       volumes.value = { ...volumes.value, [rendererId]: volume };
 
       /*
-       * 有些设备（实测那台 Redmi 电视）的 SetVolume 是空实现：
-       * SOAP 返回 200、响应体正常，但值不变。这是设备侧的限制，
-       * 只能在「设了但没生效」时提示一句，否则用户会以为滑杆坏了。
+       * 拖音量条要顺手解除静音。
+       *
+       * 静音和音量是两个独立维度：`SetVolume` 不会自动清掉 `CurrentMute`，
+       * 所以静音状态下把滑杆拖到 40，设备仍然是静音的、图标也还是静音图标。
+       * 用户的意图很明显是「我要听到声音」，这里替他把静音关掉。
        */
-      const ignored = volume.volume !== null && volume.volume !== value;
-      if (ignored && !volumeUnsupported.value[rendererId]) {
+      if (value > 0 && volume.mute === true) {
+        await setMute(rendererId, false);
+      }
+
+      /*
+       * 设备没接受这次调整（主进程已做过延时重试才判定）。
+       * 只提示一次，**不禁用滑杆**——设备可能只是响应慢，
+       * 下次拖就生效了；锁死反而让用户以为功能坏了。
+       */
+      if (volume.ignored && !volumeUnsupported.value[rendererId]) {
         volumeUnsupported.value = { ...volumeUnsupported.value, [rendererId]: true };
-        toast.error('这台设备不接受音量调节，请用遥控器或电视自己的设置');
-      } else if (!ignored && volumeUnsupported.value[rendererId]) {
-        // 设备后来又能调了（换了固件 / 换了通道），把标记撤掉。
-        const next = { ...volumeUnsupported.value };
-        delete next[rendererId];
-        volumeUnsupported.value = next;
+        toast.info('这台设备没响应音量调整，可以再拖一次试试，或用电视自己的遥控器');
       }
     } catch (cause) {
       toast.error(describe(cause));
@@ -385,8 +844,29 @@ export const useDlnaStore = defineStore('dlna', () => {
     }
   }
 
-  /** 组件卸载时清掉定时器。 */
+  /**
+   * 离开设备页时清理定时器。
+   *
+   * **正在投放时不能停**。轮询是投放期间唯一的状态来源：
+   * 设备自己用遥控器调了音量、或者播完了该切下一首，全靠它发现。
+   * 停了之后界面就冻在最后一帧，只有切歌（`castTrack` 里直接
+   * `await refresh`）才「突然」同步一次——用户看到的就是
+   * 「电视上音量变了，这边不动，切歌才对」。
+   *
+   * 投放结束时由 `release()` / `dropRenderer()` 自己停表，
+   * 所以这里放心跳过。
+   */
   function dispose(): void {
+    /*
+     * 音量轮询只服务「设备卡片上显示的那个数字」，用户不在设备页就看不见，
+     * 所以离开页面就该停——它问的是没在投放的设备，和播放无关。
+     */
+    volumePoller.stop();
+
+    /*
+     * 状态轮询则不同：投放期间它是唯一的状态来源。留着。
+     */
+    if (activeIds.value.length > 0) return;
     stopPolling();
   }
 
@@ -400,9 +880,12 @@ export const useDlnaStore = defineStore('dlna', () => {
     enabled,
     setEnabled,
     activeId,
+    activeIds,
     activeRenderer,
+    activeRenderers,
     activeState,
     castingTrack,
+    castingIds,
     casting,
     isCasting,
     lastRoute,
@@ -433,6 +916,9 @@ export const useDlnaStore = defineStore('dlna', () => {
     readVolume,
     setVolume,
     setMute,
+
+    // 远端输出：交给 player 接管时用
+    outputFor,
 
     dispose,
   };

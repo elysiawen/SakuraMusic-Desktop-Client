@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { computed } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import AppIcon from '@/components/common/AppIcon.vue';
 import { useDesktopLyric } from '@/composables/useDesktopLyric';
@@ -8,6 +8,7 @@ import { useRoomStore } from '@/stores/room';
 import { useUiStore } from '@/stores/ui';
 import { cachedImage } from '@/utils/cacheImage';
 import { formatTime, platformName } from '@/utils/format';
+import { createSliderDraft, throttleTrailing } from '@/utils/sliderDraft';
 import QualityPicker from './QualityPicker.vue';
 import QueueButton from './QueueButton.vue';
 
@@ -24,8 +25,14 @@ const desktopLyric = useDesktopLyric();
  */
 const roomSeat = computed(() => room.seatActive);
 
-/** 拖动进度条时的临时值：松手前不让 timeupdate 抢走滑块。 */
-const seekDraft = ref<number | null>(null);
+/**
+ * 拖动进度条时的草稿。
+ *
+ * `createSliderDraft` 负责「松手后继续按住，直到设备/音频真的追上来」。
+ * 早期版本松手立刻清空草稿，于是设备还没处理完定位时，滑块先弹回旧值、
+ * 等轮询追上来再弹到新值——看起来就是来回跳。
+ */
+const seek = createSliderDraft(() => player.currentTime, { holdMs: 1500, tolerance: 2 });
 
 const track = computed(() => player.current);
 const cover = computed(() => cachedImage(track.value?.album.cover));
@@ -36,7 +43,7 @@ const subtitle = computed(() => {
   return names || track.value.album.name;
 });
 
-const shownTime = computed(() => seekDraft.value ?? player.currentTime);
+const shownTime = seek.shown;
 const duration = computed(() => player.duration || 0);
 const progressPercent = computed(() =>
   duration.value > 0 ? Math.min(100, (shownTime.value / duration.value) * 100) : 0,
@@ -65,23 +72,79 @@ const modeLabel = computed(() => {
 
 const shownPlaying = computed(() => (roomSeat.value ? room.playing : player.playing));
 
-const volumePercent = computed(() => (player.muted ? 0 : Math.round(player.volume * 100)));
+/**
+ * 音量滑杆的草稿。
+ *
+ * 拖动时显示用户拖到的值，松手后继续按住，直到 `player.volume` 追上来。
+ *
+ * 为什么需要：投放期间 `player.volume` 会被设备回读值驱动
+ * （`applyRemoteStatus`）。设备侧 `SetVolume` 是异步生效的，生效之前
+ * 轮询读到的还是旧值——没有草稿的话，滑杆会在拖动过程中被反复拉回原位，
+ * 手感是「拖不动」，松手后又弹回去，看起来像「调了没反应」。
+ *
+ * 容差 1 个刻度：音量本来就是 0–100 的整数。
+ */
+const volumeSlider = createSliderDraft(() => (player.muted ? 0 : Math.round(player.volume * 100)), {
+  holdMs: 2000,
+  tolerance: 1,
+});
 
+const volumePercent = volumeSlider.shown;
+
+/**
+ * 拖动进度：只记草稿，**不下发**。
+ *
+ * 早期版本每个 `input` 都调一次 `player.seek`。一次拖动几十个事件，
+ * 本机是几十次 `currentTime` 赋值（每次都要重新缓冲），远端则变成几十轮
+ * SOAP/CAST 往返——位置反而更乱，跳得更凶。现在松手才下发一次。
+ */
 function onSeekInput(event: Event): void {
-  const value = Number((event.target as HTMLInputElement).value);
-  seekDraft.value = value;
-  // 房间里拖动时不立刻改本机音频：真正的位置由服务端确认，松手再提交。
-  if (!roomSeat.value) player.seek(value);
+  seek.drag(Number((event.target as HTMLInputElement).value));
 }
 
-function onSeekDone(): void {
-  const value = seekDraft.value;
-  seekDraft.value = null;
-  if (value !== null && roomSeat.value) room.seek(value);
+function onSeekDone(event: Event): void {
+  const value = Number((event.target as HTMLInputElement).value);
+  if (!Number.isFinite(value)) {
+    seek.cancel();
+    return;
+  }
+
+  // 按住草稿等真实位置追上来，避免松手瞬间弹回旧值。
+  seek.release(value);
+
+  // 房间里拖动时位置由服务端确认，本机不动。
+  if (roomSeat.value) room.seek(value);
+  else player.seek(value);
 }
+
+/**
+ * 拖动音量。
+ *
+ * 音量要边拖边生效，所以不能只在松手时下发；但也不能每个 `input` 都发。
+ * 节流到约每秒 8 次，人耳听不出台阶，设备也扛得住。
+ */
+const volumeSend = throttleTrailing((percent: number) => {
+  player.setVolume(percent / 100);
+}, 120);
 
 function onVolumeInput(event: Event): void {
-  player.setVolume(Number((event.target as HTMLInputElement).value) / 100);
+  const value = Number((event.target as HTMLInputElement).value);
+  if (!Number.isFinite(value)) return;
+  // 拖动期间按住草稿：设备还没生效时，轮询读到的旧值不能把滑杆拉回去。
+  volumeSlider.drag(value);
+  volumeSend.call(value);
+}
+
+function onVolumeCommit(event: Event): void {
+  const value = Number((event.target as HTMLInputElement).value);
+  if (!Number.isFinite(value)) {
+    volumeSlider.cancel();
+    return;
+  }
+  // 松手后继续按住，直到 player.volume 追上这个值（或超时）。
+  volumeSlider.release(value);
+  volumeSend.call(value);
+  volumeSend.flush();
 }
 
 function openLyrics(): void {
@@ -90,6 +153,19 @@ function openLyrics(): void {
 
 function openDevices(): void {
   void router.push('/devices');
+}
+
+/**
+ * 去设备页的局域网栏。
+ *
+ * 投放期间底栏也能直接调音量了（值已同步），但「这台设备还有什么能调的」
+ * （退出投放、单独停某一台、看它报的格式）仍然在设备页。挂在中键和
+ * 右键上：想细看的人找得到，不想看的人不会误触。
+ *
+ * `tab=lan` 让设备页直接打开局域网那一栏，用户不用再点一次滑块。
+ */
+function openRemoteDevice(): void {
+  void router.push({ path: '/devices', query: { tab: 'lan' } });
 }
 </script>
 
@@ -173,15 +249,33 @@ function openDevices(): void {
             <AppIcon name="next" :size="21" filled />
           </button>
 
-          <!-- 音量：从按钮右侧原地向右展开，不占按键行宽度，左边按钮不挪位 -->
+          <!--
+            音量：从按钮右侧原地向右展开，不占按键行宽度，左边按钮不挪位。
+
+            投放期间**仍然展开滑杆**：音量现在会跟着设备回读同步
+            （`applyRemoteStatus` 写 `volume`），在这里拖也能直接下发到设备，
+            两处的值始终是同一个。早期版本这里只放一个「跳转到设备页」的
+            按钮，理由是「两处各调一个值反而更乱」——现在值已经统一了，
+            那个理由不成立了，而用户想调音量时被弹去另一个页面很别扭。
+
+            图标跟着设备的静音状态走，一眼能看出电视是不是静音了。
+          -->
           <div class="volume">
             <button
               type="button"
               class="btn-icon transport-side"
               :class="{ 'is-active': player.muted || player.volume === 0 }"
               :aria-label="player.muted ? '取消静音' : '静音'"
-              :title="player.muted ? '取消静音' : '静音'"
+              :title="
+                player.isRemote
+                  ? `${player.remote?.label ?? '设备'} 音量 ${volumePercent}`
+                  : player.muted
+                    ? '取消静音'
+                    : '静音'
+              "
               @click="player.toggleMute()"
+              @auxclick.middle.prevent="openRemoteDevice()"
+              @contextmenu.prevent="player.isRemote && openRemoteDevice()"
             >
               <AppIcon :name="player.muted || player.volume === 0 ? 'mute' : 'volume'" :size="19" />
             </button>
@@ -194,8 +288,9 @@ function openDevices(): void {
                 step="1"
                 :value="volumePercent"
                 :style="{ '--fill': `${volumePercent}%` }"
-                aria-label="音量"
+                :aria-label="player.isRemote ? `${player.remote?.label ?? '设备'} 音量` : '音量'"
                 @input="onVolumeInput"
+                @change="onVolumeCommit"
               />
               <span class="volume-value">{{ volumePercent }}</span>
             </div>

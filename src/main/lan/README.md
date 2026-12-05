@@ -7,6 +7,8 @@
 ```
 lan/
 ├── playable.ts          曲目 → 可播放地址（两个协议共用）
+├── localNet.ts          本机 IPv4 枚举（两个协议共用）
+├── ipcGate.ts           IPC 开关闸门（两个协议共用）
 ├── dlna/                DLNA / UPnP
 │   ├── ipc.ts           通道 + 开关闸门
 │   ├── manager.ts       设备缓存与会话
@@ -25,6 +27,17 @@ lan/
     └── session.ts       LOAD / PLAY / PAUSE / SEEK / 音量
 ```
 
+渲染进程侧（`src/renderer/src/stores/lan/`）也有三块共用件：
+
+```
+lan/
+├── output.ts            RemoteOutput 契约：player 只认这个
+├── deviceCard.ts        设备卡片的公共逻辑（两份 adapter 喂它）
+├── polling.ts           单目标轮询 + 扫描门
+├── evidence.ts          播完判定（两个协议共用）
+└── registry.ts          协议注册表：视图与设置页只认这个
+```
+
 ## 两个协议的差异
 
 | | DLNA | Google Cast |
@@ -41,17 +54,22 @@ lan/
 
 以 AirPlay 为例，主进程三步：
 
-1. 建 `lan/airplay/`，实现 `ipc.ts`（照抄 `cast/ipc.ts` 的结构：`registerXxxIpc` / `setXxxEnabled` / `disposeXxx`）
+1. 建 `lan/airplay/`，实现 `ipc.ts`（结构照 `cast/ipc.ts`：`registerXxxIpc` / `setXxxEnabled` / `disposeXxx`，
+   闸门直接用 `createIpcGate`，本机地址直接用 `localIPv4Addresses`）
 2. 在 `src/main/index.ts` 接线：注册、配置变化时同步、退出时清理
-3. 在 `src/shared/ipc.ts` 加 `airplayEnabled` 配置字段和 `airplay` API
+3. 在 `src/shared/ipc.ts` 加 `airplayEnabled` 配置字段和 `airplay` API，preload 里补一组方法
 
-渲染进程两步：
+渲染进程三步：
 
-4. 写 `stores/lan/airplay.ts`，对外暴露 `registry.ts` 里 `LanProtocol` 约定的字段
-5. 写 `components/lan/AirplayDeviceCard.vue`，外壳复用 `LanDeviceCard`
+4. 写 `stores/lan/airplay.ts`，对外暴露 `registry.ts` 里 `LanProtocol` 约定的字段；
+   轮询和扫描门用 `polling.ts` 的 `createLanPoller` / `createScanGate`，
+   远端输出实现 `output.ts` 的 `RemoteOutput`
+5. 写 `components/lan/AirplayDeviceCard.vue`，**只写一份 `LanCardAdapter`**，
+   模板交给 `LanDeviceControls`——投放按钮、进度条、音量条、卡住提示都不用重写
+6. 在 `stores/lan/registry.ts` 的 `protocols` 数组里加一项
 
-最后在 `stores/lan/registry.ts` 的 `protocols` 数组里加一项。
 **视图、设置页、聚合逻辑都不用改**——这正是当初把注册表抽出来的原因。
+按这个流程，新协议卡片的模板部分**零行**，逻辑只剩 adapter 里那二十行字段映射。
 
 ## 配置字段命名
 

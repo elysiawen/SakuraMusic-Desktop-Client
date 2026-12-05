@@ -1,6 +1,6 @@
-import { ipcMain } from 'electron';
 import { CastManager, type CastRendererInfo } from './manager.js';
-import { localIPv4Addresses } from './mdns.js';
+import { localIPv4Addresses } from '../localNet';
+import { createIpcGate } from '../ipcGate';
 import type { CastableTrack } from '../playable.js';
 import type { CastStatus } from './session.js';
 
@@ -35,16 +35,8 @@ function assertEnabled(): void {
   if (!enabled) throw new Error('Google Cast 已在设置里关闭');
 }
 
-/** 包一层开关检查，避免每个通道都写一遍。 */
-function handle<T extends unknown[], R>(
-  channel: string,
-  handler: (...args: T) => R | Promise<R>,
-): void {
-  ipcMain.handle(channel, async (_event, ...args) => {
-    assertEnabled();
-    return handler(...(args as T));
-  });
-}
+/** 包一层开关检查；实现在 `../ipcGate.ts`，与 DLNA 共用。 */
+const handle = createIpcGate(assertEnabled);
 
 export function registerCastIpc(initialEnabled: boolean): void {
   enabled = initialEnabled;

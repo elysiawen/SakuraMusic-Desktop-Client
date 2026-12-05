@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { useRoute, useRouter } from 'vue-router';
 import AppIcon from '@/components/common/AppIcon.vue';
 import AddDeviceDialog from '@/components/lan/AddDeviceDialog.vue';
 import type { RemoteDevice, RemotePlayMode } from '@/api/connect';
@@ -32,7 +33,40 @@ const toast = useToast();
  * 用滑块分开，一次只显示一栏。
  */
 type DeviceTab = 'account' | 'lan';
-const tab = ref<DeviceTab>('account');
+
+const route = useRoute();
+const router = useRouter();
+
+/**
+ * 当前显示哪一栏。
+ *
+ * 支持用 `?tab=lan` 直接打开局域网栏：底栏的音量按钮在投放期间会
+ * 跳到这里（音量在设备上，本机滑杆没意义），用户不该还要再点一次滑块。
+ */
+const tab = ref<DeviceTab>(route.query.tab === 'lan' ? 'lan' : 'account');
+
+// 已经在本页时再点一次底栏音量按钮，query 变了但组件不重建，这里跟上。
+watch(
+  () => route.query.tab,
+  (next) => {
+    if (next === 'lan') tab.value = 'lan';
+  },
+);
+
+/**
+ * 切换栏位。
+ *
+ * 顺手把 query 抹掉：`?tab=lan` 只是「跳过来时该看哪一栏」的一次性指令，
+ * 用户手动切走之后还留在地址里，刷新页面又会跳回局域网栏，很怪。
+ */
+function setTab(next: DeviceTab): void {
+  tab.value = next;
+  if (route.query.tab !== undefined) {
+    const query = { ...route.query };
+    delete query.tab;
+    void router.replace({ path: route.path, query });
+  }
+}
 
 const manualAdding = ref(false);
 const manualBusy = ref(false);
@@ -843,7 +877,7 @@ onBeforeUnmount(() => {
         class="tab"
         :class="{ active: tab === 'account' }"
         :aria-selected="tab === 'account'"
-        @click="tab = 'account'"
+        @click="setTab('account')"
       >
         <AppIcon name="monitor" :size="14" />
         我的设备
@@ -855,7 +889,7 @@ onBeforeUnmount(() => {
         class="tab"
         :class="{ active: tab === 'lan' }"
         :aria-selected="tab === 'lan'"
-        @click="tab = 'lan'"
+        @click="setTab('lan')"
       >
         <AppIcon name="display" :size="14" />
         局域网
@@ -1137,16 +1171,16 @@ onBeforeUnmount(() => {
         卡片组件由注册表提供，这里不认识任何具体协议。
       -->
       <template v-if="lanGroups.length > 0">
-        <div v-for="group in lanGroups" :key="group.key" class="lan-group">
+        <div v-for="grp in lanGroups" :key="grp.key" class="lan-group">
           <header v-if="lanGroups.length > 1" class="lan-group-head">
-            <span class="lan-group-name">{{ group.label }}</span>
-            <span class="lan-group-count">{{ group.count }}</span>
+            <span class="lan-group-name">{{ grp.label }}</span>
+            <span class="lan-group-count">{{ grp.count }}</span>
           </header>
 
           <div class="device-grid">
             <component
-              :is="group.card"
-              v-for="item in group.devices"
+              :is="grp.card"
+              v-for="item in grp.devices"
               :key="item.id"
               :renderer="item"
             />

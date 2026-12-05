@@ -60,6 +60,7 @@ const api: DesktopApi = {
     discover: (timeoutMs?: number): Promise<DlnaRenderer[]> =>
       ipcRenderer.invoke('dlna:discover', timeoutMs),
     known: (): Promise<DlnaRenderer[]> => ipcRenderer.invoke('dlna:known'),
+    listenError: (): Promise<string> => ipcRenderer.invoke('dlna:listen-error'),
     addByLocation: (location: string): Promise<DlnaRenderer> =>
       ipcRenderer.invoke('dlna:add-by-location', location),
     localAddresses: (): Promise<Array<{ address: string; iface: string }>> =>

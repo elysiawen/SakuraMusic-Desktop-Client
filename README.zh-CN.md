@@ -48,6 +48,14 @@ Sakura Music 的桌面客户端 —— Windows / macOS / Linux。
 - 多设备在线复用同一条 SSE 连接。状态稀疏广播（仅在播放 / 暂停 / 换歌 / 队列 / 模式 / 音量 / 跟随关系变化时，外加一次纠偏重同步），进度由服务端时钟偏移推算，因此没有周期性的对表流量。对另一台设备的远程控制涵盖播放 / 暂停 / 上一首 / 下一首 / seek / 音量 / 模式，队列操作（跳播、移除、追加）与**接管**（目标把队列与进度交回本机）。**跟随**镜像另一台设备的播放；跟随链会解析到源头，避免层层镜像叠加；15 秒宽限期容忍瞬断重连而不打断同步。
 - 私人电台只与「本机占着一起听席位」互斥：同账号另一台设备在放时本机是旁观，可照常开电台、续播；本机在听电台时，创建 / 加入 / 转到本机这些占席位的动作仍需先退出电台
 
+**局域网投送**（DLNA + Google Cast）
+- DLNA（UPnP AVTransport）与 Google Cast 设备可以任意组合同时投送 —— 两个协议栈都通过共享的 `RemoteOutput` 接口流出，在播放端由**fanout 输出**合并成「一台设备」来操作。播放 / 暂停 / seek / 换歌广播到每一台存活的子设备，其中一台失败其余继续。
+- 每张设备卡片有自己的音量滑杆 —— 各设备可独立调音量。底栏滑杆把同一个值广播到全部设备。投放中途也能单独退出（卡片电源键），其余设备不受影响继续放。点击顶栏的投送胶囊（搜索框旁边、带呼吸绿点）把声音收回本机。
+- 设备生命周期：`activeIds` 跟踪用户正在投送的设备。某台 Poller 失败到阈值（`maxFailures`，按设备独立计数）后，从 `activeIds` 和 fanout 组里摘掉、弹错误 toast；如果是最后一台，player 自动 detach 收回本机。手动退出（卡片电源键）用 `silent=true` 不弹 toast。`detachRemote()` **先清 `remote` 再发 Stop/Pause**，所以 UI（顶栏胶囊、底栏远端状态）瞬间响应，停止指令 fire-and-forget。
+- 播放器侧远端音量操作由 `remoteVolumeIntentUntil` 窗口（当前 **3 秒**）保护：player 对设备下发 SetVolume 后，窗口内的 poller 读取被分类为「intent 值」「intent 之前的旧值」「有人改过了」—— 这样设备异步生效延迟时滑杆不会弹回去，但遥控器改音量这类真实变更仍能检测并同步回来。
+- 远端播完判定**不依赖「进度 == 时长」**（DLNA 设备播完后经常把两者一起归零）。改用每设备的 `EvidenceBook` 累积证据：进度停住、设备报的 duration 归零、poller 看到 STOPPED —— 连续几个互相印证的样本才触发下一首回调。
+- Poller 按设备独立失败计数。`restartOnStart: true`（Cast）每次投送都清零；`restartOnStart: false`（DLNA）在 `start()` 时清一次，避免新投送被旧失败连累。死掉的设备在 alive 集合里被过滤，不会挡住 EvidenceBook 的播完判定。
+
 **交互约定**
 - 所有浏览列表共用同一套曲目行实现：三点按钮或右键打开同一个菜单，「添加到歌单」收在子菜单里
 - 侧边栏歌单同样支持右键 / 三点（打开、编辑信息、二次确认后删除）
@@ -155,16 +163,19 @@ node scripts/cdp-flow.mjs
 - 未做代码签名：Windows SmartScreen 会提示警告，macOS 需要右键 → 打开
 - 网关协议规范维护在网关仓库中；本仓库只包含客户端实现
 - M6 的打磨与发布工作仍在进行中
+- **部分 DLNA 设备的 RCS 服务不反映物理遥控器操作**：UPnP `GetVolume` / `GetMute` 返回的是最近一次通过 SOAP 写入的值而非硬件真实状态，`SetMute` / `SetVolume` no-op 不会触发设备内部状态刷新，也没有 SSDP `upnp:event` 订阅可用。典型如某些 Redmi 电视。实际表现是 Sakura 的 poller 会一直读到旧值，音量滑杆无法从设备侧同步回来；换歌时（触发 `SetAVTransportURI`）会刷新一次。这是设备固件问题，不是客户端限制。Google Cast 设备通常能及时上报遥控器操作。
 
 ## 目录结构
 
 ```
 src/
   main/        主进程：BFF、配置、会话、IPC、离线下载与桌面歌词 / 播放窗口
+    lan/       DLNA IPC 处理器（SOAP 调用、SSDP 发现渲染设备）
     db/        本地 SQLite：kv（配置 / 凭据）、离线索引、响应与媒体缓存元数据
     windows/   窗口创建、圆角、Windows 任务栏缩略图预览
   preload/     通过 contextBridge 暴露的最小桌面能力
   renderer/    Vue 3 桌面界面
+    stores/lan/ DLNA store、Google Cast store、fanout 输出（多设备合并）、轮询 + 失败计数、每曲目 EvidenceBook（远端播完判定）、设备卡片 adapter
     components/nowPlaying/
                全屏播放页样式（nowPlaying/modes、machi、nebbia、lumiere、pixi）
   shared/      主进程与渲染进程共享的类型与常量
