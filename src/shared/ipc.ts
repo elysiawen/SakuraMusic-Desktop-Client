@@ -32,6 +32,26 @@ export interface DesktopConfig {
   deviceName: string;
   /** 关闭主窗口时是否收进托盘；关闭后关窗即退出。 */
   closeToTray: boolean;
+  /**
+   * 局域网投放总闸（派生值，不可写）。
+   *
+   * 不是独立开关：由下面的协议开关聚合而来，任一协议开启即为 true。
+   * 主进程用它做一次统一判断，设置页不暴露它。
+   */
+  lanEnabled: boolean;
+  /**
+   * DLNA / UPnP 子协议开关。
+   *
+   * 与其他协议并列，互不影响。
+   */
+  dlnaEnabled: boolean;
+  /**
+   * Google Cast 子协议开关。
+   *
+   * 与 DLNA 并列：可以只开 DLNA、只开 Cast，或都开——
+   * 两者各自维护自己的发现与控制通道。
+   */
+  castEnabled: boolean;
   /** 音频流缓存上限（MB）；0 表示不缓存，-1 表示不限。 */
   audioCacheMb: number;
   /** 封面缓存上限（MB）；0 表示不缓存，-1 表示不限。 */
@@ -128,6 +148,8 @@ export interface SaveServerInput {
 export interface DesktopConfigPatch {
   deviceName?: string;
   closeToTray?: boolean;
+  dlnaEnabled?: boolean;
+  castEnabled?: boolean;
   audioCacheMb?: number;
   coverCacheMb?: number;
   lyricCacheDays?: number;
@@ -206,9 +228,9 @@ export interface LyricApi {
   onHover: (callback: (hovered: boolean) => void) => () => void;
   /** 配置变化广播（两个窗口都会收到）；返回取消订阅函数。 */
   onPrefs: (callback: (config: DesktopConfig) => void) => () => void;
-  /** 拖动歌词窗口：按下左键记录起点，移动上报位移，松开结束。 */
+  /** 拖动歌词窗口：按下左键记录起点，移动时上报 CSS 像素位移，松开结束。 */
   startDrag: () => void;
-  dragMove: (delta: { dx: number; dy: number }) => void;
+  dragMove: (dx: number, dy: number) => void;
   endDrag: () => void;
   /**
    * 锁定时上报「解锁」按钮的实际矩形；null = 按钮不可见。
@@ -259,6 +281,173 @@ export interface WindowControlsApi {
 }
 
 export type AudioCacheState = 'full' | null;
+
+/**
+ * DLNA 投放。
+ *
+ * 全部在客户端侧完成：SSDP 是本地链路组播（`239.255.255.250`），跨不了公网，
+ * 所以网关（VPS）发不了、也发现不了。音频则直接由渲染器去 CDN 取，
+ * 服务器只经手一次几百字节的 `play/resolve`。
+ */
+
+/** 局域网里发现到的一台可投放设备。 */
+export interface DlnaRenderer {
+  /** 稳定身份（设备的 UDN/USN），换 IP 也不变。 */
+  id: string;
+  /** 设备自己报的名字，例如「客厅的电视」。 */
+  name: string;
+  model: string;
+  manufacturer: string;
+  /** 当前 IP，可能随 DHCP 变。 */
+  address: string;
+  /** 设备描述文档地址。 */
+  location: string;
+}
+
+/** 投送用的曲目描述。渲染端从自己的队列里取，主进程不碰凭据。 */
+export interface DlnaTrackInput {
+  key: string;
+  title: string;
+  /** 已拼好的歌手串（多歌手用 ` / `）。 */
+  artist: string;
+  album: string;
+  cover: string | null;
+  durationMs: number;
+  platform: string;
+  /** 平台内 id。 */
+  id: string;
+}
+
+export interface DlnaCastResult {
+  ok: boolean;
+  /** `direct` = 音频由渲染器直接去 CDN 拉（服务器零带宽）。 */
+  route: 'direct' | 'proxy';
+  /** 实际投送用的 MIME（按文件头嗅探得出，不信上游）。 */
+  mime: string;
+  /**
+   * 渲染器是否声明支持这个 MIME。
+   * `false` 时仍会尝试投送——声明列表可能不全，但界面该给个提示。
+   */
+  mimeSupported: boolean;
+  error?: string;
+}
+
+/**
+ * 渲染器当前在放什么。
+ *
+ * **只反映通过 DLNA 投进来的流**：用户用电视遥控器自己打开的视频不会出现在这里
+ * （`hasMedia` 保持 false）。这是 AVTransport 的协议边界。
+ */
+export interface DlnaNowPlaying {
+  /** `PLAYING` / `PAUSED_PLAYBACK` / `STOPPED` / `TRANSITIONING` / `NO_MEDIA_PRESENT`。 */
+  state: string;
+  hasMedia: boolean;
+  title: string;
+  artist: string;
+  album: string;
+  /** `H:MM:SS`。 */
+  position: string;
+  duration: string;
+  positionSeconds: number;
+  durationSeconds: number;
+}
+
+/**
+ * 渲染器音量。
+ *
+ * `volume` / `mute` 为 `null` 表示**没读到**，与 `0`（真的静音）/ `false`（未静音）
+ * 必须分开：把 0 当成读取失败再「重置成默认音量」会让用户被突然放大的声音吓到。
+ */
+export interface DlnaVolume {
+  volume: number | null;
+  mute: boolean | null;
+}
+
+export interface DlnaApi {
+  /** 扫描局域网。`timeoutMs` 缺省 3000。 */
+  discover: (timeoutMs?: number) => Promise<DlnaRenderer[]>;
+  /** 取最近一次扫描的结果，不重新发组播。 */
+  known: () => Promise<DlnaRenderer[]>;
+  /** 手填地址接入（SSDP 被过滤 / 跨网段时的兜底）。 */
+  addByLocation: (location: string) => Promise<DlnaRenderer>;
+  /** 本机局域网地址，用于提示当前在哪个网段。 */
+  localAddresses: () => Promise<Array<{ address: string; iface: string }>>;
+  /** 投一首歌过去。 */
+  cast: (rendererId: string, track: DlnaTrackInput, quality?: string) => Promise<DlnaCastResult>;
+  /** 读当前在放什么。 */
+  nowPlaying: (rendererId: string) => Promise<DlnaNowPlaying>;
+  /** 只读音量，不改。 */
+  getVolume: (rendererId: string) => Promise<DlnaVolume>;
+  /** 设音量（0–100）。 */
+  setVolume: (rendererId: string, volume: number) => Promise<DlnaVolume>;
+  /** 静音开关。与音量是两个独立维度。 */
+  setMute: (rendererId: string, mute: boolean) => Promise<DlnaVolume>;
+  play: (rendererId: string) => Promise<void>;
+  pause: (rendererId: string) => Promise<void>;
+  stop: (rendererId: string) => Promise<void>;
+  /** `target` 形如 `00:01:30`。 */
+  seek: (rendererId: string, target: string) => Promise<void>;
+}
+
+/** 一台局域网里的 Google Cast 设备。 */
+export interface CastRenderer {
+  id: string;
+  name: string;
+  model: string;
+  host: string;
+  port: number;
+}
+
+/** Cast 设备状态。字段名与 DLNA 的 `DlnaNowPlaying` 对齐，界面可共用一套渲染。 */
+export interface CastNowPlaying {
+  state: 'PLAYING' | 'PAUSED_PLAYBACK' | 'STOPPED' | 'NO_MEDIA_PRESENT';
+  positionSeconds: number;
+  durationSeconds: number;
+  title: string;
+  artist: string;
+  album: string;
+  coverUrl: string | null;
+  hasMedia: boolean;
+  /** 0..1。Cast 的音量本来就是浮点比例。 */
+  volume: number;
+  muted: boolean;
+}
+
+export interface CastCastResult {
+  /** 实际使用的地址来源：直连 CDN 或网关代理。 */
+  route: 'direct' | 'proxy';
+}
+
+export interface CastApi {
+  /** 扫描局域网里的 Cast 设备。`timeoutMs` 缺省 2500。 */
+  discover: (timeoutMs?: number) => Promise<CastRenderer[]>;
+  /** 取最近一次扫描的结果，不重新发 mDNS 查询。 */
+  known: () => Promise<CastRenderer[]>;
+  /** 手填地址接入（mDNS 被交换机过滤时的兜底）。端口缺省 8009。 */
+  addByAddress: (address: string) => Promise<CastRenderer>;
+  /** 本机局域网地址，用于提示当前在哪个网段。 */
+  localAddresses: () => Promise<Array<{ address: string; iface: string }>>;
+  /**
+   * 监听失败的原因；正常时为空串。
+   *
+   * 用来区分「局域网里没有设备」和「mDNS 端口被占用」——
+   * 后者是协议层失败，用户需要知道该去关哪个服务。
+   */
+  listenError: () => Promise<string>;
+  /** 投一首歌过去。地址由主进程解析，设备自己直连 CDN 取流。 */
+  cast: (id: string, track: DlnaTrackInput, quality?: string) => Promise<CastCastResult>;
+  /** 读当前状态；没在投放就是 null。 */
+  status: (id: string) => Promise<CastNowPlaying | null>;
+  play: (id: string) => Promise<void>;
+  pause: (id: string) => Promise<void>;
+  /** 单位秒。 */
+  seek: (id: string, seconds: number) => Promise<void>;
+  /** 0..1。 */
+  setVolume: (id: string, level: number) => Promise<void>;
+  setMuted: (id: string, muted: boolean) => Promise<void>;
+  /** 退出投放：停掉设备上的接收器。 */
+  release: (id: string) => Promise<void>;
+}
 
 export interface CacheApi {
   /** 读取四类缓存的占用与条目数。 */
@@ -411,6 +600,10 @@ export interface DesktopApi {
   showItemInFolder: (path: string) => Promise<void>;
   windowControls: WindowControlsApi;
   cache: CacheApi;
+  /** DLNA 投放（局域网设备发现与控制）。 */
+  dlna: DlnaApi;
+  /** 局域网里的 Google Cast 设备。与 `dlna` 各自独立开关。 */
+  cast: CastApi;
   lyric: LyricApi;
   /** 弹出式播放窗口（独立播放窗口）的窗口间通道。 */
   nowPlaying: NowPlayingApi;

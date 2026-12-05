@@ -255,9 +255,16 @@ function transport(type: 'prev' | 'toggle' | 'next'): void {
  * 拖动窗口。
  *
  * 不用 `-webkit-app-region: drag`：原生拖拽区属于非客户区，右键会弹出 Windows
- * 窗口菜单。这里改为跟踪指针位移、由主进程挪窗口，右键就能完全禁用。
+ * 窗口菜单。这里改为按住时上报位移、由主进程挪窗口，右键就能完全禁用。
  */
-let dragOrigin: { x: number; y: number } | null = null;
+let dragging = false;
+/** 按下时的指针位置（client 坐标，单位确定是 CSS 像素）。 */
+let dragStartClient = { x: 0, y: 0 };
+/** 校准前累计的 movement 位移。 */
+let rawDelta = { x: 0, y: 0 };
+/** movement 位移到窗口 DIP 的折算系数，默认 1。 */
+let deltaScale = 1;
+let calibrated = false;
 
 function onPointerDown(event: PointerEvent): void {
   if (event.button !== 0) return;
@@ -267,28 +274,50 @@ function onPointerDown(event: PointerEvent): void {
   if ((event.target as HTMLElement | null)?.closest('button, input, .toolbar, .palette')) {
     return;
   }
-  dragOrigin = { x: event.screenX, y: event.screenY };
+  dragging = true;
+  dragStartClient = { x: event.clientX, y: event.clientY };
+  rawDelta = { x: 0, y: 0 };
+  deltaScale = 1;
+  calibrated = false;
   (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
   window.sakura.lyric.startDrag();
 }
 
 function onPointerMove(event: PointerEvent): void {
-  if (!dragOrigin) return;
+  if (!dragging) return;
   // 兜底：万一 pointerup 丢了（比如拖到别的窗口/被系统打断），
   // 这里发现左键已松开就立刻结束拖动，避免窗口继续跟着光标跑。
   if ((event.buttons & 1) === 0) {
     onPointerEnd(event);
     return;
   }
-  window.sakura.lyric.dragMove({
-    dx: event.screenX - dragOrigin.x,
-    dy: event.screenY - dragOrigin.y,
-  });
+
+  if (!calibrated) {
+    rawDelta.x += event.movementX;
+    rawDelta.y += event.movementY;
+    // 此时窗口还没被挪动过，client 的差值就是光标真实的 CSS 像素位移。
+    const cssDx = event.clientX - dragStartClient.x;
+    const cssDy = event.clientY - dragStartClient.y;
+    const cssDistance = Math.hypot(cssDx, cssDy);
+    if (cssDistance < 3) return;
+    const rawDistance = Math.hypot(rawDelta.x, rawDelta.y);
+    if (rawDistance > 0) {
+      // 某些缩放下 movementX/Y 给的是物理像素，和窗口定位用的 DIP 差一个缩放率。
+      // 用真实位移算出这个比例，后续统一折算，保证 1:1 跟手。
+      deltaScale = Math.min(4, Math.max(1, rawDistance / cssDistance));
+    }
+    calibrated = true;
+    // 第一段直接用 client 差值（本身就是 CSS 像素），不经过折算。
+    window.sakura.lyric.dragMove(cssDx, cssDy);
+    return;
+  }
+
+  window.sakura.lyric.dragMove(event.movementX / deltaScale, event.movementY / deltaScale);
 }
 
 function onPointerEnd(event: PointerEvent): void {
-  if (!dragOrigin) return;
-  dragOrigin = null;
+  if (!dragging) return;
+  dragging = false;
   const target = event.currentTarget as HTMLElement;
   if (target.hasPointerCapture(event.pointerId)) target.releasePointerCapture(event.pointerId);
   window.sakura.lyric.endDrag();

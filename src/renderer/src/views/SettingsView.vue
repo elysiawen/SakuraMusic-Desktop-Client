@@ -21,6 +21,7 @@ import {
   type Quality,
 } from '@/api/types';
 import { useToast } from '@/composables/useToast';
+import { useLanProtocols } from '@/stores/lan/registry';
 import { useAuthStore } from '@/stores/auth';
 import { useOfflineStore, type DownloadQuality } from '@/stores/offline';
 import { PLAY_QUALITIES, usePlayerStore, type RouteMode } from '@/stores/player';
@@ -237,6 +238,29 @@ function toggleTray(next: boolean): void {
   void patchConfig({ closeToTray: next }, next ? '关闭窗口时收进托盘' : '关闭窗口时直接退出');
 }
 
+/**
+ * 局域网协议开关列表。
+ *
+ * 列表本身由注册表提供，这里只接上「读配置 / 写配置」。
+ * 加新协议时这个文件一行都不用改——只要主进程那边有对应的配置字段。
+ */
+const lanRegistry = useLanProtocols({
+  readFlag: (key) => {
+    const field = `${key}Enabled` as keyof DesktopConfig;
+    return config.value?.[field] === true;
+  },
+  writeFlag: (key, next) => {
+    const field = `${key}Enabled` as keyof DesktopConfigPatch;
+    // 从注册表取标签：这里拿不到 `lanSwitches` 自己（还在初始化）。
+    const label = lanRegistry.protocols.find((item) => item.key === key)?.label ?? key;
+    void patchConfig(
+      { [field]: next } as DesktopConfigPatch,
+      `${label} 已${next ? '开启' : '关闭'}`,
+    );
+  },
+});
+const lanSwitches = lanRegistry.lanSwitches;
+
 function toggleDesktopLyric(next: boolean): void {
   // 锁定状态跟随配置保留：重新开启后仍是上次的锁定/解锁状态，需要交互时去托盘或这里解锁。
   void patchConfig(
@@ -451,6 +475,65 @@ function supportedCapabilities(platform: Platform): Capability[] {
       </div>
     </section>
 
+    <!-- 设备与遥控 -->
+    <section class="section">
+      <header class="section-head">
+        <div class="section-title">
+          <span class="section-icon"><AppIcon name="cast" :size="14" /></span>
+          <div>
+            <h2>设备与遥控</h2>
+            <p>这台机器在其它设备上怎么显示，以及能否往局域网里的电视、音箱投放。</p>
+          </div>
+        </div>
+      </header>
+
+      <div class="panel">
+        <div class="row">
+          <div class="row-copy">
+            <strong>设备名</strong>
+            <small>多设备遥控时用来认出这台机器</small>
+          </div>
+          <div class="inline">
+            <input v-model="deviceDraft" class="text-input" maxlength="40" :disabled="saving" />
+            <button type="button" class="mini primary" :disabled="saving" @click="saveDeviceName">
+              保存
+            </button>
+          </div>
+        </div>
+
+        <!--
+          局域网投放只是一个说明行：没有开关，因为「开不开」完全由下面的协议决定。
+          全关就是彻底关闭，任一开启就只启那一套。
+          协议列表由注册表提供，加新协议不用改这里。
+        -->
+        <div class="row">
+          <div class="row-copy">
+            <strong>局域网投放</strong>
+            <small>
+              允许本机向同一网络里的设备投放音频。下面每套协议可以单独开关；
+              全部关闭时完全停用，不监听设备通告，也不发出任何探测包。
+            </small>
+          </div>
+        </div>
+
+        <div v-for="item in lanSwitches" :key="item.key" class="row sub">
+          <div class="row-copy">
+            <strong>{{ item.label }}</strong>
+            <small>{{ item.desc }}</small>
+          </div>
+          <label class="switch">
+            <input
+              type="checkbox"
+              :checked="item.checked"
+              :disabled="saving"
+              @change="item.toggle(($event.target as HTMLInputElement).checked)"
+            />
+            <span class="track" />
+          </label>
+        </div>
+      </div>
+    </section>
+
     <!-- 播放 -->
     <section class="section">
       <header class="section-head">
@@ -653,19 +736,6 @@ function supportedCapabilities(platform: Platform): Capability[] {
       </header>
 
       <div class="panel">
-        <div class="row">
-          <div class="row-copy">
-            <strong>设备名</strong>
-            <small>多设备遥控时用来认出这台机器</small>
-          </div>
-          <div class="inline">
-            <input v-model="deviceDraft" class="text-input" maxlength="40" :disabled="saving" />
-            <button type="button" class="mini primary" :disabled="saving" @click="saveDeviceName">
-              保存
-            </button>
-          </div>
-        </div>
-
         <div class="row">
           <div class="row-copy">
             <strong>关闭窗口时收进托盘</strong>
@@ -1228,6 +1298,25 @@ function supportedCapabilities(platform: Platform): Capability[] {
   flex-direction: column;
   align-items: stretch;
   gap: 10px;
+}
+
+/*
+ * 协议行：挂在「局域网投放」这条说明下面，用左侧一道竖线表示从属关系。
+ * 那一行只是说明、没有开关，所以层级必须靠视觉区分出来。
+ */
+.row.sub {
+  position: relative;
+  padding-left: 34px;
+}
+
+.row.sub::before {
+  position: absolute;
+  top: 14px;
+  bottom: 14px;
+  left: 20px;
+  width: 1px;
+  background: var(--border-strong);
+  content: '';
 }
 
 .row-copy {

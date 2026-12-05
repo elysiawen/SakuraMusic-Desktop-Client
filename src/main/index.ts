@@ -12,6 +12,8 @@ import { closeDesktopLyric, syncDesktopLyric } from './lyric';
 import { pruneMissingFiles } from './offline/store';
 import { installMenu } from './menu';
 import { registerIpc } from './ipc';
+import { disposeDlna, registerDlnaIpc, setDlnaEnabled } from './lan/dlna/ipc';
+import { disposeCast, registerCastIpc, setCastEnabled } from './lan/cast/ipc';
 import { closeNowPlayingWindow, initNowPlayingWindow } from './nowPlayingWindow';
 import { registerAppProtocol, registerAppScheme } from './protocol';
 import {
@@ -65,6 +67,9 @@ if (!hasLock) {
     syncDesktopLyric(config);
     syncTaskbarPreview(config);
     setTrayMenuConfig(config);
+    // 开关一变就立刻启停组播监听，不需要重启应用。
+    setDlnaEnabled(config.dlnaEnabled);
+    setCastEnabled(config.castEnabled);
     for (const win of BrowserWindow.getAllWindows()) {
       if (!win.isDestroyed()) win.webContents.send('lyric:prefs', config);
     }
@@ -148,6 +153,10 @@ if (!hasLock) {
     setImmediate(pruneMissingFiles);
     installMenu();
     registerIpc({ getMainWindow: () => mainWindow, onConfigChanged: applyConfigChanged });
+    // 局域网投放：SSDP / mDNS 只能在客户端侧做（组播不跨公网），所以这部分完全在主进程里。
+    // 每套协议各自注册：没有上层总闸，全关就是彻底停用，任一开启就只启那一套。
+    registerDlnaIpc(getConfig().dlnaEnabled);
+    registerCastIpc(getConfig().castEnabled);
 
     try {
       bff = await startBff({ dev: devServerUrl !== null });
@@ -199,6 +208,9 @@ if (!hasLock) {
 
   // 兜底：任何退出路径都要释放 SQLite 句柄并 checkpoint WAL。
   app.on('will-quit', closeDatabase);
+  // 关掉 SSDP 的组播监听，别在退出时留着一个占着 1900 端口的 socket。
+  app.on('will-quit', disposeDlna);
+app.on('will-quit', disposeCast);
 
   app.on('window-all-closed', () => {
     if (process.platform !== 'darwin') app.quit();

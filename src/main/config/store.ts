@@ -33,6 +33,14 @@ function defaultConfig(): DesktopConfig {
     deviceId: randomUUID(),
     deviceName: `${hostname()} · ${platformLabel()}`.slice(0, 40),
     closeToTray: true,
+    /*
+     * 局域网投放：每个协议一个开关，没有独立的总闸。
+     * `lanEnabled` 是聚合值，由子开关推导出来，不单独持久化——
+     * 用户只需要理解「这个协议开不开」，不必再理解一层总闸。
+     */
+    lanEnabled: false,
+    dlnaEnabled: false,
+    castEnabled: false,
     audioCacheMb: 1024,
     coverCacheMb: 128,
     lyricCacheDays: 30,
@@ -119,6 +127,11 @@ function sanitize(input: Partial<DesktopConfig> | null | undefined): DesktopConf
     deviceId: deviceId.length >= 8 && deviceId.length <= 64 ? deviceId : fallback.deviceId,
     deviceName: deviceName || fallback.deviceName,
     closeToTray: raw.closeToTray !== false,
+    // 每个协议各自独立；`lanEnabled` 只是「有没有任何一个协议开着」的聚合，
+    // 用来给主进程一个统一的总闸判断，不写进配置文件。
+    dlnaEnabled: raw.dlnaEnabled === true,
+    castEnabled: raw.castEnabled === true,
+    lanEnabled: raw.dlnaEnabled === true || raw.castEnabled === true,
     audioCacheMb: cacheMb(audioCacheMb, fallback.audioCacheMb),
     coverCacheMb: cacheMb(coverCacheMb, fallback.coverCacheMb),
     lyricCacheDays: retentionDays(lyricCacheDays, fallback.lyricCacheDays),

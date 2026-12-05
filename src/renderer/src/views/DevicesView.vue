@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import AppIcon from '@/components/common/AppIcon.vue';
+import AddDeviceDialog from '@/components/lan/AddDeviceDialog.vue';
 import type { RemoteDevice, RemotePlayMode } from '@/api/connect';
 import { useDevicesStore } from '@/stores/devices';
+import { useLanProtocols } from '@/stores/lan/registry';
 import { usePlayerStore } from '@/stores/player';
 import { useRoomStore } from '@/stores/room';
 import { useToast } from '@/composables/useToast';
@@ -19,6 +21,111 @@ const devices = useDevicesStore();
 const player = usePlayerStore();
 const room = useRoomStore();
 const toast = useToast();
+
+/* ---------------- 局域网投放 ---------------- */
+
+/**
+ * 两栏切换：账号设备 / 局域网设备。
+ *
+ * 这两类设备的语义差得太远（前者靠网关 SSE，能跟随、能转队列；后者是哑渲染器，
+ * 只能投送），并排放在同一屏里会让人误以为局域网电视也能「跟随」。
+ * 用滑块分开，一次只显示一栏。
+ */
+type DeviceTab = 'account' | 'lan';
+const tab = ref<DeviceTab>('account');
+
+const manualAdding = ref(false);
+const manualBusy = ref(false);
+
+/**
+ * 局域网协议注册表。
+ *
+ * 视图不再认识任何具体协议：可见性、计数、扫描、手动添加全部由它汇总。
+ * 加新协议只需要改 `stores/lan/registry.ts` 一处。
+ */
+const lan = useLanProtocols();
+const { anyEnabled: lanAvailable, totalDevices: lanDeviceCount } = lan;
+const lanScanning = lan.anyScanning;
+
+/** 任一已启用的协议扫过一轮。 */
+const lanAnyScanned = computed(() => lan.protocols.some((p) => p.enabled && p.scanned));
+
+/** 有局域网设备在投放时，滑块上挂个标记，切到账号栏也不会丢线索。 */
+const lanCasting = computed(() => lan.castingProtocol.value !== null);
+
+/**
+ * 哪一栏可见。
+ *
+ * 局域网全部关闭时只显示账号设备，且不看 `tab` —— 否则用户上次停在
+ * 「局域网」栏，关掉开关后会看到一片空白，以为页面坏了。
+ */
+const showAccount = computed(() => !lanAvailable.value || tab.value === 'account');
+const showLan = computed(() => lanAvailable.value && tab.value === 'lan');
+
+/** 本机局域网地址：各协议取并集去重。 */
+const lanLocalAddresses = lan.localAddresses;
+
+/** 局域网栏的「投放中」计数。 */
+const lanPlayingCount = lan.playingCount;
+
+/**
+ * 局域网设备按协议分组。
+ *
+ * 只有一组时不显示分组标题——一个「DLNA」小标题配一张卡只会显得啰嗦。
+ */
+const lanGroups = computed(() =>
+  lan.protocols
+    .filter((protocol) => protocol.devices.length > 0)
+    .map((protocol) => ({
+      key: protocol.key,
+      label: protocol.label,
+      count: protocol.devices.length,
+      devices: protocol.devices,
+      card: protocol.card,
+    })),
+);
+
+/** 手动添加的输入提示。 */
+const manualPlaceholder = lan.manualHint;
+
+function openManualAdd(): void {
+  manualAdding.value = true;
+}
+
+async function commitManualAdd(text: string): Promise<void> {
+  if (!text || manualBusy.value) return;
+  manualBusy.value = true;
+  try {
+    // 成功才关弹窗：失败时留着输入内容，用户好改一个字符再试。
+    if (await lan.addManually(text)) manualAdding.value = false;
+  } finally {
+    manualBusy.value = false;
+  }
+}
+
+/**
+ * 读设置里的开关，决定启用哪些局域网协议。
+ *
+ * 每个协议独立判断，没有上层总闸：全关就是彻底停用，
+ * 任一开启就只启那一套。
+ *
+ * 关着的时候连扫描都不发起：SSDP 3 秒、mDNS 2.5 秒的窗口
+ * 在完全用不到的场景下白占网络。
+ */
+async function initLan(): Promise<void> {
+  const config = await window.sakura.getConfig().catch(() => null);
+
+  for (const protocol of lan.protocols) {
+    // 配置字段按 `<key>Enabled` 约定命名，加协议时不用改这里。
+    const flag = config?.[`${protocol.key}Enabled` as keyof typeof config] === true;
+    protocol.setEnabled(flag);
+  }
+
+  // 各协议并发扫，互不等待：任一超时不该拖住其它。
+  await Promise.all(
+    lan.protocols.filter((protocol) => protocol.enabled).map((p) => p.ensureScanned()),
+  );
+}
 
 /* ---------------- 心跳：把「时间在走」变成可被追踪的依赖 ---------------- */
 
@@ -614,6 +721,7 @@ onMounted(() => {
   document.addEventListener('keydown', onDocumentKeyDown);
   document.addEventListener('scroll', onDocumentScroll, true);
   window.addEventListener('resize', onWindowResize);
+  void initLan();
 });
 
 onBeforeUnmount(() => {
@@ -623,47 +731,88 @@ onBeforeUnmount(() => {
   window.removeEventListener('resize', onWindowResize);
   if (tickTimer !== undefined) window.clearInterval(tickTimer);
   stopSettleTimer();
+  // 只停轮询，不断开投放：用户切到别的页面时音乐该继续放。
+  lan.disposeAll();
 });
 </script>
 
 <template>
   <div class="devices-view">
+    <!--
+      顶部整块跟着栏位走：切到局域网时，标题、说明、统计、按钮全部换掉。
+      之前局域网栏自己另起一行小标题 + 扫描按钮，既重复又占地方。
+    -->
     <header class="hero">
       <span class="hero-glow" />
       <div class="hero-main">
-        <p class="eyebrow">多设备</p>
-        <h1>设备与遥控</h1>
+        <p class="eyebrow">{{ showLan ? '局域网' : '多设备' }}</p>
+        <h1>{{ showLan ? '投到电视与音箱' : '设备与遥控' }}</h1>
         <p class="hero-desc">
-          同一个账号在其它设备上打开 Sakura，就会出现在这里。遥控只发指令，声音仍在对方设备上播放；
-          跟随则把本机变成它的镜像输出。
+          <template v-if="showLan">
+            把当前播放的歌投到局域网里的电视与音箱。音频由设备自己去 CDN 取，
+            不经过服务器，也不占服务器带宽。
+          </template>
+          <template v-else>
+            同一个账号在其它设备上打开 Sakura，就会出现在这里。遥控只发指令，声音仍在对方设备上播放；
+            跟随则把本机变成它的镜像输出。
+          </template>
         </p>
       </div>
 
       <div class="hero-side">
         <div class="stats">
-          <div class="stat">
-            <strong>{{ devices.devices.length }}</strong>
-            <span>设备</span>
-          </div>
-          <div class="stat">
-            <strong>{{ onlineCount }}</strong>
-            <span>在线</span>
-          </div>
-          <div class="stat">
-            <strong>{{ playingCount }}</strong>
-            <span>播放中</span>
-          </div>
+          <template v-if="showLan">
+            <div class="stat">
+              <strong>{{ lanDeviceCount }}</strong>
+              <span>设备</span>
+            </div>
+            <div class="stat">
+              <strong>{{ lanPlayingCount }}</strong>
+              <span>投放中</span>
+            </div>
+          </template>
+          <template v-else>
+            <div class="stat">
+              <strong>{{ devices.devices.length }}</strong>
+              <span>设备</span>
+            </div>
+            <div class="stat">
+              <strong>{{ onlineCount }}</strong>
+              <span>在线</span>
+            </div>
+            <div class="stat">
+              <strong>{{ playingCount }}</strong>
+              <span>播放中</span>
+            </div>
+          </template>
         </div>
 
         <div class="hero-actions">
-          <span class="chip" :class="{ warn: !devices.connected }">
-            <AppIcon :name="devices.connected ? 'wifi' : 'alert'" :size="12" />
-            {{ devices.connected ? '设备服务已连接' : devices.error || '设备服务未连接' }}
-          </span>
-          <button type="button" class="btn hero-btn" @click="devices.reconnect()">
-            <AppIcon name="refresh" :size="13" />
-            重连
-          </button>
+          <template v-if="showLan">
+            <button
+              type="button"
+              class="btn hero-btn"
+              :disabled="lanScanning"
+              @click="lan.scanAll()"
+            >
+              <AppIcon name="refresh" :size="13" />
+              {{ lanScanning ? '扫描中…' : '重新扫描' }}
+            </button>
+            <button type="button" class="btn hero-btn" @click="openManualAdd">
+              <AppIcon name="plus" :size="13" />
+              手动添加
+            </button>
+          </template>
+          <template v-else>
+            <span class="chip" :class="{ warn: !devices.connected }">
+              <AppIcon :name="devices.connected ? 'wifi' : 'alert'" :size="12" />
+              {{ devices.connected ? '设备服务已连接' : devices.error || '设备服务未连接' }}
+            </span>
+            <button type="button" class="btn hero-btn" @click="devices.reconnect()">
+              <AppIcon name="refresh" :size="13" />
+              重连
+            </button>
+          </template>
         </div>
       </div>
     </header>
@@ -681,7 +830,42 @@ onBeforeUnmount(() => {
       <span class="truncate">一起听进行中：播放由房间统一管，可以把声音切到另一台</span>
     </div>
 
-    <section v-if="devices.devices.length === 0" class="empty">
+    <!--
+      两栏切换。账号设备与局域网设备是两套语义，并排会误导
+      （局域网电视不能跟随、不能收队列），所以一次只显示一栏。
+      局域网开关关掉时整条滑块都不出现，只留账号设备这一栏。
+    -->
+    <div v-if="lanAvailable" class="tabs" role="tablist">
+      <span class="tab-thumb" :class="{ right: tab === 'lan' }" />
+      <button
+        type="button"
+        role="tab"
+        class="tab"
+        :class="{ active: tab === 'account' }"
+        :aria-selected="tab === 'account'"
+        @click="tab = 'account'"
+      >
+        <AppIcon name="monitor" :size="14" />
+        我的设备
+        <span class="tab-count">{{ devices.devices.length }}</span>
+      </button>
+      <button
+        type="button"
+        role="tab"
+        class="tab"
+        :class="{ active: tab === 'lan' }"
+        :aria-selected="tab === 'lan'"
+        @click="tab = 'lan'"
+      >
+        <AppIcon name="display" :size="14" />
+        局域网
+        <span class="tab-count">{{ lanDeviceCount }}</span>
+        <!-- 切到账号栏时也得知道局域网还在放：不然会以为投放断了。 -->
+        <span v-if="lanCasting" class="tab-live" title="正在向局域网设备投放" />
+      </button>
+    </div>
+
+    <section v-if="showAccount && devices.devices.length === 0" class="empty">
       <span class="empty-disc">
         <AppIcon name="monitor" :size="30" :stroke-width="1.3" />
       </span>
@@ -696,7 +880,7 @@ onBeforeUnmount(() => {
       </button>
     </section>
 
-    <div v-else class="device-grid">
+    <div v-else-if="showAccount" class="device-grid">
       <article
         v-for="device in orderedDevices"
         :key="device.deviceId"
@@ -941,6 +1125,53 @@ onBeforeUnmount(() => {
       </article>
     </div>
 
+    <!--
+      局域网投放：与上面的「同账号设备」是两回事。
+      那些是跑着 Sakura 的客户端（能跟随、能转队列），这些是哑渲染器（电视、音箱），
+      网关不知道它们存在，只能从本机直接投。
+    -->
+    <section v-if="showLan" class="dlna-section">
+      <!--
+        每个协议一组：发现方式与控制方式都不同，混在一个网格里
+        会让人分不清哪台是哪种。只有一组时不显示分组标题。
+        卡片组件由注册表提供，这里不认识任何具体协议。
+      -->
+      <template v-if="lanGroups.length > 0">
+        <div v-for="group in lanGroups" :key="group.key" class="lan-group">
+          <header v-if="lanGroups.length > 1" class="lan-group-head">
+            <span class="lan-group-name">{{ group.label }}</span>
+            <span class="lan-group-count">{{ group.count }}</span>
+          </header>
+
+          <div class="device-grid">
+            <component
+              :is="group.card"
+              v-for="item in group.devices"
+              :key="item.id"
+              :renderer="item"
+            />
+          </div>
+        </div>
+      </template>
+
+      <div v-else class="dlna-empty">
+        <AppIcon name="display" :size="22" :stroke-width="1.4" />
+        <!--
+          监听失败优先显示：这时空列表不代表「没有设备」，
+          而是协议根本没跑起来，必须让用户看到真实原因。
+        -->
+        <p v-if="lan.errorText.value" class="dlna-error">{{ lan.errorText.value }}</p>
+        <p v-else-if="lanScanning">正在扫描局域网里的设备…</p>
+        <p v-else-if="lanAnyScanned">
+          没有找到设备。确认电视和电脑在同一个 Wi-Fi / 网段，并且电视已开机。
+        </p>
+        <p v-else>点「重新扫描」开始查找设备。</p>
+        <p v-if="lanLocalAddresses.length > 0" class="dlna-net muted">
+          本机地址：{{ lanLocalAddresses.join('、') }}
+        </p>
+      </div>
+    </section>
+
     <p class="footnote">
       遥控与投放都不搬运音频：接管的设备会自己向服务器取流。队列与跟随关系都随指令一起过去。
     </p>
@@ -1133,6 +1364,15 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </Teleport>
+
+    <!-- 手动添加设备：与项目里其它弹窗同一套壳。 -->
+    <AddDeviceDialog
+      :visible="manualAdding"
+      :placeholder="manualPlaceholder"
+      :busy="manualBusy"
+      @submit="commitManualAdd"
+      @close="manualAdding = false"
+    />
   </div>
 </template>
 
@@ -1302,6 +1542,149 @@ onBeforeUnmount(() => {
   grid-template-columns: repeat(auto-fill, minmax(352px, 1fr));
   align-items: stretch;
   gap: 14px;
+}
+
+/* ---------------- 两栏切换 ---------------- */
+
+/* 一颗会滑的滑块：两条等宽 tab，thumb 用 translateX 在两格间移动。 */
+.tabs {
+  position: relative;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  padding: 3px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--bg-soft);
+}
+
+.tab-thumb {
+  position: absolute;
+  top: 3px;
+  bottom: 3px;
+  left: 3px;
+  width: calc(50% - 3px);
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-sm, 0 1px 3px rgb(0 0 0 / 12%));
+  transition: transform 0.22s cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+.tab-thumb.right {
+  transform: translateX(100%);
+}
+
+.tab {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  padding: 8px 14px;
+  border: none;
+  background: none;
+  color: var(--text-faint);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: color 0.18s ease;
+}
+
+.tab:hover {
+  color: var(--text-muted);
+}
+
+.tab.active {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.tab-count {
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--border);
+  color: var(--text-faint);
+  font-size: 10.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.tab.active .tab-count {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--accent);
+}
+
+/* 在另一栏时提示「那边还在放」：一个小圆点，不占地方。 */
+.tab-live {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent);
+}
+
+/* ---------------- 局域网投放 ---------------- */
+
+.dlna-section {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+/* 一个协议一组。组间距比组内卡片间距大，才看得出是两块。 */
+.lan-group {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.lan-group-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.lan-group-name {
+  color: var(--text-muted);
+  font-size: 11.5px;
+  font-weight: 650;
+  letter-spacing: 0.02em;
+}
+
+.lan-group-count {
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: var(--surface-hover);
+  color: var(--text-faint);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.dlna-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 30px 20px;
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-lg);
+  color: var(--text-faint);
+  text-align: center;
+}
+
+.dlna-empty p {
+  margin: 0;
+  font-size: 12.5px;
+}
+
+.dlna-net {
+  font-size: 11.5px;
+  opacity: 0.75;
+}
+
+/* 协议层失败：用警示色，和「没找到设备」这种正常空态区分开。 */
+.dlna-error {
+  color: color-mix(in srgb, var(--warning) 85%, var(--text));
+  font-weight: 600;
 }
 
 .dev-card {

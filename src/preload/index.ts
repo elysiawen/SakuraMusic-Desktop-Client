@@ -2,10 +2,18 @@ import { contextBridge, ipcRenderer } from 'electron';
 import type { CacheKind, CacheStats } from '@shared/cache';
 import type {
   AppInfo,
+  CastCastResult,
+  CastNowPlaying,
+  CastRenderer,
   DesktopApi,
   DesktopConfig,
   DesktopConfigPatch,
   DesktopLyricState,
+  DlnaCastResult,
+  DlnaNowPlaying,
+  DlnaRenderer,
+  DlnaTrackInput,
+  DlnaVolume,
   LyricUnlockArea,
   NowPlayingCommand,
   TaskbarPreviewCommand,
@@ -48,6 +56,58 @@ const api: DesktopApi = {
       ipcRenderer.invoke('cache:audio-check', key) as Promise<'full' | null>,
   },
 
+  dlna: {
+    discover: (timeoutMs?: number): Promise<DlnaRenderer[]> =>
+      ipcRenderer.invoke('dlna:discover', timeoutMs),
+    known: (): Promise<DlnaRenderer[]> => ipcRenderer.invoke('dlna:known'),
+    addByLocation: (location: string): Promise<DlnaRenderer> =>
+      ipcRenderer.invoke('dlna:add-by-location', location),
+    localAddresses: (): Promise<Array<{ address: string; iface: string }>> =>
+      ipcRenderer.invoke('dlna:local-addresses'),
+    cast: (
+      rendererId: string,
+      track: DlnaTrackInput,
+      quality?: string,
+    ): Promise<DlnaCastResult> => ipcRenderer.invoke('dlna:cast', rendererId, track, quality),
+    nowPlaying: (rendererId: string): Promise<DlnaNowPlaying> =>
+      ipcRenderer.invoke('dlna:now-playing', rendererId),
+    getVolume: (rendererId: string): Promise<DlnaVolume> =>
+      ipcRenderer.invoke('dlna:get-volume', rendererId),
+    setVolume: (rendererId: string, volume: number): Promise<DlnaVolume> =>
+      ipcRenderer.invoke('dlna:set-volume', rendererId, volume),
+    setMute: (rendererId: string, mute: boolean): Promise<DlnaVolume> =>
+      ipcRenderer.invoke('dlna:set-mute', rendererId, mute),
+    play: (rendererId: string): Promise<void> => ipcRenderer.invoke('dlna:play', rendererId),
+    pause: (rendererId: string): Promise<void> => ipcRenderer.invoke('dlna:pause', rendererId),
+    stop: (rendererId: string): Promise<void> => ipcRenderer.invoke('dlna:stop', rendererId),
+    seek: (rendererId: string, target: string): Promise<void> =>
+      ipcRenderer.invoke('dlna:seek', rendererId, target),
+  },
+
+  cast: {
+    discover: (timeoutMs?: number): Promise<CastRenderer[]> =>
+      ipcRenderer.invoke('cast:discover', timeoutMs),
+    known: (): Promise<CastRenderer[]> => ipcRenderer.invoke('cast:known'),
+    addByAddress: (address: string): Promise<CastRenderer> =>
+      ipcRenderer.invoke('cast:add-by-address', address),
+    localAddresses: (): Promise<Array<{ address: string; iface: string }>> =>
+      ipcRenderer.invoke('cast:local-addresses'),
+    listenError: (): Promise<string> => ipcRenderer.invoke('cast:listen-error'),
+    cast: (id: string, track: DlnaTrackInput, quality?: string): Promise<CastCastResult> =>
+      ipcRenderer.invoke('cast:cast', id, track, quality),
+    status: (id: string): Promise<CastNowPlaying | null> =>
+      ipcRenderer.invoke('cast:status', id),
+    play: (id: string): Promise<void> => ipcRenderer.invoke('cast:play', id),
+    pause: (id: string): Promise<void> => ipcRenderer.invoke('cast:pause', id),
+    seek: (id: string, seconds: number): Promise<void> =>
+      ipcRenderer.invoke('cast:seek', id, seconds),
+    setVolume: (id: string, level: number): Promise<void> =>
+      ipcRenderer.invoke('cast:set-volume', id, level),
+    setMuted: (id: string, muted: boolean): Promise<void> =>
+      ipcRenderer.invoke('cast:set-muted', id, muted),
+    release: (id: string): Promise<void> => ipcRenderer.invoke('cast:release', id),
+  },
+
   lyric: {
     pushState: (state: DesktopLyricState): void => {
       ipcRenderer.send('lyric:push', state);
@@ -80,8 +140,8 @@ const api: DesktopApi = {
     startDrag: (): void => {
       ipcRenderer.send('lyric:drag-start');
     },
-    dragMove: (delta: { dx: number; dy: number }): void => {
-      ipcRenderer.send('lyric:drag-move', delta);
+    dragMove: (dx: number, dy: number): void => {
+      ipcRenderer.send('lyric:drag-move', dx, dy);
     },
     endDrag: (): void => {
       ipcRenderer.send('lyric:drag-end');

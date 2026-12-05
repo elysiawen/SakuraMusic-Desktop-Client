@@ -118,6 +118,8 @@ export function registerIpc(context: IpcContext): void {
     const {
       deviceName,
       closeToTray,
+      dlnaEnabled,
+      castEnabled,
       audioCacheMb,
       coverCacheMb,
       lyricCacheDays,
@@ -137,6 +139,8 @@ export function registerIpc(context: IpcContext): void {
     const next = saveConfig({
       deviceName,
       closeToTray,
+      dlnaEnabled,
+      castEnabled,
       audioCacheMb,
       coverCacheMb,
       lyricCacheDays,
@@ -170,10 +174,11 @@ export function registerIpc(context: IpcContext): void {
 
   // 歌词窗口拖动：窗口不再是原生拖拽区（否则右键会弹 Windows 系统菜单），
   // 改由渲染端上报指针位移，主进程按位移挪窗口。
+  // 渲染端只上报指针的 CSS 像素位移，主进程累加后挪窗口。
   ipcMain.on('lyric:drag-start', (): void => beginLyricDrag());
-  ipcMain.on('lyric:drag-move', (_event, delta: { dx: number; dy: number }): void => {
-    if (!delta || typeof delta !== 'object') return;
-    moveLyricDrag(delta.dx, delta.dy);
+  ipcMain.on('lyric:drag-move', (_event, dx: unknown, dy: unknown): void => {
+    if (typeof dx !== 'number' || typeof dy !== 'number') return;
+    moveLyricDrag(dx, dy);
   });
   ipcMain.on('lyric:drag-end', (): void => endLyricDrag());
   ipcMain.on('lyric:unlock-area', (_event, rect: unknown): void => {

@@ -1,7 +1,7 @@
 import { BrowserWindow, screen } from 'electron';
 import { join } from 'node:path';
 import type { DesktopConfig, DesktopLyricState } from '@shared/ipc';
-import { saveConfig } from './config/store';
+import { getConfig, saveConfig } from './config/store';
 import { APP_ENTRY } from './protocol';
 
 /**
@@ -24,7 +24,12 @@ function windowHeight(config: DesktopConfig): number {
 
 let lyricWindow: BrowserWindow | null = null;
 let lastState: DesktopLyricState | null = null;
-/** 拖动起点（窗口坐标）；渲染端按住左键拖动时按位移挪窗口。 */
+/**
+ * 拖动起点（窗口位置）。
+ * 位移来自渲染端的 pointermove.movementX/Y，单位是 CSS 像素，和窗口定位的
+ * DIP 恒等；不再使用 screenX/screenY 或系统光标坐标，避免 Windows 高缩放下
+ * 两套坐标空间不一致导致窗口越拖越偏。
+ */
 let dragOrigin: { x: number; y: number } | null = null;
 /** 锁定状态缓存：穿透后光标坐标仍然可读，但不应再显示悬停框。 */
 let locked = false;
@@ -162,7 +167,36 @@ export function moveLyricDrag(dx: number, dy: number): void {
   const win = lyricWindow;
   if (!win || win.isDestroyed() || !dragOrigin) return;
   if (!Number.isFinite(dx) || !Number.isFinite(dy)) return;
-  win.setPosition(Math.round(dragOrigin.x + dx), Math.round(dragOrigin.y + dy));
+  // 单个事件的位移不可能这么大，多半是坐标异常，直接丢掉。
+  if (Math.abs(dx) > 5000 || Math.abs(dy) > 5000) return;
+
+  dragOrigin.x += dx;
+  dragOrigin.y += dy;
+
+  // 允许像原生窗口一样拖出屏幕一部分，但至少留一条可抓回来的边，
+  // 避免歌词被拖到完全看不见的地方。
+  const KEEP_WIDTH = 80;
+  const KEEP_HEIGHT = 24;
+  const height = windowHeight(getConfig());
+  const area = screen.getDisplayMatching(win.getBounds()).bounds;
+  const x = Math.min(
+    Math.max(dragOrigin.x, area.x - WIDTH + KEEP_WIDTH),
+    area.x + area.width - KEEP_WIDTH,
+  );
+  const y = Math.min(
+    Math.max(dragOrigin.y, area.y - height + KEEP_HEIGHT),
+    area.y + area.height - KEEP_HEIGHT,
+  );
+  // 夹回屏幕内后同步累加器，避免在边缘继续累加导致回拖时"迟滞"过大。
+  dragOrigin.x = x;
+  dragOrigin.y = y;
+  /*
+   * 必须用 setBounds 并显式带上宽高，不能用 setPosition。
+   * Electron 在非 100% 缩放下（如 150%）每次 setPosition 都会把窗口宽高各撑大
+   * 1 DIP：它用「当前像素尺寸换算回的 DIP」重新设窗口，往返取整逐次累积。
+   * 表现为拖动时窗口越拖越大，松手才停。显式给尺寸后每帧都会把尺寸钉回标准值。
+   */
+  win.setBounds({ x: Math.round(x), y: Math.round(y), width: WIDTH, height });
 }
 
 export function endLyricDrag(): void {
@@ -262,8 +296,9 @@ export function syncDesktopLyric(config: DesktopConfig): void {
 
   // 单行 / 双行切换时同步窗口高度。默认保持顶边不动；靠近屏幕底部时
   // 以底边为基准向上长，避免窗口下半截被任务栏或屏幕边缘裁掉。
+  // 宽度也一并校正：高缩放环境下窗口尺寸可能被系统撑大，这里统一钉回标准值。
   const bounds = lyricWindow.getBounds();
-  if (bounds.height !== height) {
+  if (bounds.width !== WIDTH || bounds.height !== height) {
     const area = screen.getDisplayMatching(bounds).workArea;
     const bottom = bounds.y + bounds.height;
     const y = bottom > area.y + area.height ? Math.max(area.y, bottom - height) : bounds.y;
