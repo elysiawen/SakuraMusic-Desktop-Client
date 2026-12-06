@@ -2,3 +2,5 @@
 @import './themes.css';
 @import './base.css';
 @import './glass.css';
+/* 设置类页面（设置 / 账户中心）的公共骨架。 */
+@import './settings.css';

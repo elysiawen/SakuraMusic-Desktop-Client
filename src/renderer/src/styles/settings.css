@@ -1,0 +1,430 @@
+/*
+ * 设置类页面的公共骨架。
+ *
+ * 这些类原本在 `SettingsView.vue` 与 `AccountView.vue` 里各写了一遍，
+ * 内容逐字相同（`.section` / `.panel` / `.row` / `.row-copy` 等）。
+ * 抽到这里之后两个页面共用一份，改一处两边都生效。
+ *
+ * 放在全局而不是 scoped：`<style scoped>` 会给每条规则加属性选择器，
+ * 两个页面各自生成的哈希不同，跨组件复用只能走全局。
+ *
+ * 每条规则都挂在 `.settings-view` / `.account-view` 下。
+ * `.row`、`.panel`、`.section`、`.range`、`.mini` 这些名字太通用——
+ * 首页的 `.section`、播放条的 `.range`、曲目列表的 `.row` 都叫这个，
+ * 不限定作用域的话，这里的 `gap` / `height` 会直接改写它们的布局。
+ */
+
+/* ---------------- 分组：标题在卡片外，卡片本身只装行 ---------------- */
+
+.settings-view .section,
+.account-view .section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.settings-view .section-head,
+.account-view .section-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 0 4px;
+}
+
+.settings-view .section-title,
+.account-view .section-title {
+  display: flex;
+  min-width: 0;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.settings-view .section-icon,
+.account-view .section-icon {
+  display: grid;
+  width: 28px;
+  height: 28px;
+  flex: none;
+  place-items: center;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--surface) 60%, transparent);
+  color: var(--text-muted);
+}
+
+/* 危险分组的图标：只有这一处变红，标题仍是常规色。 */
+.settings-view .section-icon.is-danger,
+.account-view .section-icon.is-danger {
+  border-color: color-mix(in srgb, var(--danger) 32%, var(--border));
+  color: var(--danger);
+}
+
+.settings-view .section-head h2,
+.account-view .section-head h2 {
+  font-size: 15px;
+  font-weight: 750;
+  letter-spacing: -0.01em;
+}
+
+.settings-view .section-head p,
+.account-view .section-head p {
+  margin-top: 3px;
+  color: var(--text-faint);
+  font-size: 10.5px;
+  line-height: 1.6;
+}
+
+/* 标题右侧的状态徽标（「已同步到云端」「占用 128 MB」之类）。 */
+.settings-view .sync,
+.account-view .sync {
+  flex: none;
+  padding: 2px 9px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  color: var(--text-faint);
+  font-size: 10px;
+  font-weight: 650;
+  white-space: nowrap;
+}
+
+.settings-view .sync.is-error,
+.account-view .sync.is-error {
+  border-color: color-mix(in srgb, #e0453a 32%, transparent);
+  color: #e0453a;
+}
+
+/* ---------------- 卡片 ---------------- */
+
+/* 一层卡片装所有行：行之间只用细分隔线，不再一行一个边框。 */
+.settings-view .panel,
+.account-view .panel {
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: color-mix(in srgb, var(--surface) 46%, transparent);
+  box-shadow: var(--shadow-sm);
+}
+
+/* ---------------- 行 ---------------- */
+
+.settings-view .row,
+.account-view .row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 18px;
+  padding: 14px 18px;
+  transition: background var(--dur) var(--ease);
+}
+
+.settings-view .panel > .row + .row,
+.account-view .panel > .row + .row {
+  border-top: 1px solid color-mix(in srgb, var(--border) 76%, transparent);
+}
+
+.settings-view .row:hover,
+.account-view .row:hover {
+  background: color-mix(in srgb, var(--surface) 34%, transparent);
+}
+
+/* 控件换到标题下方（滑杆、选项组这类需要整行宽度的）。 */
+.settings-view .row.stack,
+.account-view .row.stack {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+}
+
+/*
+ * 从属行：挂在某条说明下面，用左侧一道竖线表示层级。
+ * 那一行只是说明、没有控件，所以层级必须靠视觉区分出来。
+ */
+.settings-view .row.sub,
+.account-view .row.sub {
+  position: relative;
+  padding-left: 34px;
+}
+
+.settings-view .row.sub::before,
+.account-view .row.sub::before {
+  position: absolute;
+  top: 14px;
+  bottom: 14px;
+  left: 20px;
+  width: 1px;
+  background: var(--border-strong);
+  content: '';
+}
+
+.settings-view .row-copy,
+.account-view .row-copy {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.settings-view .row-copy strong,
+.account-view .row-copy strong {
+  font-size: 12.5px;
+  font-weight: 700;
+}
+
+.settings-view .row-copy small,
+.account-view .row-copy small {
+  color: var(--text-faint);
+  font-size: 10.5px;
+  line-height: 1.6;
+  word-break: break-all;
+}
+
+/* 路径类说明：等宽字体 + 单行省略，长路径不会把行撑开。 */
+.settings-view .row-copy .path,
+.account-view .row-copy .path {
+  display: block;
+  overflow: hidden;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ---------------- 选项组（分段按钮） ---------------- */
+
+.settings-view .options,
+.account-view .options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.settings-view .option,
+.account-view .option {
+  height: 28px;
+  padding: 0 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 600;
+  transition:
+    border-color var(--dur) var(--ease),
+    background var(--dur) var(--ease),
+    color var(--dur) var(--ease);
+}
+
+.settings-view .option:hover,
+.account-view .option:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.settings-view .option.active,
+.account-view .option.active {
+  border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+/* 破坏性操作：用 danger 色，避免和普通按钮混成一样。 */
+.settings-view .option.danger,
+.account-view .option.danger {
+  border-color: color-mix(in srgb, var(--danger) 34%, transparent);
+  color: var(--danger);
+}
+
+.settings-view .option.danger:hover,
+.account-view .option.danger:hover {
+  border-color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 10%, transparent);
+}
+
+/* ---------------- 滑杆 ---------------- */
+
+.settings-view .range-row,
+.account-view .range-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.settings-view .range,
+.account-view .range {
+  flex: 1;
+  min-width: 0;
+  height: 4px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.settings-view .range:disabled,
+.account-view .range:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+
+.settings-view .range-value,
+.account-view .range-value {
+  min-width: 42px;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+/* ---------------- 输入与按钮 ---------------- */
+
+.settings-view .inline,
+.account-view .inline {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 7px;
+}
+
+.settings-view .text-input,
+.account-view .text-input {
+  width: 200px;
+  height: 30px;
+  padding: 0 11px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  color: var(--text);
+  font-size: 12px;
+  outline: none;
+  transition: border-color var(--dur) var(--ease);
+}
+
+.settings-view .text-input:focus,
+.account-view .text-input:focus {
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+}
+
+.settings-view .mini,
+.account-view .mini {
+  display: inline-flex;
+  height: 30px;
+  align-items: center;
+  gap: 4px;
+  padding: 0 13px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 650;
+  transition:
+    border-color var(--dur) var(--ease),
+    background var(--dur) var(--ease),
+    color var(--dur) var(--ease);
+}
+
+.settings-view .mini:hover:not(:disabled),
+.account-view .mini:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.settings-view .mini:disabled,
+.account-view .mini:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.settings-view .mini.primary,
+.account-view .mini.primary {
+  border-color: color-mix(in srgb, var(--accent) 34%, transparent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.settings-view .mini.primary:hover:not(:disabled),
+.account-view .mini.primary:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  color: var(--accent);
+}
+
+/* ---------------- 开关 ---------------- */
+
+.settings-view .switch,
+.account-view .switch {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  cursor: pointer;
+}
+
+.settings-view .switch input,
+.account-view .switch input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+}
+
+.settings-view .switch .track,
+.account-view .switch .track {
+  position: relative;
+  display: block;
+  width: 38px;
+  height: 22px;
+  border-radius: var(--radius-pill);
+  background: var(--border-strong);
+  transition: background var(--dur) var(--ease);
+}
+
+.settings-view .switch .track::after,
+.account-view .switch .track::after {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--surface-strong);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.2);
+  content: '';
+  transition: transform var(--dur) var(--ease);
+}
+
+.settings-view .switch input:checked + .track,
+.account-view .switch input:checked + .track {
+  background: var(--accent);
+}
+
+.settings-view .switch input:checked + .track::after,
+.account-view .switch input:checked + .track::after {
+  transform: translateX(16px);
+}
+
+.settings-view .switch input:focus-visible + .track,
+.account-view .switch input:focus-visible + .track {
+  outline: 2px solid color-mix(in srgb, var(--accent) 50%, transparent);
+  outline-offset: 2px;
+}
+
+/* ---------------- 窄窗口 ---------------- */
+
+@media (max-width: 720px) {
+  .settings-view .row,
+  .account-view .row {
+    flex-wrap: wrap;
+    gap: 12px;
+  }
+
+  .settings-view .inline,
+  .account-view .inline {
+    width: 100%;
+  }
+
+  .settings-view .text-input,
+  .account-view .text-input {
+    flex: 1;
+    width: auto;
+  }
+}
