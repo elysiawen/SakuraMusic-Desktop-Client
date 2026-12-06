@@ -105,6 +105,49 @@ const MAX_DELAY_US = 5_000_000; // 最多 5 秒
 /** 5 GHz 下 800ms，其余 1s —— 与参考实现一致。留足预热时间。 */
 const DEFAULT_DELAY_US = 800_000;
 const HEARTBEAT_INTERVAL_MS = 5_000;
+
+/**
+ * 多久收不到对端任何帧就判定设备已退出（毫秒）。
+ *
+ * 设备正常时每秒回 `SET_POSITION_ACK`、每 5 秒回 `HEARTBEAT_ACK`。
+ * 取 15 秒 = 三个心跳周期：足够容忍一次丢包或短暂卡顿，
+ * 又不至于让用户对着「明明退了还在放」等太久。
+ */
+const LIVENESS_TIMEOUT_MS = 15_000;
+
+/**
+ * 音频通道写缓冲的背压阈值（字节）。
+ *
+ * 约 5 秒音频。超过就让推流线程等排空，避免设备消费慢时内存无界增长、
+ * 延迟越积越大。
+ */
+const AUDIO_BACKPRESSURE_BYTES = 256 * 1024;
+
+/** 等 drain 的超时（毫秒）。设备彻底不动时不能把推流线程永久挂住。 */
+const AUDIO_DRAIN_TIMEOUT_MS = 3_000;
+
+/**
+ * 等 socket 排空写缓冲，带超时。
+ *
+ * `writable === true` 但设备不消费时，`write()` 只是返回 false 并把数据
+ * 堆进内部缓冲——不主动等 `drain` 的话内存会一直涨。
+ *
+ * 超时后直接返回：调用方会检查 `destroyed` / `writable` 决定是否结束推流。
+ */
+function waitForDrain(sock: net.Socket, timeoutMs: number): Promise<void> {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (): void => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      sock.off('drain', finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, timeoutMs);
+    sock.once('drain', finish);
+  });
+}
 const REVERSE_ACCEPT_TIMEOUT_MS = 10_000;
 
 /**
@@ -118,6 +161,14 @@ const POSITION_INTERVAL_MS = 1000;
 const VOLUME_CAP = 100;
 
 /**
+ * 取消静音时的兜底音量。
+ *
+ * 只在「没有可还原的音量」时用：从没调过音量就点了静音、
+ * 或者静音前本来就是 0。否则一律还原用户原来的音量。
+ */
+const DEFAULT_UNMUTE_VOLUME = 50;
+
+/**
  * 起播前要预热的 AU 数，按可用延迟分档（参考实现同款阈值）。
  *
  * 电视收到第一帧后还要建缓冲、起解码器，只给 3 帧往往来不及，
@@ -128,6 +179,54 @@ function startupRunwayAus(playbackDelayUs: number): number {
   if (playbackDelayUs >= 350_000) return 8;
   if (playbackDelayUs >= 200_000) return 5;
   return 3;
+}
+
+/**
+ * 给 socket 挂上「不会把进程搞崩」的错误处理。
+ *
+ * ## 为什么必须有
+ *
+ * Node 的 `net.Socket` 在**没有** `error` 监听时，一旦触发 `error`
+ * 事件，会把它当成未捕获异常抛到进程级。Electron 主进程因此弹出一个
+ * 原生对话框：
+ *
+ *     A JavaScript error occurred in the main process
+ *     Uncaught Exception: Error: read ECONNRESET
+ *         at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+ *
+ * 触发条件很常见：**接收端（电视/平板）意外退出、断电、切走 App**，
+ * 它那边的 TCP 直接 RST，我们这条 socket 下一次读就 `ECONNRESET`。
+ * 这是完全正常的网络事件，不该让整个应用崩掉。
+ *
+ * ## 为什么不能只挂 `once('error')`
+ *
+ * 一条 socket 可能连续报多个错（RST 之后写又报 EPIPE）。用 `on` 挂
+ * 常驻监听，`once` 只能挡第一下。
+ *
+ * ## 为什么不是「吞掉就完事」
+ *
+ * 错误本身仍然要反映到会话状态里：设备都断开了，`phase` 还停在
+ * `streaming` 的话，界面会显示「正在播放」但一点声音都没有。
+ * 所以回调里顺手标记会话结束，让渲染侧的轮询能收尾。
+ *
+ * @param sock    要保护的 socket
+ * @param onError 记录用回调（通常是 `this.fail(...)`）
+ */
+function guardSocket(sock: net.Socket, onError: (err: Error) => void): net.Socket {
+  sock.on('error', (err: Error) => {
+    /*
+     * `ECONNRESET` / `EPIPE` 是「对端没了」的正常表现，不用打全栈，
+     * 一行就够——用户意外退出时这个会刷屏。
+     */
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ECONNRESET' || code === 'EPIPE') {
+      console.log(`[miplay] socket 断开（${code}），对端可能已退出`);
+    } else {
+      console.warn('[miplay] socket 错误:', err.message);
+    }
+    onError(err);
+  });
+  return sock;
 }
 
 /* ---------------- Source（音频帧来源） ---------------- */
@@ -195,18 +294,36 @@ export function createAuQueue(): AuSource {
       // 等一下
       return await new Promise((resolve) => {
         let resolved = false;
-        const timer = setTimeout(() => {
-          if (resolved) return;
-          resolved = true;
-          resolve(null);
-          waiters.filter((w) => w !== resolve);
-        }, timeoutMs);
-        waiters.push((au) => {
+        /*
+         * waiter 的包装函数要留一个引用，超时才能从 `waiters` 里摘掉。
+         *
+         * **之前这里写的是 `waiters.filter((w) => w !== resolve);`，两个错：**
+         *
+         *   1. `filter` 的返回值被丢弃了——数组本身没有任何变化；
+         *   2. `w` 是包装函数，`resolve` 是原始 resolve，`!==` 恒为真。
+         *
+         * 于是超时的 waiter 永久留在队列里，而它的 `resolved` 已经是 true。
+         * `pushAu` 命中它时会认为「有人等着」，于是**这一帧 AU 既不入队
+         * 也不交付**，直接被吞掉。
+         *
+         * `streamLoop` 每轮都调 `nextAu(1000)`，暂停期间每次超时都留一条
+         * 残留——暂停 10 分钟约 600 条，恢复后前 600 帧（约 12.8 秒）
+         * 音频全部丢失，表现就是「恢复播放后先静音十几秒」。
+         */
+        const waiter = (au: AacAu | null): void => {
           if (resolved) return;
           resolved = true;
           clearTimeout(timer);
           resolve(au);
-        });
+        };
+        const timer = setTimeout(() => {
+          if (resolved) return;
+          resolved = true;
+          const index = waiters.indexOf(waiter);
+          if (index >= 0) waiters.splice(index, 1);
+          resolve(null);
+        }, timeoutMs);
+        waiters.push(waiter);
       });
     },
     close(): void {
@@ -230,13 +347,26 @@ export function createAuQueue(): AuSource {
  * 关键是**要快速回**，不能让音箱等超时。
  */
 export class TimerServer {
-  readonly port: number;
+  /**
+   * 实际绑定的 UDP 端口。
+   *
+   * **必须在 `bind()` 里写回。**
+   *
+   * 之前这里是 `readonly port: number`，构造函数里写死 0，`bind()` 只把
+   * 真实端口作为**返回值**给出去，而 `start()` 里的 `await bind()` 把返回值
+   * 丢了——于是字段永远是 0。
+   *
+   * 后果：`rtsp.ts` 的 `m1Options()` 发出
+   * `wfd_timer_server_port:<ip>:0`，设备按端口 0 做时钟对齐请求，
+   * 永远打不到我们绑定的那个随机端口。整个 TimerServer（含回包逻辑）
+   * 都是死代码，WFD 时钟对齐失效。
+   */
+  port = 0;
   private socket: dgram.Socket;
   private stopped = false;
 
   constructor(private readonly localIp: string) {
     this.socket = dgram.createSocket('udp4');
-    this.port = 0;
   }
 
   async bind(): Promise<number> {
@@ -244,12 +374,24 @@ export class TimerServer {
       this.socket.once('error', reject);
       this.socket.bind(0, this.localIp, () => {
         const a = this.socket.address();
+        // 写回字段：RTSP 宣告要用这个值。
+        this.port = a.port;
         resolve(a.port);
       });
     });
   }
 
   start(targetIps: string[]): void {
+    /*
+     * 常驻 error 监听。
+     *
+     * `bind()` 里那个 `once('error')` 只覆盖绑定阶段，绑定之后
+     * `send()` 失败（网卡消失、ICMP 端口不可达）仍会触发 error，
+     * 没有监听就是未捕获异常 → 主进程弹窗。
+     */
+    this.socket.on('error', (err: Error) => {
+      console.log('[miplay] timerServer UDP 错误:', err.message);
+    });
     this.socket.on('message', (data, rinfo) => {
       if (this.stopped) return;
       // 只回应目标音箱（或局域网任何请求）
@@ -260,7 +402,9 @@ export class TimerServer {
       const reply = Buffer.alloc(40);
       data.copy(reply, 0, 0, Math.min(data.length, 20));
       reply.writeBigUInt64BE(now, 20);
-      this.socket.send(reply, rinfo.port, rinfo.address);
+      try {
+        this.socket.send(reply, rinfo.port, rinfo.address);
+      } catch { /* socket 已关 */ }
     });
   }
 
@@ -304,6 +448,13 @@ export interface MiPlaySessionConfig {
    * 用户在设备上拧旋钮，客户端数字应当立刻跟着动，而不是等 1.5 秒轮询。
    */
   onVolumeChanged?: (volume: number) => void;
+  /**
+   * 会话异常结束回调（socket 断开、对端退出）。
+   *
+   * 由 manager 挂上，用来告诉渲染进程「这台设备断了」，
+   * 好弹一条 toast 而不是让界面停在「正在播放」。
+   */
+  onEnded?: (reason: string) => void;
 }
 
 export type MiPlaySessionPhase =
@@ -382,13 +533,14 @@ export class MiPlaySession {
 
   private cfg: Required<Omit<
     MiPlaySessionConfig,
-    'nowUs' | 'audioSrc' | 'audioHeaders' | 'volume' | 'onVolumeChanged'
+    'nowUs' | 'audioSrc' | 'audioHeaders' | 'volume' | 'onVolumeChanged' | 'onEnded'
   >> & {
     nowUs: () => number;
     audioSrc?: string;
     audioHeaders?: Record<string, string>;
     volume?: number;
     onVolumeChanged?: (volume: number) => void;
+    onEnded?: (reason: string) => void;
   };
 
   private phase: MiPlaySessionPhase = 'connecting';
@@ -401,6 +553,14 @@ export class MiPlaySession {
   private error = '';
   private mediaTitle = '';
   private mediaArtist = '';
+  /**
+   * 静音前的音量，取消静音时还原。
+   *
+   * `undefined` = 还没静音过（或者没有可信的音量可还原）。
+   * MiPlay 没有独立静音命令，静音就是把音量设 0，所以必须自己记住原值，
+   * 否则取消静音只能猜一个数（之前写死 80，用户调 56 会被炸到 80）。
+   */
+  private savedVolume?: number;
   /** 曲目总时长（毫秒）。0 表示还不知道。 */
   private mediaDurationMs = 0;
   /** 最近一次上报给电视的播放位置（毫秒）。暂停时用它保持不动。 */
@@ -468,6 +628,18 @@ export class MiPlaySession {
       audioSrc: cfg.audioSrc,
       audioHeaders: cfg.audioHeaders,
       volume: cfg.volume,
+      /*
+       * **回调必须显式复制。**
+       *
+       * `this.cfg` 是白名单重建的，不是 `{...cfg}`——漏掉的字段
+       * 就是 `undefined`。之前这里漏了 `onEnded`，导致
+       * `this.cfg.onEnded?.(...)` 静默不执行：设备断开了、
+       * 日志也打了「通知渲染侧」，但渲染侧从来没收到过事件。
+       *
+       * 这就是「还是会自动往下切歌」的最后一个原因。
+       */
+      onVolumeChanged: cfg.onVolumeChanged,
+      onEnded: cfg.onEnded,
     };
     this.playbackDelayUs = clampDelay(this.cfg.playbackDelayUs);
   }
@@ -489,6 +661,16 @@ export class MiPlaySession {
        * 不用等 1.5 秒轮询。
        */
       this.ctrl.onVolumeChanged = (v) => {
+        /*
+         * 设备侧改了音量，把「静音前的音量」也跟上。
+         *
+         * 场景：用户用遥控器把电视调到 70 → 点静音 → 点取消静音。
+         * 如果 `savedVolume` 还是旧值（比如 30），取消静音会跳回 30，
+         * 而不是用户刚在遥控器上设的 70。
+         *
+         * `v === 0` 不记：那是设备侧静音，不是用户的目标音量。
+         */
+        if (v > 0) this.savedVolume = v;
         this.cfg.onVolumeChanged?.(v);
       };
       // 用系统网卡枚举拿本机 IP——socket.localAddress 在新版 Node 里
@@ -500,9 +682,40 @@ export class MiPlaySession {
 
       // 2. 本地 listener（等反向 TCP）
       this.listener = net.createServer();
+      /*
+       * listener 本身也可能报错（端口被占、网卡消失）。
+       * 不挂的话同样是未捕获异常 → 弹窗。
+       */
+      this.listener.on('error', (err: Error) => {
+        console.warn('[miplay] listener 错误:', err.message);
+        this.failFromSocket(err);
+      });
       this.listener.listen(0, this.localIp);
-      await new Promise<void>((resolve) => {
-        this.listener?.once('listening', resolve);
+      /*
+       * **等待 `listening` 必须有失败路径。**
+       *
+       * 之前这里只有 `once('listening', resolve)`，没有 reject。而
+       * `listen()` 失败（`localIp` 在 `pickLocalIpFor` 之后失效——
+       * 网卡切换、VPN 断开、或回退到不可绑的地址）走的是 `error` 事件：
+       * 上面那个常驻 `error` 监听会调 `failFromSocket`，但这个 promise
+       * **永远不 settle**。
+       *
+       * 后果：`start()` 的 promise 永不返回 → `manager.cast()` 的 await
+       * 永不返回 → 渲染侧 `miplay:cast` 永久 pending，UI 卡在「投送中」，
+       * 而 `sessions` 里留着一个 `phase='stopped'` 的僵尸会话。
+       * 这是最严重的一类挂死。
+       */
+      await new Promise<void>((resolve, reject) => {
+        const onListening = (): void => {
+          this.listener?.off('error', onError);
+          resolve();
+        };
+        const onError = (err: Error): void => {
+          this.listener?.off('listening', onListening);
+          reject(err);
+        };
+        this.listener?.once('listening', onListening);
+        this.listener?.once('error', onError);
       });
       const port = (this.listener.address() as net.AddressInfo).port;
 
@@ -567,7 +780,21 @@ export class MiPlaySession {
       // 第一条必须等住（RTSP 通道），10 秒超时
       const first = await new Promise<net.Socket>((resolve, reject) => {
         const t = setTimeout(() => reject(new Error('timeout waiting for first reverse connection')), this.cfg.reverseAcceptTimeoutMs);
-        this.listener?.once('connection', (s) => { clearTimeout(t); resolve(s); });
+        this.listener?.once('connection', (s) => {
+          clearTimeout(t);
+          /*
+           * **一 accept 就挂 error 监听。**
+           *
+           * 这是用户报的 `read ECONNRESET` 弹窗的根源：
+           * 接收端（电视/平板）意外退出时 TCP 直接 RST，
+           * 我们这条 socket 下一次读就 ECONNRESET。
+           *
+           * 没有 error 监听的话，Node 会把它当未捕获异常抛到进程级，
+           * Electron 主进程弹原生错误框，整个应用看起来像崩了。
+           */
+          guardSocket(s, (err) => this.failFromSocket(err));
+          resolve(s);
+        });
       });
       first.setNoDelay(true);
       socks.push(first);
@@ -579,7 +806,11 @@ export class MiPlaySession {
           try {
             const s = await new Promise<net.Socket>((resolve, reject) => {
               const t = setTimeout(() => reject(new Error('bg accept timeout')), Math.max(500, bgDeadline - Date.now()));
-              this.listener?.once('connection', (ss) => { clearTimeout(t); resolve(ss); });
+              this.listener?.once('connection', (ss) => {
+                clearTimeout(t);
+                guardSocket(ss, (err) => this.failFromSocket(err));
+                resolve(ss);
+              });
             });
             s.setNoDelay(true);
             socks.push(s);
@@ -682,9 +913,56 @@ export class MiPlaySession {
       // 播放卡片上就只有歌名歌手而没有进度——和实际现象一致。
       this.startPositionReporting();
 
-      // 9. 起心跳线程
+      // 9. 起心跳线程（兼存活检测）
       this.heartbeatTimer = setInterval(() => {
         if (this.stopped || !this.ctrl) return;
+        /*
+         * 存活检测：太久没收到对端任何帧就判定设备已经走了。
+         *
+         * **这是「接收端退出之后还在往下放」的根治点。**
+         *
+         * 用户从电视上切走 App 时，电视那边的播放器停了，但 TCP
+         * 连接还在——我们继续写音频照样成功，socket 一声不响。
+         * `failFromSocket` 永远不会被调用，主进程以为还在正常投送，
+         * 一路推到这首结束，`finished` 变 true → 切下一首 → 又推完……
+         *
+         * 设备正常时每秒回 `SET_POSITION_ACK`、每 5 秒回
+         * `HEARTBEAT_ACK`。所以「超过两个心跳周期什么都没收到」
+         * 就是明确的异常信号。
+         */
+        const lastRecv = this.ctrl.lastReceivedAt;
+        /*
+         * **只看「最后一次收到对端帧」，不能和「最后一次发心跳」取 max。**
+         *
+         * 之前写的是 `Date.now() - Math.max(lastRecv, lastBeat)`。而
+         * `lastBeat` 是**我们发**心跳的时刻，每 5 秒刷新一次——于是
+         * `Math.max` 取到的下界恒为「刚刚」，`silentMs` 永远在 5000
+         * 附近，**永远不可能超过 15000 的阈值**。
+         *
+         * 这段存活检测因此是死代码：设备静默退出后不会触发
+         * `failFromSocket`，`finished` 照常推进 → 继续自动切歌。
+         * 正是用户反复报的「接收端退出之后它还是会往下放」。
+         *
+         * 正确做法：只比对端。
+         *
+         *   - `lastRecv > 0`：收到过对端帧，从那一刻起算静默时长；
+         *   - `lastRecv === 0`（刚连上，握手帧不走这条路径）：还没基准，
+         *     不判死，等第一次收到 ACK 再说。
+         *
+         * 这样「我刚发完心跳、对端还没来得及回」也不会误判——
+         * 因为设备正常时每秒就有一条 `SET_POSITION_ACK`，
+         * 15000 的阈值给了 15 个 ACK 周期的余量。
+         */
+        if (lastRecv > 0) {
+          const silentMs = Date.now() - lastRecv;
+          if (silentMs > LIVENESS_TIMEOUT_MS) {
+            console.log(
+              `[miplay] 控制通道 ${Math.round(silentMs / 1000)} 秒无响应，判定设备已退出`,
+            );
+            this.failFromSocket(new Error('设备无响应（可能已退出播放）'));
+            return;
+          }
+        }
         try {
           this.ctrl.heartbeat();
         } catch { /* 忽略 */ }
@@ -716,9 +994,44 @@ export class MiPlaySession {
 
     // 每条 sock 独立 buffer，监听所有 data
     const sockBufs: Buffer[] = socks.map(() => Buffer.alloc(0));
+    /*
+     * **握手用的 data 监听器必须在结束后摘掉。**
+     *
+     * 之前这里是匿名箭头函数，挂上去之后没有任何地方 `off`——而
+     * `startRtspKeepalive` 在 TEARDOWN/异常路径里是有 `sock.off('data', ...)`
+     * 的，对比之下这里就是漏了。
+     *
+     * 后果：会话建立后设备持续发 OPTIONS / GET_PARAMETER 保活，
+     * `sockBufs[0]` 每收一条就 `Buffer.concat` 一次且**永不消费**
+     * （握手结束后没人读它了）→ 内存线性增长；同时每条保活消息
+     * 被解析两遍（keepalive 的泵 + 这段死 buffer 各一份）。
+     * 长会话几小时足以把主进程内存顶上去。
+     *
+     * 用具名函数存进数组，握手结束时统一摘除。
+     */
+    const handshakeListeners: Array<{ sock: net.Socket; fn: (chunk: Buffer) => void }> = [];
     socks.forEach((s, i) => {
-      s.on('data', (chunk: Buffer) => { sockBufs[i] = Buffer.concat([sockBufs[i], chunk]); });
+      const fn = (chunk: Buffer): void => {
+        sockBufs[i] = Buffer.concat([sockBufs[i]!, chunk]);
+      };
+      s.on('data', fn);
+      handshakeListeners.push({ sock: s, fn });
     });
+
+    /** 摘掉握手期的 data 监听器（幂等）。 */
+    const detachHandshakeListeners = (): void => {
+      for (const item of handshakeListeners.splice(0)) {
+        item.sock.off('data', item.fn);
+      }
+    };
+
+    /*
+     * 整个握手包在 try/finally 里：**无论成功还是抛错都要摘监听器**。
+     *
+     * 失败路径同样重要——握手超时/被拒时 socket 可能还活着（设备只是
+     * 不回消息），监听器留着一样会无限累积。
+     */
+    try {
 
     // 所有 sock buffer 里扫完整 RTSP 消息
     const readRtspMsg = async (timeoutMs = 30000): Promise<{ raw: Buffer; sockIdx: number }> => {
@@ -860,6 +1173,9 @@ export class MiPlaySession {
     if (!playMsg) throw new Error('expected PLAY, timeout');
     send(this.rtsp.playResponse());
     // TIME_OFFSET 由 caller 设置后再发
+    } finally {
+      detachHandshakeListeners();
+    }
   }
 
   /**
@@ -985,6 +1301,18 @@ export class MiPlaySession {
 
       const onConn = (s: net.Socket): void => {
         s.setNoDelay(true);
+        /*
+         * **必须挂 guardSocket。**
+         *
+         * 同文件另外两处 accept（首个连接、后台 acceptRemaining）都挂了，
+         * 只有这里漏了。而这条 socket 随后会被对端 RST（设备切走、重连），
+         * 没有 `error` 监听就是 Node 进程级未捕获异常 →
+         * Electron 弹「A JavaScript error occurred in the main process /
+         * read ECONNRESET」。
+         *
+         * 那正是用户反复报的那个弹窗，从这个 MultiPort 路径漏回来了。
+         */
+        guardSocket(s, (err) => this.failFromSocket(err));
         /*
          * 去重：`acceptRemaining` 也在监听同一个 `connection` 事件，
          * 同一条 socket 会被两边都收到。不加判断会 push 两次，
@@ -1258,11 +1586,62 @@ export class MiPlaySession {
          * 于是「握手全过、连接全通、就是没声音」。
          */
         const out = this.multiAudioSocket ?? this.audioSocket;
+        /*
+         * 写之前先确认通道还活着。
+         *
+         * **socket 被 destroy 之后 `write()` 不抛异常**——它返回 false 并把
+         * 数据塞进内部缓冲。设备已断开时这个缓冲无界增长，而
+         * `while (!this.stopped)` 还在按节奏空转，主进程被拖到「未响应」。
+         *
+         * **必须走 `failFromSocket`，不能只 `break`。**
+         *
+         * 只设 `this.stopped` 的话循环是停了，但渲染侧一无所知：
+         * `onEnded` 没被调用 → 没有 `session-ended` 事件 →
+         * 没有 `lost` 标记 → 播放器把「停了」当成「这首放完了」，
+         * 继续切下一首。用户看到的就是「还是会自动往下切歌」。
+         *
+         * `failFromSocket` 内部有幂等守卫，和 `ECONNRESET` 撞上也不会重复处理。
+         */
+        if (!out || out.destroyed || !out.writable) {
+          console.log('[miplay] 音频通道已断开，结束推流');
+          this.failFromSocket(new Error('音频通道已断开'));
+          break;
+        }
         for (const frame of interleaveFrames) {
           try {
-            out?.write(frame);
+            out.write(frame);
           } catch (err) {
-            throw new Error(`audio write: ${err}`);
+            /*
+             * 真的抛了（EPIPE 等）说明对端没了。
+             *
+             * 同样必须走 `failFromSocket`：只置 `stopped` 的话循环
+             * 停了但渲染侧不知道，播放器会继续切下一首。
+             */
+            console.log(`[miplay] 音频写入失败（${(err as Error).message}），结束推流`);
+            this.failFromSocket(err instanceof Error ? err : new Error(String(err)));
+            break;
+          }
+        }
+        if (this.stopped) break;
+
+        /*
+         * **背压：写缓冲积太多就等排空。**
+         *
+         * `writable === true` 但设备不消费时，`write()` 返回 false 只是
+         * 提示，数据照样堆进内部 `writableLength`。设备解码卡顿或 Wi-Fi
+         * 拥塞时（TCP 没断），内存会随投送时长线性增长
+         * （46 AU/s × ~1KB × 积压秒数），播放延迟也持续累积——
+         * 而下面基于墙钟的 pacing 会让它越积压越提前送，形成正反馈。
+         *
+         * 阈值 256KB 大约是 5 秒音频，超过就等 drain（带超时，
+         * 免得设备彻底不动时把推流线程永久挂住）。
+         */
+        if (out.writableLength > AUDIO_BACKPRESSURE_BYTES) {
+          await waitForDrain(out, AUDIO_DRAIN_TIMEOUT_MS);
+          if (out.destroyed || !out.writable) {
+            console.log('[miplay] 音频通道在等待排空时断开，结束推流');
+            this.failFromSocket(new Error('音频通道已断开'));
+            break;
           }
         }
 
@@ -1271,8 +1650,20 @@ export class MiPlaySession {
         this.lastSendUs = this.cfg.nowUs();
       }
     } catch (err) {
-      this.error = err instanceof Error ? err.message : String(err);
-      this.cleanup();
+      /*
+       * **catch 里也要通知渲染侧。**
+       *
+       * 之前这里只 `this.error = ...; this.cleanup();`——不置 `stopped`、
+       * 不置 `phase`、**不调 `onEnded`**。
+       *
+       * 后果：`packetizeAu` / `prependAdts` 抛错（比如 AU 超过 ADTS 的
+       * 13 位长度上限）时推流线程静默死掉，渲染侧收不到 `session-ended`，
+       * 播放器把它当成「这首放完了」继续切歌。会话处于「半死」状态，
+       * 只能靠 500ms 后 `phase='stopped'` 兜底。
+       *
+       * 走 `failFromSocket` 就能复用同一条收尾路径（内部有幂等守卫）。
+       */
+      this.failFromSocket(err instanceof Error ? err : new Error(String(err)));
     }
   }
 
@@ -1291,6 +1682,20 @@ export class MiPlaySession {
     this.streamStartedAtUs = this.cfg.nowUs() - this.streamSentCount * AU_US;
     this.timeOffsetUs = this.cfg.nowUs() + this.playbackDelayUs;
     this.sendTimeOffset(this.timeOffsetUs);
+    /*
+     * **必须让 `streamLoop` 重设 pacing 基准。**
+     *
+     * `streamLoop` 的节奏控制是 `targetMs = tStart + (index + runway) * AU_US/1000`，
+     * 而 `tStart` 只在循环开头和 `pendingReanchor` 置位时更新。之前
+     * `resumePlayback` 只改了时钟和 TIME_OFFSET，**没有置这个标志**。
+     *
+     * 后果：暂停 D 秒后恢复，`targetMs - Date.now() ≈ -D`，`waitMs` 恒为负
+     * → 等待被完全跳过 → 队列里积压的 AU（上限 4000 帧 ≈ 85 秒音频）
+     * **瞬间全部灌进 socket**；`lastSendUs` 跳到当前时刻 →
+     * `currentPositionMs()` 按墙钟推进 → `checkFinished` 可能立刻判「播完」
+     * → 提前切歌。用户看到的是「恢复播放后进度条直接窜到结尾」。
+     */
+    this.pendingReanchor = true;
   }
 
   stop(): void {
@@ -1300,7 +1705,67 @@ export class MiPlaySession {
   }
 
   setVolume(level: number): void {
+    /*
+     * 用户直接设音量时，把「静音前的音量」也更新掉。
+     *
+     * 场景：静音（savedVolume = 56）→ 用户直接拖滑杆到 30（静音态下拖滑杆
+     * 是常见操作，他想调到 30 听）。此时如果不更新，再点「取消静音」会跳回
+     * 56，和用户刚设的 30 打架。
+     *
+     * 设成 0 时不更新——那是静音本身的效果，不是用户的「目标音量」。
+     */
+    if (level > 0) this.savedVolume = level;
     this.ctrl?.setVolume(level);
+  }
+
+  /**
+   * 静音 / 取消静音。
+   *
+   * MiPlay 协议**没有**独立的静音命令——`SET_VOLUME(0x000c)` 只有音量值。
+   * 所以「静音」就是把音量设成 0，这是参考实现的做法。
+   *
+   * **取消静音要回到静音前的音量，不能写死一个数。**
+   *
+   * 之前 `manager.setMuted()` 直接 `setVolume(muted ? 0 : 80)`，
+   * 用户把音量调到 56 再点静音、再点回来，音量变成 80——
+   * 比原来还大，耳朵会被炸一下。
+   *
+   * 这里记住「静音那一刻的音量」，取消静音时还原。
+   * 记住的是**静音前最后一次已知音量**，来源有两个：
+   *   - `ctrl.status.volume`（握手时 GET_VOLUME 读到的，之后每次 setVolume 同步）
+   *   - 设备用遥控器改音量时推的 NOTIFY（`onVolumeChanged`）
+   *
+   * 边界：
+   *   - 静音前音量本来就是 0：还原成 0 等于没反应，回落到默认值。
+   *     否则用户点两次音量图标都是静音，看起来像坏了。
+   *   - 重复点静音：不覆盖已记住的值。否则第二次静音会把 `savedVolume`
+   *     记成 0，再取消静音就回到默认值了。
+   */
+  setMuted(muted: boolean): void {
+    const current = this.ctrl?.status.volume;
+    if (muted) {
+      /*
+       * 已经在静音态就不要再记一次。
+       *
+       * `current` 此时是 0，记下来会让取消静音还原成 0（等于没恢复）。
+       */
+      if (current !== 0) {
+        this.savedVolume = current ?? this.savedVolume;
+      }
+      this.ctrl?.setVolume(0);
+      return;
+    }
+
+    /*
+     * 取消静音：还原到静音前的音量。
+     *
+     * `savedVolume` 没值（从没调过音量就点了静音）或者本来就是 0 时，
+     * 回落到 `DEFAULT_UNMUTE_VOLUME`——总得让用户听见声音。
+     */
+    const restore = this.savedVolume && this.savedVolume > 0
+      ? this.savedVolume
+      : DEFAULT_UNMUTE_VOLUME;
+    this.ctrl?.setVolume(Math.max(0, Math.min(VOLUME_CAP, restore)));
   }
 
   pauseSocket(): void {
@@ -1572,7 +2037,97 @@ export class MiPlaySession {
 
   /* ---------- 清理 ---------- */
 
+  /**
+   * socket 层出错（对端退出、RST、写失败）时把会话标记为结束。
+   *
+   * 不抛异常、不 `throw`：这是正常的网络事件，往上抛会变成未捕获异常，
+   * Electron 主进程直接弹原生错误框（用户截图里那个）。
+   *
+   * 但也不能什么都不做——设备都断开了，`phase` 还停在 `streaming`
+   * 的话，界面显示「正在播放」却一点声音都没有，用户只能手动退出。
+   *
+   * 所以：记下错误原因 + 切到 `stopped` + 清理资源。渲染侧的轮询
+   * 读到 `stopped` 后会正常收尾（退出投放、恢复本机声音）。
+   *
+   * 用 `stopped` 而不是 `error`：对端主动退出是「放完了」的语义，
+   * 不该在界面上报错。真需要区分时看 `this.error` 的文案。
+   */
+  private failFromSocket(err: Error): void {
+    // 已经结束的会话不要重复清理（一条 socket 可能连报多个错）
+    if (this.stopped || this.phase === 'stopped' || this.phase === 'error') {
+      console.log(
+        '[miplay] failFromSocket 被守卫挡掉（会话已结束）:',
+        err.message,
+        'stopped=',
+        this.stopped,
+        'phase=',
+        this.phase,
+      );
+      return;
+    }
+    console.log('[miplay] failFromSocket 触发:', err.message, '→ 通知渲染侧');
+
+    const code = (err as NodeJS.ErrnoException).code;
+    this.error = code ? `${code}: ${err.message}` : err.message;
+    /*
+     * **`stopped` 必须置位，不能只改 `phase`。**
+     *
+     * `streamLoop()` 的主循环是 `while (!this.stopped)`，只认这个字段。
+     * 之前这里只设了 `phase = 'stopped'`，`stopped` 还是 `false`——
+     * 循环永远不退出，而它的退避只有 200ms 上限，于是主进程被
+     * 一个空转的 while 卡死（界面「未响应」）。
+     *
+     * 表现为：设备退出 → 不弹错误框了（socket 层挡住了），
+     * 但整个应用失去响应。比原来的弹窗更糟。
+     */
+    this.stopped = true;
+    this.phase = 'stopped';
+    this.cleanup();
+
+    /*
+     * 通知渲染进程。
+     *
+     * 用「设备已断开」而不是原始错误码：用户不需要知道 ECONNRESET
+     * 是什么，只需要知道「电视那边断了」。
+     */
+    try {
+      this.cfg.onEnded?.(
+        code === 'ECONNRESET' || code === 'EPIPE'
+          ? '设备已断开连接'
+          : `设备连接中断（${code ?? err.message}）`,
+      );
+    } catch { /* 回调本身出错不影响清理 */ }
+  }
+
+  /** `cleanup()` 是否已经跑过。见该方法里的说明。 */
+  private cleanedUp = false;
+
+  /** 延迟收尾的定时器；`cleanup()` 里要能取消它。 */
+  private cleanupTimer: NodeJS.Timeout | null = null;
+
   private cleanup(): void {
+    /*
+     * **幂等。**
+     *
+     * `stop()` 和 `failFromSocket()` 都会调这里，而两者可能接连发生
+     * （设备异常退出 → `failFromSocket` → 渲染侧再走一次 release）。
+     * 不判重的话每次调用都会**再发一遍 CLOSE**、**再起一个 500ms 定时器**，
+     * 而且定时器句柄不保存、之后无法取消。
+     *
+     * 后果：
+     *   - 重复 CLOSE / 重复 destroy；
+     *   - `phase` 被延迟覆盖（见下面 `cleanupTimer` 里的说明）；
+     *   - 定时器泄漏，进程退出前一直持有 socket 引用。
+     */
+    if (this.cleanedUp) return;
+    this.cleanedUp = true;
+
+    // 万一上一轮还留着一个待执行的收尾（理论上被上面的守卫挡住，这里兜底）。
+    if (this.cleanupTimer) {
+      clearTimeout(this.cleanupTimer);
+      this.cleanupTimer = null;
+    }
+
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
@@ -1593,7 +2148,8 @@ export class MiPlaySession {
       this.ctrl?.close();
     } catch { /* ignore */ }
     // 等 CLOSE 落地
-    setTimeout(() => {
+    this.cleanupTimer = setTimeout(() => {
+      this.cleanupTimer = null;
       this.ctrl?.destroy();
       this.rtspSocket?.destroy();
       this.audioSocket?.destroy();
@@ -1602,7 +2158,14 @@ export class MiPlaySession {
       this.multiAudioSocket?.destroy();
       this.listener?.close();
       this.timerServer?.stop();
-      this.phase = 'stopped';
+      /*
+       * **不要把 `error` 覆盖成 `stopped`。**
+       *
+       * `start()` 失败时先置 `phase = 'error'`，500ms 后被这里无条件改成
+       * `'stopped'`，错误态就被吞了——`this.error` 的文案还在，但
+       * `phase` 已经不是 `error`，界面和轮询都会把它当成正常结束。
+       */
+      if (this.phase !== 'error') this.phase = 'stopped';
     }, this.cfg.gracefulCloseMs);
   }
 }

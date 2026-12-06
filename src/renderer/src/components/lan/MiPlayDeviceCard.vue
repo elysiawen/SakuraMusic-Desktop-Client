@@ -75,14 +75,55 @@ const adapter = computed<LanCardAdapter>(() => {
      * `undefined`（还没读到）和 `0`（真的静音）必须分开，所以用 `??` 而不是 `||`。
      */
     volume: st?.volume === undefined ? null : Math.round(st.volume),
-    muted: false,
-    casting: miplay.activeId === id,
+    /*
+     * 静音状态只能从音量推导。
+     *
+     * MiPlay **没有独立的静音命令**——`SET_VOLUME(0x000c)` 只有音量值，
+     * 静音就是把音量设成 0。所以协议层没有 `muted` 这个字段可读。
+     *
+     * 之前这里硬编码 `false`，后果是图标永远显示「音量」、点击永远走
+     * 「静音」分支：用户点了静音图标不变，再点一次还是「静音」，
+     * 看起来像按钮坏了。
+     *
+     * `volume === 0` 就当静音。读到 `undefined`（还没读到）时不算静音，
+     * 否则刚连上会闪一下静音图标。
+     */
+    muted: st?.volume === 0,
+    /*
+     * 这台设备是否在投放集合里。
+     *
+     * 多设备时可能同时投好几台，每张卡片各自判断。
+     * 之前是 `miplay.activeId === id`——那只认主设备，第二台开始
+     * 卡片不会显示「投放中」。
+     */
+    casting: miplay.activeIds.includes(id),
     // 推流模式下没有直连/代理的概念
     lastRoute: null,
     stateCover: null,
-    // MiPlay 没有「设备收到了 URL 但没播」那种卡住，phase 就是真相
-    looksStalled: st?.phase === 'error' || st?.phase === 'stopped',
-    castCurrent: () => miplay.castCurrent(id),
+    /*
+     * 只把 `error` 算卡住。
+     *
+     * `stopped` 是**正常结束**（这首放完了、或者用户退出投放），
+     * 不是异常。之前把它也算进来，卡片上会挂一条黄色警告条，
+     * 用户看到的像是「出错了」——但那时设备只是放完了。
+     *
+     * 设备**意外断开**走的是统一 toast（见 `miplay.ts` 的
+     * `onSessionEnded`），不在卡片里提示。
+     */
+    looksStalled: st?.phase === 'error',
+    castCurrent: () => {
+      /*
+       * 已经在投别的设备 → 追加这一台，不打断现有的。
+       *
+       * 这是多设备投放的主要入口：用户先点一台开始投，再点另一台
+       * 的「投放」，两台一起放。第一次点击走完整投送流程。
+       */
+      if (miplay.activeIds.length > 0 && !miplay.activeIds.includes(id)) {
+        void miplay.addTarget(id);
+        return;
+      }
+      void miplay.castCurrent(id);
+    },
     toggle: () => miplay.toggle(),
     seek: (seconds: number) => miplay.seek(seconds),
     setVolume: (value) => miplay.setVolume(value),
@@ -158,7 +199,7 @@ const displayMeta = computed(() => {
   <LanDeviceControls
     :name="displayName"
     :meta="displayMeta"
-    icon="cast"
+    icon="miplay"
     :adapter="adapter"
     stall-hint="主进程推流已停止。如果这台设备之前能正常投送，重新扫描后再试一次。"
   />

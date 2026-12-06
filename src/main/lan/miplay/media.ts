@@ -146,7 +146,19 @@ export function pcrPacket(pcr27Mhz: number): Buffer {
  * —— 因为 3 + 7 恰好等于 1+1+5+2+1 的凑整。这里写成展开形式，避免再被误读。
  */
 export function pesFromAdts(adts: Buffer, pts90k: number): Buffer {
-  const pts = pts90k & 0x1ffffffff; // 33 位
+  /*
+   * PTS 是 33 位，要按 2^33 取模。
+   *
+   * `pts90k & 0x1ffffffff` 是错的：JS 的位运算会先把操作数转成 32 位
+   * 有符号整数，而 `0x1ffffffff | 0 === -1`，所以这行等价于
+   * `ToInt32(pts90k)`——**第 33 位被丢掉**。
+   *
+   * 触发条件是 `pts90k > 2^32`，即媒体位置超过 47700 秒（13.2 小时）。
+   * 当前音乐场景不可达，但注释明确写「33 位」，实现要对得上，
+   * 免得以后加长音频/视频时踩。
+   */
+  const PTS_MOD = 0x200000000; // 2^33
+  const pts = ((pts90k % PTS_MOD) + PTS_MOD) % PTS_MOD;
   const HEADER_DATA_LEN = 7; // PTS(5) + ff ff
   // PES_packet_length 从 stream_id 起算，不含 3 字节 start code
   const pesLen = 3 + HEADER_DATA_LEN + adts.length;

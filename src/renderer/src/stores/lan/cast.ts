@@ -9,7 +9,15 @@ import { EvidenceBook } from './evidence';
 import { createFanoutOutput, isGroupOutput } from './fanout';
 import type { RemoteOutput, RemoteStatus } from './output';
 import { createLanPoller, createScanGate } from './polling';
-import { deviceHost, isFree, setBusy } from './occupancy';
+import {
+  busyOwner,
+  confirmTakeover,
+  deviceHost,
+  isFree,
+  registerStopper,
+  setBusy,
+  stopOwner,
+} from './occupancy';
 import { resumeAt } from './resume';
 
 /**
@@ -70,6 +78,17 @@ export const useCastStore = defineStore('cast', () => {
     setBusy('cast', hosts);
   });
 
+  /*
+   * 注册「按 host 退出」。
+   *
+   * 别的协议想抢这台设备时，`occupancy` 会回调这里让我们先退。
+   * Cast 的 id 不是 host，要反查 `renderers` 找到对应那台的 id。
+   */
+  registerStopper('cast', async (host) => {
+    const device = renderers.value.find((r) => deviceHost(r) === host);
+    if (device && activeIds.value.includes(device.id)) await release(device.id);
+  });
+
   /** 主设备 id：第一个选中的那台。 */
   const activeId = computed<string | null>(() => activeIds.value[0] ?? null);
   /** 正在投放的曲目（本地记录，设备回读只有标题）。 */
@@ -77,6 +96,47 @@ export const useCastStore = defineStore('cast', () => {
 
   /** 各设备的状态，key 是设备 id。 */
   const statuses = ref<Record<string, CastNowPlaying>>({});
+
+  /**
+   * 已经**断开**（意外退出）的设备 id。
+   *
+   * 和「播完」分开记：断开之后 `statuses` 里没数据了，`stopped`
+   * 只能返回 false，播放器既不会切歌也不会退出——就卡在那儿。
+   *
+   * 记在这里，`outputFor().lost` 读到就交给播放器彻底退出投放。
+   */
+  const lostIds = ref<Set<string>>(new Set());
+
+  /*
+   * 订阅「会话异常结束」。
+   *
+   * 设备意外退出时主进程会推这个事件。这里做三件事：
+   *   1. 弹 toast 告诉用户为什么停了
+   *   2. 把这台从 `activeIds` 摘掉（卡片立刻回到「投放」按钮）
+   *   3. 删掉它的 status 缓存
+   *
+   * 不调 `release()`：主进程那边会话已经没了，再发 stop 是打空。
+   *
+   * **位置必须在 `statuses` 定义之后**：回调里用到了它，
+   * 放到前面虽然类型检查能过（闭包延迟求值），但事件早到时
+   * 会撞上 `const` 的 TDZ。
+   */
+  window.sakura.cast.onSessionEnded((id, reason) => {
+    // 只对正在投的设备提示：已经退出过的设备断开会推一堆无用的 toast
+    if (activeIds.value.includes(id)) {
+      // 走全局 toast，不在设备卡片里显示
+      toast.error(`设备意外断开：${reason}`);
+      /*
+       * 先标记断开，再摘 `activeIds`。
+       *
+       * `outputFor().lost` 要靠这个标记，而 `activeIds` 一变，
+       * `alive` 立刻是 false，播放器那边的分支会先看到「设备不在了」。
+       */
+      lostIds.value = new Set([...lostIds.value, id]);
+      activeIds.value = activeIds.value.filter((item) => item !== id);
+    }
+    delete statuses.value[id];
+  });
 
   /**
    * 正在投送中的设备。
@@ -205,11 +265,78 @@ export const useCastStore = defineStore('cast', () => {
     }
     const ids = (Array.isArray(deviceIds) ? deviceIds : [deviceIds]).filter(Boolean);
     if (ids.length === 0) return false;
+
+    /*
+     * 重新投这些设备时清掉「断开」标记。
+     *
+     * 标记是给播放器看的「别切歌，退出投放」信号。不清的话，
+     * 用户重连成功之后 `lost` 仍然是 true，播放器会立刻又退出。
+     */
+    if (ids.some((id) => lostIds.value.has(id))) {
+      const next = new Set(lostIds.value);
+      for (const id of ids) next.delete(id);
+      lostIds.value = next;
+    }
+
+    /*
+     * 先问一句：这些设备里有没有正被别的协议占着的？
+     *
+     * 一台小米电视同时支持三个协议，用户可能在妙播上放着，又想用
+     * Cast 推。直接抢会让老会话断得莫名其妙，所以问清楚再动手。
+     */
+    if (!(await confirmTakeovers('cast', ids))) return false;
+
     /*
      * 走 attachRemote 而不是直接 castTrack：设备接管本机播放器后，
      * 控制条的播放/暂停/进度/切歌都会转给它，而不是各放各的。
      */
-    return player.attachRemote(outputFor(ids));
+    const attached = await player.attachRemote(outputFor(ids));
+    if (!attached) {
+      /*
+       * **把刚建立的会话收掉。**
+       *
+       * `attachRemote` 内部已经逐台 `playTrack` → `castTrack` 建好了
+       * 会话（设备的接收器真的被 LOAD 了）。直接返回的话：
+       * 会话留在主进程、设备继续播，而 `activeIds` 没设、卡片显示
+       * 「未投放」——用户看到的和实际状态不一致。
+       *
+       * 收掉之后「投放失败」的提示和设备的真实状态就对上了。
+       */
+      await Promise.all(
+        ids.map(async (item) => {
+          try {
+            await window.sakura.cast.release(item);
+          } catch { /* 会话可能本来就没建起来 */ }
+          delete statuses.value[item];
+        }),
+      );
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * 多设备投送前的接管检查。
+   *
+   * 逐台问，任何一台被拒绝就整体中止——多设备投放是「一起听」的
+   * 语义，少一台和用户点的按钮预期不符。
+   */
+  async function confirmTakeovers(protocol: string, ids: string[]): Promise<boolean> {
+    for (const id of ids) {
+      const device = renderers.value.find((r) => r.id === id);
+      const host = deviceHost(device ?? {});
+      const name = device?.name || id;
+      if (!(await confirmTakeover(protocol, host, name))) {
+        console.log('[Cast] 用户取消接管:', name);
+        return false;
+      }
+      const owner = busyOwner(host);
+      if (owner && owner !== protocol) {
+        console.log(`[Cast] 让 ${owner} 退出 ${name}`);
+        await stopOwner(host!, owner);
+      }
+    }
+    return true;
   }
 
   /** 投一首指定的歌。 */
@@ -283,6 +410,29 @@ export const useCastStore = defineStore('cast', () => {
   function dropDevice(deviceId: string, silent = false): void {
     if (!activeIds.value.includes(deviceId)) return;
     const name = renderers.value.find((item) => item.id === deviceId)?.name ?? '设备';
+
+    /*
+     * 标记「断开」。
+     *
+     * `silent=true` 是用户主动退出这台，不算断开——那时候播放器
+     * 会正常走 `removeRemoteTarget`，不需要额外的退出信号。
+     *
+     * `silent=false` 是轮询连续失败（`onGiveUp`），这才是「意外退出」。
+     *
+     * **必须和 DLNA 的 `dropRenderer` 保持一致。**
+     * 之前这里漏了这一步：设备断线被轮询摘掉后 `lost` 仍是 false，
+     * 而 `stopped` 在状态被删后返回 true（见 `outputFor`），
+     * 播放器于是把它当成「这首放完了」，继续切下一首——
+     * 正是 MiPlay 那边修过的同一个毛病。
+     *
+     * **顺序：先标 `lost`，再摘 `activeIds`。**
+     * `activeIds` 一变，`alive` 立刻是 false，播放器那边的分支
+     * 会先看到「设备不在了」。
+     */
+    if (!silent) {
+      lostIds.value = new Set([...lostIds.value, deviceId]);
+    }
+
     activeIds.value = activeIds.value.filter((id) => id !== deviceId);
     book.forget(deviceId);
 
@@ -595,6 +745,17 @@ export const useCastStore = defineStore('cast', () => {
         return activeIds.value.includes(deviceId);
       },
 
+      /**
+       * 设备断开（不是播完）。
+       *
+       * Cast 的 `stopped` 在无状态时返回 `false`，所以不会像 MiPlay
+       * 那样无限切歌；但设备已经没了，播放器该退出投放而不是
+       * 继续对着一个死会话轮询。
+       */
+      get lost(): boolean {
+        return lostIds.value.has(deviceId);
+      },
+
       get muted(): boolean {
         return statuses.value[deviceId]?.muted === true;
       },
@@ -629,40 +790,75 @@ export const useCastStore = defineStore('cast', () => {
     };
   }
 
-  /** 退出投放：停掉所有设备上的接收器。 */
-  async function release(): Promise<void> {
-    const ids = [...activeIds.value];
+  /**
+   * 退出投放：停掉所有设备上的接收器。
+   *
+   * @param id 只退这一台；不传则退出全部
+   */
+  async function release(id?: string): Promise<void> {
+    const all = [...activeIds.value];
+    if (all.length === 0) return;
+    // 指定了 id 但它不在投放列表里 → 什么都不做（见 miplay.release 的说明）
+    if (id !== undefined && !all.includes(id)) return;
+    const ids = id ? all.filter((item) => item === id) : all;
     if (ids.length === 0) return;
-    stopPolling();
+    const remaining = all.filter((item) => !ids.includes(item));
+    const single = id !== undefined && remaining.length > 0;
 
     /*
-     * 正在接管播放器时交给 detachRemote 收尾：它内部会调
-     * `output.release()`，那里已经做了 stop + 清状态。
-     * 这里再 stop 一次就是对同一台设备发两遍停止指令。
+     * 正在接管播放器时交给 `player` 收尾，**收完直接返回**。
+     *
+     * 两条子路径都由 player 侧完整处理了「停设备 + 清状态」：
+     *
+     *   - 只退一台 → `removeRemoteTarget` → `child.release()`
+     *     （`outputFor().release()` 里已经发 stop、摘 activeIds、删 statuses）
+     *   - 全退     → `detachRemote` → `fanout.release()` → 每台 `child.release()`
+     *
+     * 之前这里收完还往下走，又发了一遍 `window.sakura.cast.release()`
+     * ——同一台设备收到两条 Stop。设备端第二条会报错，日志里一片红，
+     * 而且 `activeIds.value = remaining` 是在 `outputFor.release()`
+     * 已经改过 `activeIds` 之后才执行的，拿的是**进函数时的旧快照**，
+     * 会把中途新加的设备覆盖掉。
      *
      * 用 `targets` 判断而不是 `id`：多设备时 `remote.id` 是合成值。
      */
-    if (player.remote?.targets.some((id) => ids.includes(id))) {
-      await player.detachRemote(false);
+    if (player.remote?.targets.some((item) => ids.includes(item))) {
+      if (!single) stopPolling();
+      if (single) {
+        /*
+         * 只退一台：`removeRemoteTarget` 只摘那一台，其余继续放。
+         * 不能走 `detachRemote`——那会把还在放的设备一起停掉。
+         */
+        for (const item of ids) {
+          await player.removeRemoteTarget(item).catch(() => { /* 已摘 */ });
+        }
+      } else {
+        await player.detachRemote(false);
+      }
       return;
     }
 
+    stopPolling();
+
     // 并发停：串行要等好几轮往返，用户点完设备还在响。
     await Promise.all(
-      ids.map(async (id) => {
+      ids.map(async (item) => {
         try {
-          await window.sakura.cast.release(id);
+          await window.sakura.cast.release(item);
         } catch {
           // 设备可能已经断开，退出投放不需要报错打扰用户。
         }
-        book.forget(id);
+        book.forget(item);
       }),
     );
-    activeIds.value = [];
-    castingTrack.value = null;
-    lastRoute.value = null;
+
+    activeIds.value = remaining;
+    if (remaining.length === 0) {
+      castingTrack.value = null;
+      lastRoute.value = null;
+    }
     const next = { ...statuses.value };
-    for (const id of ids) delete next[id];
+    for (const item of ids) delete next[item];
     statuses.value = next;
   }
 

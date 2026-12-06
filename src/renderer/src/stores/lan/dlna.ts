@@ -13,7 +13,15 @@ import { EvidenceBook } from './evidence';
 import { createFanoutOutput, isGroupOutput } from './fanout';
 import type { RemoteOutput, RemoteStatus } from './output';
 import { createLanPoller, createScanGate } from './polling';
-import { deviceHost, isFree, setBusy } from './occupancy';
+import {
+  busyOwner,
+  confirmTakeover,
+  deviceHost,
+  isFree,
+  registerStopper,
+  setBusy,
+  stopOwner,
+} from './occupancy';
 import { resumeAt } from './resume';
 
 /**
@@ -109,6 +117,17 @@ export const useDlnaStore = defineStore('dlna', () => {
    */
   const activeIds = ref<string[]>([]);
 
+  /**
+   * 已经**断开**（轮询连续失败被摘掉）的设备 id。
+   *
+   * 和「播完」分开记：`dropRenderer` 把设备摘掉之后 `nowPlaying`
+   * 里没数据了，`stopped` 返回 false，播放器既不会切歌也不会退出——
+   * 就卡在最后一帧上。
+   *
+   * 记在这里，`outputFor().lost` 读到就交给播放器彻底退出投放。
+   */
+  const lostIds = ref<Set<string>>(new Set());
+
   /*
    * 向跨协议登记表报备：这些设备现在归 DLNA 独占。
    *
@@ -122,6 +141,17 @@ export const useDlnaStore = defineStore('dlna', () => {
       .map((id) => deviceHost(renderers.value.find((r) => r.id === id) ?? {}))
       .filter((h): h is string => !!h);
     setBusy('dlna', hosts);
+  });
+
+  /*
+   * 注册「按 host 退出」。
+   *
+   * 别的协议想抢这台设备时，`occupancy` 会回调这里让我们先退。
+   * DLNA 的 id 是 UDN 拼的 key，不是 host，要反查 `renderers`。
+   */
+  registerStopper('dlna', async (host) => {
+    const device = renderers.value.find((r) => deviceHost(r) === host);
+    if (device && activeIds.value.includes(device.id)) await release(device.id);
   });
 
   /** 主设备 id：第一个选中的那台。没在投时为 null。 */
@@ -293,11 +323,78 @@ export const useDlnaStore = defineStore('dlna', () => {
     }
     const ids = (Array.isArray(rendererIds) ? rendererIds : [rendererIds]).filter(Boolean);
     if (ids.length === 0) return false;
+
+    /*
+     * 先问一句：这些设备里有没有正被别的协议占着的？
+     *
+     * 一台小米电视同时支持三个协议，用户可能在妙播上放着，又想用
+     * DLNA 推。直接抢会让老会话断得莫名其妙，所以问清楚再动手。
+     */
+    if (!(await confirmTakeovers('dlna', ids))) return false;
+
+    /*
+     * 重新投这些设备时清掉「断开」标记。
+     *
+     * 标记是给播放器看的「别切歌，退出投放」信号。不清的话，
+     * 用户重连成功之后 `lost` 仍然是 true，播放器会立刻又退出。
+     */
+    if (ids.some((id) => lostIds.value.has(id))) {
+      const next = new Set(lostIds.value);
+      for (const id of ids) next.delete(id);
+      lostIds.value = next;
+    }
+
     /*
      * 走 attachRemote 而不是直接 castTrack：这样设备会**接管**本机播放器，
      * 之后控制条的播放/暂停/进度/切歌都会转给它，而不是各放各的。
      */
-    return player.attachRemote(outputFor(ids));
+    const attached = await player.attachRemote(outputFor(ids));
+    if (!attached) {
+      /*
+       * **把刚投出去的设备停掉。**
+       *
+       * `attachRemote` 内部已经逐台 `playTrack` → `castTrack` 发了
+       * `SetAVTransportURI` + `Play`（设备真的开始放了）。直接返回的话
+       * `activeIds` 没设、卡片显示「未投放」，设备却还在响——用户看到的
+       * 和实际状态不一致，而且再点一次投放会重复下发一遍。
+       */
+      await Promise.all(
+        ids.map(async (item) => {
+          try {
+            await api().stop(item);
+          } catch { /* 设备可能本来就没起来 */ }
+          book.forget(item);
+          lastPosition.delete(item);
+          delete nowPlaying.value[item];
+        }),
+      );
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * 多设备投送前的接管检查。
+   *
+   * 逐台问，任何一台被拒绝就整体中止——多设备投放是「一起听」的
+   * 语义，少一台和用户点的按钮预期不符。
+   */
+  async function confirmTakeovers(protocol: string, ids: string[]): Promise<boolean> {
+    for (const id of ids) {
+      const device = renderers.value.find((r) => r.id === id);
+      const host = deviceHost(device ?? {});
+      const name = device?.name || id;
+      if (!(await confirmTakeover(protocol, host, name))) {
+        console.log('[DLNA] 用户取消接管:', name);
+        return false;
+      }
+      const owner = busyOwner(host);
+      if (owner && owner !== protocol) {
+        console.log(`[DLNA] 让 ${owner} 退出 ${name}`);
+        await stopOwner(host!, owner);
+      }
+    }
+    return true;
   }
 
   async function castTrack(rendererId: string, track: UnifiedTrack): Promise<boolean> {
@@ -466,6 +563,20 @@ export const useDlnaStore = defineStore('dlna', () => {
   function dropRenderer(rendererId: string, silent = false): void {
     if (!activeIds.value.includes(rendererId)) return;
     const name = renderers.value.find((item) => item.id === rendererId)?.name ?? '设备';
+
+    /*
+     * 标记「断开」。
+     *
+     * `silent=true` 是用户主动退出这台，不算断开——那时候播放器
+     * 会正常走 `removeRemoteTarget`，不需要额外的退出信号。
+     *
+     * `silent=false` 是轮询连续失败（`onGiveUp`）或设备掉线，
+     * 这才是「意外退出」，要让播放器彻底退出投放而不是卡住。
+     */
+    if (!silent) {
+      lostIds.value = new Set([...lostIds.value, rendererId]);
+    }
+
     activeIds.value = activeIds.value.filter((id) => id !== rendererId);
     book.forget(rendererId);
     lastPosition.delete(rendererId);
@@ -635,36 +746,69 @@ export const useDlnaStore = defineStore('dlna', () => {
     }
   }
 
-  /** 退出投放：停掉所有设备并清空本地状态。 */
-  async function release(): Promise<void> {
-    const ids = [...activeIds.value];
-    stopPolling();
+  /**
+   * 退出投放：停掉设备并清空本地状态。
+   *
+   * @param id 只退这一台；不传则退出全部
+   */
+  async function release(id?: string): Promise<void> {
+    const all = [...activeIds.value];
+    if (all.length === 0) return;
+    // 指定了 id 但它不在投放列表里 → 什么都不做（见 miplay.release 的说明）
+    if (id !== undefined && !all.includes(id)) return;
+    const ids = id ? all.filter((item) => item === id) : all;
+    if (ids.length === 0) return;
+    const remaining = all.filter((item) => !ids.includes(item));
+    const single = id !== undefined && remaining.length > 0;
 
     /*
-     * 正在接管播放器时，交给 detachRemote 收尾：它内部会调
-     * `output.release()`，那里已经做了 stop + 清状态。
-     * 这里再 stop 一次就是对同一台设备发两遍停止指令。
+     * 正在接管播放器时交给 `player` 收尾，**收完直接返回**。
+     *
+     * 两条子路径都由 player 侧完整处理了「停设备 + 清状态」：
+     *
+     *   - 只退一台 → `removeRemoteTarget` → `child.release()`
+     *     （`outputFor().release()` 里已经发 stop、摘 activeIds、删 statuses）
+     *   - 全退     → `detachRemote` → `fanout.release()` → 每台 `child.release()`
+     *
+     * 之前这里收完还往下走，又发了一遍 `api().stop()`
+     * ——同一台设备收到两条 Stop。而且 `activeIds.value = remaining`
+     * 是在 `outputFor.release()` 已经改过 `activeIds` 之后才执行的，
+     * 拿的是**进函数时的旧快照**，会把中途新加的设备覆盖掉。
      *
      * 用 `targets` 判断而不是 `id`：多设备时 `remote.id` 是合成值。
      */
-    if (ids.length > 0 && player.remote?.targets.some((id) => ids.includes(id))) {
-      await player.detachRemote(false);
+    if (player.remote?.targets.some((item) => ids.includes(item))) {
+      if (single) {
+        /*
+         * 只退一台：`removeRemoteTarget` 只摘那一台，其余继续放。
+         * 不能走 `detachRemote`——那会把还在放的设备一起停掉。
+         */
+        for (const item of ids) {
+          await player.removeRemoteTarget(item).catch(() => { /* 已摘 */ });
+        }
+      } else {
+        stopPolling();
+        await player.detachRemote(false);
+      }
       return;
     }
 
-    activeIds.value = [];
-    castingTrack.value = null;
-    lastRoute.value = null;
-    for (const id of ids) {
-      book.forget(id);
-      lastPosition.delete(id);
+    stopPolling();
+
+    activeIds.value = remaining;
+    if (remaining.length === 0) {
+      castingTrack.value = null;
+      lastRoute.value = null;
     }
-    if (ids.length === 0) return;
+    for (const item of ids) {
+      book.forget(item);
+      lastPosition.delete(item);
+    }
     // 并发停：串行要等好几轮往返，用户点完电视还在响。
     await Promise.all(
-      ids.map(async (id) => {
+      ids.map(async (item) => {
         try {
-          await api().stop(id);
+          await api().stop(item);
         } catch {
           // 设备可能已经掉线，退出投放这件事本身仍然算完成。
         }
@@ -834,6 +978,17 @@ export const useDlnaStore = defineStore('dlna', () => {
        */
       get alive(): boolean {
         return activeIds.value.includes(rendererId);
+      },
+
+      /**
+       * 设备断开（轮询连续失败被摘掉），不是正常播完。
+       *
+       * DLNA 的 `stopped` 在无状态时返回 `false`，所以不会像 MiPlay
+       * 那样无限切歌；但设备已经没了，播放器既不切歌也不退出，
+       * 就卡在最后一帧上。这个信号让它彻底退出投放。
+       */
+      get lost(): boolean {
+        return lostIds.value.has(rendererId);
       },
 
       get muted(): boolean {

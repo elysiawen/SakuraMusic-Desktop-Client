@@ -58,6 +58,14 @@ export class CastManager {
   /** 最近一次监听失败的原因（端口占用等）。空串表示正常。 */
   private listenError = '';
 
+  /**
+   * 会话异常结束回调（设备退出、socket 断开）。
+   *
+   * 由 IPC 层挂上，把原因推给渲染进程弹 toast。
+   * 不挂也能用——渲染侧轮询会发现设备没了，但用户不知道原因。
+   */
+  onSessionEnded?: (id: string, reason: string) => void;
+
   /** 开始监听通告。关掉时必须调 stopWatching。 */
   startWatching(): void {
     if (this.watcher) return;
@@ -105,6 +113,32 @@ export class CastManager {
    * 不会覆盖它们的名字/型号——mDNS 那边的元数据更准。
    */
   async discover(timeoutMs = 2500): Promise<CastRendererInfo[]> {
+    /*
+     * **并发去重。**
+     *
+     * 两轮 discover 同时跑会各自 `bind(5353)`。而 `mdns.ts` 的注释
+     * 自己写了：Windows 上多个 socket 绑同一 UDP 端口时，组播分发
+     * 不保证每个 socket 都收到，后绑的会抢走前面的——于是**正在跑的
+     * 那一轮可能一个包都收不到**，返回空列表。同时 254 个地址的
+     * 端口扫描会跑两份（508 个并发 socket）。
+     *
+     * 触发场景很常见：面板快速开关、按钮被连点两下。
+     *
+     * DLNA 侧早就有这个保护（`RendererManager.discovering`），Cast 漏了。
+     */
+    if (this.discovering) return this.discovering;
+
+    const task = this.runDiscover(timeoutMs).finally(() => {
+      this.discovering = null;
+    });
+    this.discovering = task;
+    return task;
+  }
+
+  /** 正在跑的那一轮扫描；用于并发去重。 */
+  private discovering: Promise<CastRendererInfo[]> | null = null;
+
+  private async runDiscover(timeoutMs: number): Promise<CastRendererInfo[]> {
     /*
      * 端口扫描的预算比 mDNS 窗口稍长一点：它是兜底路径，
      * 不能让「mDNS 2.5 秒就回来、扫描还在跑」变成用户眼里的卡顿，
@@ -199,23 +233,81 @@ export class CastManager {
     this.activeTrack = null;
   }
 
+  /**
+   * 正在建立中的会话。
+   *
+   * `sessionFor` 里 `await session.connect()` 会**让出事件循环**，
+   * 这期间同一个设备 id 的第二次调用会看到 `sessions` 里还没有条目，
+   * 于是各建一条 TLS 连接。后一个 `sessions.set` 覆盖前一个，
+   * 前一条连接和它的心跳定时器就再没人关了。
+   *
+   * 表现：连点两下「投放」→ 泄漏一条 TLS 连接 + 一个永不停止的
+   * 5 秒心跳；两次 LAUNCH 让电视重复加载接收器界面；被覆盖的旧会话
+   * 稍后断开时还会把新会话从 map 里删掉（`onDisconnect` 不校验身份），
+   * 之后所有控制指令都变成空操作。
+   *
+   * 用一张 in-flight 表去重：同一个 id 的并发调用共享同一个 Promise。
+   */
+  private readonly pending = new Map<string, Promise<CastSession>>();
+
   /** 取（或建立）到某台设备的会话。 */
   private async sessionFor(id: string): Promise<CastSession> {
     const existing = this.sessions.get(id);
     if (existing && !existing.isClosed) return existing;
 
+    const inFlight = this.pending.get(id);
+    if (inFlight) return inFlight;
+
+    const task = this.openSession(id).finally(() => {
+      this.pending.delete(id);
+    });
+    this.pending.set(id, task);
+    return task;
+  }
+
+  private async openSession(id: string): Promise<CastSession> {
     const info = this.get(id);
     if (!info) throw new Error('设备不在列表里，请先扫描局域网');
 
-    const session = new CastSession({
-      id: info.id,
-      name: info.name,
-      model: info.model,
-      host: info.host,
-      port: info.port,
-    });
-    await session.connect();
-    await session.launch();
+    const session = new CastSession(
+      {
+        id: info.id,
+        name: info.name,
+        model: info.model,
+        host: info.host,
+        port: info.port,
+      },
+      /*
+       * 设备断开 → 摘掉会话并推给渲染进程。
+       *
+       * 必须在构造时传入：`connect()` 期间的断开也要能收到。
+       *
+       * **只删自己。** 不加这个校验的话，一个已经被替换掉的旧会话
+       * 断开时会把 map 里那条健康的新会话删掉——之后 `status()`
+       * 返回 null，播放/暂停/音量全变成空操作，界面却还显示「投放中」。
+       */
+      (reason) => {
+        if (this.sessions.get(id) === session) this.sessions.delete(id);
+        this.onSessionEnded?.(id, reason);
+      },
+    );
+
+    /*
+     * `connect()` 成功但 `launch()` 失败时**必须把连接关掉**。
+     *
+     * `connect()` 已经把 socket 设好、心跳也起来了。`launch()` 抛错后
+     * 这个 session 既没进 `sessions`，也没有任何引用能再关它——
+     * 连接和定时器就永久泄漏，设备侧接收器连接一直挂着。
+     * 下次投放还会再建一条，逐次累积。
+     */
+    try {
+      await session.connect();
+      await session.launch();
+    } catch (error) {
+      session.close();
+      throw error;
+    }
+
     this.sessions.set(id, session);
     return session;
   }

@@ -5,7 +5,15 @@ import { useToast } from '@/composables/useToast';
 import { usePlayerStore } from '@/stores/player';
 import type { RemoteOutput, RemoteStatus } from './output';
 import type { UnifiedTrack } from '@/api/types';
-import { setBusy } from './occupancy';
+import {
+  busyOwner,
+  confirmTakeover,
+  deviceHost,
+  registerStopper,
+  setBusy,
+  stopOwner,
+} from './occupancy';
+import { createFanoutOutput } from './fanout';
 
 /**
  * 小米妙播渲染进程 store。
@@ -27,7 +35,7 @@ export const useMiPlayStore = defineStore('miplay', () => {
 
   function setEnabled(next: boolean): void {
     enabled.value = next;
-    if (!next && activeId.value) {
+    if (!next && activeIds.value.length > 0) {
       // 关掉时停投放
       void release();
     }
@@ -52,8 +60,22 @@ export const useMiPlayStore = defineStore('miplay', () => {
   const error = ref('');
   const listenError = ref('');
 
-  /** 当前正在投送的设备 id（MiPlay 初期单设备，不是数组）。 */
-  const activeId = ref<string | null>(null);
+  /**
+   * 正在投送的设备 id 列表（空数组 = 没在投）。
+   *
+   * **多设备支持的关键改动。**
+   *
+   * 之前是 `ref<string | null>` 单值，注释写「多设备组播是后续扩展」。
+   * 现在改成数组，配合 `createFanoutOutput` 把多台设备合成一个 `RemoteOutput`，
+   * `player` 仍然只看到「一台设备」。
+   *
+   * 顺序有意义：第一个是**主设备**，`activeId` 取它。
+   * 主设备决定控制条的进度、`stopped` 判定等单设备语义。
+   */
+  const activeIds = ref<string[]>([]);
+
+  /** 主设备 id：第一个选中的那台。没在投时为 null。 */
+  const activeId = computed<string | null>(() => activeIds.value[0] ?? null);
 
   /** 各设备的运行期状态（兜底轮询缓存）。 */
   const statuses = ref<Record<string, MiPlayRuntimeStatus>>({});
@@ -74,22 +96,87 @@ export const useMiPlayStore = defineStore('miplay', () => {
     statuses.value[id] = { ...prev, volume };
   });
 
-  /** 有没有一台正在投送（按钮禁用）。 */
-  const casting = computed(() => activeId.value !== null);
+  /*
+   * 订阅「会话异常结束」。
+   *
+   * 设备意外退出时主进程会推这个事件。这里做三件事：
+   *   1. 弹 toast 告诉用户为什么停了（而不是界面静默停在「正在播放」）
+   *   2. 把这台从 `activeIds` 摘掉（卡片立刻回到「投放」按钮）
+   *   3. 删掉它的 status 缓存
+   *
+   * 不调 `release()`：主进程那边会话已经没了，再发 CLOSE 是打空。
+   * `activeIds` 清空后 coordinator 的 watcher 会停管线、恢复本机声音。
+   */
+  /**
+   * 已经**断开**（意外退出）的设备 id。
+   *
+   * 和「播完」分开记：`activeIds` 里没有它、`statuses` 里也没有它，
+   * 光看这两处只能得出「停了」，而「停了」在播放器眼里等于
+   * 「这一首放完了，切下一首」——于是无限跳歌。
+   *
+   * 记在这里，`outputFor().lost` 读到就把信号交给播放器，
+   * 让它彻底退出投放而不是继续切歌。
+   */
+  const lostIds = ref<Set<string>>(new Set());
 
-  /** registry 接口：activeIds 数组（单元素或空）。 */
-  const activeIds = computed<string[]>(() => (activeId.value ? [activeId.value] : []));
+  window.sakura.miplay.onSessionEnded((id, reason) => {
+    console.log('[MiPlay] 收到 session-ended', id, reason, 'activeIds=', [...activeIds.value]);
+    /*
+     * 只在**正在投送**的设备上提示。
+     *
+     * 已经退出过的设备断开会推一堆无用 toast——用户早就知道它断了。
+     */
+    if (activeIds.value.includes(id)) {
+      /*
+       * 走全局 toast（`useToast` → App.vue 的 ToastHost），
+       * 不在设备卡片里显示。
+       *
+       * 卡片里那条是 `stall-hint`，语义是「这台设备状态不对，重新扫描试试」，
+       * 和「设备意外断开了」不是一回事。混在一起用户会以为要重新扫描。
+       */
+      toast.error(`设备意外断开：${reason}`);
+    }
+
+    /*
+     * **先标记断开，再摘 `activeIds`。**
+     *
+     * 顺序不能反：`outputFor().lost` 要靠这个标记，而
+     * `activeIds` 一变，`outputFor().alive` 立刻就是 false，
+     * 播放器那边的分支会先看到「设备不在了」。
+     *
+     * 标记留着不删——下次重新投这台设备时由 `cast()` 清掉。
+     */
+    lostIds.value = new Set([...lostIds.value, id]);
+
+    if (activeIds.value.includes(id)) {
+      activeIds.value = activeIds.value.filter((item) => item !== id);
+    }
+    delete statuses.value[id];
+  });
+
+  /** 有没有设备正在投送（按钮禁用）。 */
+  const casting = computed(() => activeIds.value.length > 0);
 
   /*
-   * 向跨协议登记表报备：这台设备现在归 MiPlay 独占。
+   * 向跨协议登记表报备：这些设备现在归 MiPlay 独占。
    *
    * MiPlay 的设备同一时间只接受**一个**控制连接（8899）。DLNA / Cast
    * 的轮询要是同时问它，轻则投送卡顿，重则会话被踢掉。
    *
-   * MiPlay 的 `activeId` 本身就是 host，不用转换。
+   * MiPlay 的设备 id 本身就是 host，不用转换。
    */
-  watch(activeId, (id) => {
-    setBusy('miplay', id ? [id] : []);
+  watch(activeIds, (ids) => {
+    setBusy('miplay', ids);
+  }, { immediate: true });
+
+  /*
+   * 注册「按 host 退出」。
+   *
+   * 别的协议想抢这台设备时，`occupancy` 会回调这里让我们先退。
+   * MiPlay 的设备 id 就是 host，直接当 id 用。
+   */
+  registerStopper('miplay', async (host) => {
+    if (activeIds.value.includes(host)) await release(host);
   });
 
   const activeRenderer = computed(
@@ -157,21 +244,69 @@ export const useMiPlayStore = defineStore('miplay', () => {
    *
    * 音频管线（解码 + 编码）住在 composable 里，store 拿不到它。
    * 用注册回调的方式解耦：seek / 切歌时 store 只负责发信号。
+   *
+   * **多设备时传的是目标列表**：管线只跑一条，AU 广播给所有目标，
+   * 不是每台设备一条管线（那会编码 N 次，CPU 线性增长）。
    */
-  let restartAudio: ((id: string, startMs: number) => void) | null = null;
+  let restartAudio: ((ids: string[], startMs: number) => void) | null = null;
 
-  function setAudioRestarter(fn: (id: string, startMs: number) => void): void {
+  function setAudioRestarter(fn: (ids: string[], startMs: number) => void): void {
     restartAudio = fn;
+  }
+
+  /*
+   * 合并同一轮的「重启管线」请求。
+   *
+   * 多设备投放时 `fanout.playTrack` 会**并发**调每台设备的 `playTrack`。
+   * 如果每台都直接重启管线，第二次 start() 会把第一次的 token 废掉，
+   * 结果一个 AU 都推不上去——表现就是「投两台，一台都没声音」。
+   *
+   * 这里把同一轮的请求收成一个：记下最后一次的起点，下一个微任务里
+   * 统一用当前的 `activeIds` 重启一次。
+   */
+  let pendingRestart: { startMs: number } | null = null;
+  let restartScheduled = false;
+
+  function scheduleRestart(startMs: number): void {
+    pendingRestart = { startMs };
+    if (restartScheduled) return;
+    restartScheduled = true;
+    void Promise.resolve().then(() => {
+      restartScheduled = false;
+      const job = pendingRestart;
+      pendingRestart = null;
+      if (!job) return;
+      const ids = [...activeIds.value];
+      if (ids.length === 0) return;
+      restartAudio?.(ids, job.startMs);
+    });
   }
 
   /* ---------- 投送 ---------- */
 
+  /**
+   * 建一台设备的会话（不改 `activeIds`）。
+   *
+   * 多设备投放时，`playTrack` 会为每台设备各调一次。`activeIds` 由
+   * `castCurrent` 统一设置——逐台往数组里塞会让 `activeIds` 反复变化，
+   * 触发 coordinator 的 watcher 反复启停音频管线。
+   */
   async function cast(id: string, audioSrc?: string): Promise<MiPlayRuntimeStatus> {
+    /*
+     * 重新投这台设备时清掉「断开」标记。
+     *
+     * 标记是给播放器看的「别切歌，退出投放」信号。不清的话，
+     * 用户重连成功之后 `lost` 仍然是 true，播放器会立刻又退出。
+     */
+    if (lostIds.value.has(id)) {
+      const next = new Set(lostIds.value);
+      next.delete(id);
+      lostIds.value = next;
+    }
+
     try {
       const status = await window.sakura.miplay.cast(id, audioSrc);
-      activeId.value = id;
       statuses.value[id] = status;
-      toast.success(`正在投送到 ${renderers.value.find((r) => r.id === id)?.name ?? id}`);
       return status;
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
@@ -196,53 +331,323 @@ export const useMiPlayStore = defineStore('miplay', () => {
   }
 
   /**
-   * 把当前这首投到设备上。
+   * 投放中途追加一台设备。
+   *
+   * 和 `castCurrent` 的区别：**不重启音频管线**。
+   *
+   * 新设备要做两件事：
+   *   1. 建会话（`cast`）——握手、RTSP、PLAY；
+   *   2. 把时钟锚到当前播放位置（`seekToStart`），否则它从 0 开始，
+   *      和已经在放的那台差一大截。
+   *
+   * 然后 `activeIds` 追加它，coordinator 的 watcher 看到集合变化后
+   * 会调 `capture.setTargets()` 把新设备纳入广播——编码游标不动，
+   * 老设备不会被打断。
+   */
+  /**
+   * 正在「追加设备」的标记。
+   *
+   * `addTarget` 会 `cast()` 建会话再 `attachRemote`，而 `attachRemote`
+   * 内部会调 `playTrack`。`playTrack` 看到会话已在，会走「切歌重锚」
+   * 分支 → `scheduleRestart` → **重启共享管线**。
+   *
+   * 后果：已经在放的那台从头开始，用户听到「加第二台，第一台跳回开头」。
+   *
+   * 用这个标记让 `playTrack` 知道这次是追加，不是切歌：
+   * 只锚时钟，不动管线。
+   */
+  let addingTarget = false;
+
+  async function addTarget(id: string): Promise<boolean> {
+    if (activeIds.value.includes(id)) return true;
+
+    const src = currentAudioSrc();
+    if (!src) {
+      toast.error('当前没有可用的音频地址');
+      return false;
+    }
+
+    /*
+     * 追加设备也要问一句。
+     *
+     * 场景：MiPlay 正在投电视 A，用户想再加电视 B，而 B 正被 DLNA 占着。
+     * 这时候 B 需要先让 DLNA 退出，否则妙播在 B 上握手会和 DLNA 的
+     * SOAP 会话打架。
+     */
+    if (!(await confirmTakeovers('miplay', [id]))) return false;
+
+    addingTarget = true;
+    try {
+      try {
+        await cast(id);
+      } catch {
+        return false;
+      }
+
+      /*
+       * 把这一台交给 `player.attachRemote` 去并进当前组。
+       *
+       * **不要自己拼 fanout 再 attach。**
+       *
+       * `attachRemote` 内部已经处理了「已有 remote」的情况：
+       *   - 当前是单台输出 → 升级成 GroupOutput（`addRemoteTarget`）
+       *   - 当前已经是组   → 直接 `add`
+       * 而且它会用 `preciseTime()` 把新设备锚到当前进度。
+       *
+       * 自己 `createFanoutOutput(所有设备)` 再 attach，等于把老设备
+       * **重新包一遍**——`addRemoteTarget` 看到 `remote` 已存在，
+       * 又会把新包的整体当「一台设备」加进去，组里出现嵌套 fanout，
+       * 控制指令被重复下发，音量翻倍、seek 发两次。
+       */
+      const output = outputFor(id);
+      const attached = await player.attachRemote(output);
+      if (!attached) {
+        // 没起来就把会话收掉，别留一个不出声的
+        try {
+          await window.sakura.miplay.release(id);
+        } catch { /* 忽略 */ }
+        delete statuses.value[id];
+        toast.error('这台设备投放失败');
+        return false;
+      }
+
+      /*
+       * 顺序：先 attach 再设 `activeIds`。
+       *
+       * `activeIds` 一变，coordinator 的 watcher 就调 `capture.setTargets()`
+       * 把新设备纳入广播。太早设的话，新设备的会话还在握手，
+       * `pushFrame` 会打空。
+       */
+      activeIds.value = [...activeIds.value, id];
+    } finally {
+      addingTarget = false;
+    }
+
+    const name = renderers.value.find((r) => r.id === id)?.name ?? id;
+    toast.success(`已追加 ${name}`);
+    return true;
+  }
+
+  /**
+   * 把当前这首投到一台或多台设备上。
    *
    * 走 `attachRemote` 而不是直接 `cast()`：设备要**接管**本机播放器，
    * 否则 `player.seek()` 不会下发定位，拖动进度条对设备无效。
    *
-   * 和 Cast/Dlna 一致：
-   *   attachRemote(output) → 内部设 remote → 调 output.playTrack()
-   *                                        → 我们这边建会话
+   * 多设备时用 `createFanoutOutput` 把多个 `outputFor` 合成一个：
+   * `player` 仍然只看到「一台设备」，控制条、进度、音量都自动广播。
+   *
+   * @param idOrIds 单台设备 id，或多台设备 id 数组（第一台是主设备）
    */
-  async function castCurrent(id: string): Promise<void> {
+  /**
+   * 多设备投送前的接管检查。
+   *
+   * 逐台问，不合并成一个弹窗：
+   *
+   *   - 用户可能只同意其中一台（「电视可以抢，音箱别动」）
+   *   - 合并成「有 2 台被占用，是否全部切换」的话，用户没法只切一台
+   *
+   * 任何一台被拒绝就整体中止。理由：多设备投放是「一起听」的语义，
+   * 少一台就变成了「投到剩下那几台」，和用户点的按钮预期不符。
+   * 想只投一台的话，单独点那一台的投放就行。
+   */
+  async function confirmTakeovers(protocol: string, ids: string[]): Promise<boolean> {
+    for (const id of ids) {
+      const device = renderers.value.find((r) => r.id === id);
+      const host = deviceHost(device ?? {});
+      const name = device?.miName || device?.name || id;
+      const ok = await confirmTakeover(protocol, host, name);
+      if (!ok) {
+        console.log('[MiPlay] 用户取消接管:', name);
+        return false;
+      }
+      /*
+       * 用户同意了 → 让占用的协议退出。
+       *
+       * 必须在 `confirmTakeover` 之后、投送之前做：老会话不先退，
+       * 新会话握手时设备还在给老连接发数据，8899 会拒绝或串流。
+       */
+      const owner = busyOwner(host);
+      if (owner && owner !== protocol) {
+        console.log(`[MiPlay] 让 ${owner} 退出 ${name}`);
+        await stopOwner(host!, owner);
+      }
+    }
+    return true;
+  }
+
+  async function castCurrent(idOrIds: string | string[]): Promise<void> {
+    const ids = (Array.isArray(idOrIds) ? idOrIds : [idOrIds]).filter(Boolean);
+    if (ids.length === 0) return;
+
     const src = currentAudioSrc();
     if (!src) {
       toast.error('当前没有可用的音频地址');
       return;
     }
-    console.log('[MiPlay] casting with audioSrc =', src);
 
     /*
-     * 只走 attachRemote 一条路。
+     * 先问一句：这些设备里有没有正被别的协议占着的？
      *
-     * attachRemote 内部：设 remote → 调 output.playTrack() → 我们的
-     * playTrack 建会话 → activeId 变化 → coordinator 的 watcher 起音频管线。
+     * 一台小米电视同时支持 MiPlay / DLNA / Cast。用户在 DLNA 上放着歌，
+     * 又想用妙播推——直接抢会让 DLNA 的会话莫名其妙断掉
+     * （设备的 8899 只接受一个控制连接），所以先问清楚。
      *
-     * 之前这里先自己 cast() 一次、attachRemote 里又走一遍，导致管线
-     * 起了两次：第二次的 stop() 把第一次的 token 废掉，最终一个 AU 都没推上去。
-     * 日志里两条「重新锚定时钟」（67099 / 67225）就是这两次。
+     * 用户同意就把占用的那边停掉，再继续投。
      */
-    const attached = await player.attachRemote(outputFor(id));
+    const ready = await confirmTakeovers('miplay', ids);
+    if (!ready) return;
+
+    console.log('[MiPlay] casting to', ids.join(', '), 'audioSrc =', src);
+
+    const outputs = ids.map((id) => outputFor(id));
+    const output = outputs.length === 1
+      ? outputs[0]!
+      : createFanoutOutput(outputs, {
+          // 一台掉线不影响其余继续放
+          onChildLost: (id) => {
+            console.warn('[MiPlay] 设备掉线:', id);
+            activeIds.value = activeIds.value.filter((item) => item !== id);
+          },
+        });
+
+    /*
+     * **先 attach，再设 `activeIds`。顺序不能反。**
+     *
+     * `attachRemote` 内部会逐台 `playTrack` → `cast()`，每台握手要两三秒。
+     * 而 `activeIds` 一变，coordinator 的 watcher 立刻起音频管线。
+     *
+     * 之前我先设了 `activeIds` 再 attach，结果：
+     *   管线在会话还不存在时就开始编码 → `pushFrame` 找不到会话 → 静默丢弃；
+     *   同时 `waitForDrain` 读到的 `queueDepth` 恒为 0（没有会话），
+     *   背压形同虚设 → 三秒内把整首歌推完，全部丢进虚空。
+     * 用户听到的是「从中间某处开始播」，或者干脆没声音。
+     *
+     * 等 attach 回来（会话都已建立）再设 `activeIds`，管线才会在
+     * 有会话可写的时候启动。
+     */
+    const attached = await player.attachRemote(output);
     if (!attached) {
       console.warn('[MiPlay] 接管播放器失败，进度条将只控制本机');
+      /*
+       * **把刚建立的会话收掉。**
+       *
+       * `attachRemote` 内部已经逐台 `playTrack` → `cast()` 建好了会话
+       * （设备那边真的开始收流了）。这里直接 return 的话：
+       *
+       *   - 会话留在主进程里，设备继续播放；
+       *   - `activeIds` 却没设，卡片显示「未投放」；
+       *   - 用户再点一次投放，`cast()` 会覆盖旧会话（`existing.stop()`），
+       *     又是一轮握手。
+       *
+       * 收掉比留着干净：用户看到的「投放失败」和设备的实际状态一致。
+       */
+      await Promise.all(
+        ids.map(async (item) => {
+          try {
+            await window.sakura.miplay.release(item);
+          } catch { /* 会话可能本来就没建起来 */ }
+          delete statuses.value[item];
+        }),
+      );
+      return;
     }
+
+    activeIds.value = ids;
+
+    const names = ids
+      .map((id) => renderers.value.find((r) => r.id === id)?.name ?? id)
+      .join('、');
+    toast.success(`正在投送到 ${names}`);
   }
 
+  /**
+   * 退出投放。
+   *
+   * @param id 只退出这一台（多设备时用）；不传则退出全部
+   */
   async function release(id?: string): Promise<void> {
-    const target = id ?? activeId.value;
-    if (!target) return;
+    const target = id ?? null;
+    /*
+     * 指定了 id 但它不在投放列表里 → 什么都不做。
+     *
+     * 不守这一下的话，`release('x')` 会让 `remaining` 等于原来的
+     * `activeIds`（等于没退），却仍然往主进程发一次 `release('x')`。
+     * 单次无害，但 stopper 之类的外部调用方传错 id 时行为会很怪。
+     */
+    if (target !== null && !activeIds.value.includes(target)) return;
 
-    // 先摘掉接管，否则 player 还指着这台设备，控制条停在远端模式
-    if (player.remote?.targets.includes(target)) {
-      await player.detachRemote(false);
+    const removing = target ? [target] : [...activeIds.value];
+    if (removing.length === 0) return;
+
+    const remaining = activeIds.value.filter((item) => !removing.includes(item));
+
+    /*
+     * **先清 `activeIds`，再做协议层收尾。**
+     *
+     * 这是「点一次退不干净、要点两下」的根因。
+     *
+     * 之前是 `await player.detachRemote()` → `await miplay.release()` →
+     * 最后才 `activeIds.value = remaining`。而 `detachRemote` 内部
+     * `void output.release()` 是 fire-and-forget，它会立刻走到
+     * `outputFor.release()` 把 `statuses[id]` 删掉。
+     *
+     * 于是中间出现一个状态：`statuses` 里没数据了（卡片显示空），
+     * 但 `activeIds` 还包含这台（卡片仍算「投放中」）。
+     * `deviceCard` 的 `isActive` 读的是 `activeIds`，
+     * 所以卡片停在「投送中」的半死状态——用户看到的就是「没退干净」，
+     * 再点一下才把 `activeIds` 清掉。
+     *
+     * 现在反过来：状态先清（UI 立刻正确），协议收尾放后面慢慢做。
+     * 收尾失败不影响 UI——设备已经不在投放列表里了。
+     */
+    activeIds.value = remaining;
+
+    /*
+     * 交给 `player` 收尾的条件：**要退的那些设备里，有被 player 接管的**。
+     *
+     * 不能只判 `player.remote` 存不存在。`release('A')` 在 remote 只含 B
+     * 时也会进这个分支，然后 `removeRemoteTarget('A')` 因为
+     * `!output.targets.includes('A')` 直接返回——A 的会话永远收不掉。
+     */
+    const owned = player.remote?.targets.some((item) => removing.includes(item)) ?? false;
+
+    if (owned && remaining.length > 0) {
+      /*
+       * 只退一台、还有设备剩下：交给 `removeRemoteTarget` 从组里摘。
+       *
+       * 它内部会 `child.release()`（收掉这台的会话）+ `output.remove(id)`，
+       * 组里只剩一台时才会 `detachRemote`——那种情况在
+       * `remaining.length > 0` 下不会发生（组里必然不止一台）。
+       */
+      for (const item of removing) {
+        await player.removeRemoteTarget(item).catch(() => { /* 已摘 */ });
+      }
+      return;
     }
 
-    try {
-      await window.sakura.miplay.release(target);
-    } catch { /* 忽略 */ }
-    if (activeId.value === target) activeId.value = null;
-    delete statuses.value[target];
+    /*
+     * 全退，或者要退的设备没被 player 接管：
+     * 摘掉接管（退回本机），再逐个收会话。
+     *
+     * `detachRemote` 内部会 `await output.release()`，那已经覆盖了
+     * 「停掉每一台」。但它只处理**组里的**设备，没被接管的那些
+     * 还得自己收——所以下面统一再走一遍。
+     *
+     * 主进程的 `release` 是幂等的（会话不在就直接返回），重复调用无害。
+     */
+    if (owned && player.remote) {
+      await player.detachRemote(false).catch(() => { /* 已摘 */ });
+    }
+
+    await Promise.all(
+      removing.map(async (item) => {
+        try {
+          await window.sakura.miplay.release(item);
+        } catch { /* 忽略 */ }
+        delete statuses.value[item];
+      }),
+    );
   }
 
   /* ---------- 接管播放器 ---------- */
@@ -301,14 +706,36 @@ export const useMiPlayStore = defineStore('miplay', () => {
            */
           const at = Math.max(0, Math.round(startSeconds * 1000));
 
-          if (activeId.value !== deviceId) {
+          /*
+           * 「这台设备有会话吗」的判断。
+           *
+           * 多设备时不能再用 `activeId.value !== deviceId`——那只看主设备。
+           * 用 `statuses` 里有没有这台的状态来判断会话在不在：`cast()` 成功
+           * 后立刻写入，`release()` 时删掉。
+           */
+          const hasSession = statuses.value[deviceId] !== undefined;
+
+          if (!hasSession) {
             /*
              * 首次投送：建会话。
              *
-             * 音频管线由 coordinator 的 `activeId` watcher 启动——
+             * 音频管线由 coordinator 的 `activeIds` watcher 启动——
              * 这里不能再启动一次，否则两条循环同时往一个会话推 AU。
              */
             await cast(deviceId);
+          } else if (addingTarget) {
+            /*
+             * **追加设备**，不是切歌。
+             *
+             * `addTarget` 已经 `cast()` 建好会话，`attachRemote` 走到这里。
+             * 这时共享管线正在给老设备推流——**绝对不能重启**，
+             * 否则老设备从头开始，用户听到「加第二台，第一台跳回开头」。
+             *
+             * 只做一件事：把这台的时钟锚到当前进度，和正在放的对齐。
+             * 管线靠 coordinator 的 `setTargets()` 把它纳入广播，
+             * 编码游标不动。
+             */
+            await window.sakura.miplay.seekToStart(deviceId, at);
           } else {
             /*
              * 切歌（手动下一首 / 自动切歌）：会话已经在。
@@ -345,7 +772,13 @@ export const useMiPlayStore = defineStore('miplay', () => {
              */
             player.playing = true;
             await window.sakura.miplay.play(deviceId);
-            restartAudio?.(deviceId, at);
+            /*
+             * 用 `scheduleRestart` 而不是直接调。
+             *
+             * 多设备时 fanout 会并发调每台的 `playTrack`，直接调会互相
+             * 取消管线（见 `scheduleRestart` 的注释）。
+             */
+            scheduleRestart(at);
           }
           return true;
         } catch (e) {
@@ -354,17 +787,46 @@ export const useMiPlayStore = defineStore('miplay', () => {
         }
       },
 
+      /*
+       * **单台设备的 pause / resume / seek。**
+       *
+       * 不能调外层的 `pausePlayback()` / `seek()`——那两个是**全组广播**，
+       * 而 `fanout` 会逐台调 `child.pause()`，于是 N 台设备变成 N² 次
+       * 下发：点一次暂停，每台收到 N 条 PAUSE。
+       *
+       * 单设备时两者等价（N=1），多设备时差一个数量级。
+       * 全组广播由 `miplay.pausePlayback()` / `miplay.seek()` 负责，
+       * 那是 `toggle()` 和 UI 滑杆走的路径。
+       */
       async pause(): Promise<void> {
-        await pausePlayback();
+        try {
+          await window.sakura.miplay.pause(deviceId);
+        } catch { /* 单台失败不影响其余 */ }
       },
 
       async resume(): Promise<void> {
-        await resumePlayback();
+        try {
+          await window.sakura.miplay.play(deviceId);
+        } catch { /* 单台失败不影响其余 */ }
       },
 
       /** 拖动进度条会走到这里。 */
       async seek(seconds: number): Promise<void> {
-        await seek(seconds);
+        const targetMs = Math.max(0, Math.round(seconds * 1000));
+        try {
+          await window.sakura.miplay.seekToStart(deviceId, targetMs);
+        } catch (e) {
+          console.warn(`[MiPlay] seek 重锚时钟失败 (${deviceId}):`, e);
+        }
+        /*
+         * 重启管线用 `scheduleRestart`，不是直接调。
+         *
+         * fanout 会并发调每台的 `seek`，直接重启会互相取消管线
+         * （见 `scheduleRestart` 的注释）。它内部会合并成一次，
+         * 并对 `activeIds` 里的**所有**设备生效——这正是多设备 seek
+         * 需要的：所有设备用同一个 `targetMs`。
+         */
+        scheduleRestart(targetMs);
       },
 
       status(): RemoteStatus | null {
@@ -383,7 +845,32 @@ export const useMiPlayStore = defineStore('miplay', () => {
       async refresh(): Promise<boolean> {
         try {
           const next = await window.sakura.miplay.status(deviceId);
-          if (!next) return false;
+          if (!next) {
+            /*
+             * 会话没了（主进程已摘掉）。
+             *
+             * 这里要**自己**同步 `activeIds`，不能指望 fanout 的
+             * `onChildLost`：`player.addRemoteTarget` 内部升级成组时
+             * 没有传这个回调（它不知道我们的 store），
+             * 所以那条路径上掉线是静默的。
+             *
+             * 不同步的话，`activeIds` 里留着一台已经没会话的设备：
+             * coordinator 仍把它当目标推 AU（打空），
+             * 卡片也一直显示「投放中」。
+             *
+             * **还要标记 `lost`。** 这条路径比 `onSessionEnded` 更常见：
+             * 主进程的断开事件可能因为各种原因没到（事件比轮询晚、
+             * 或者会话是被 `release` 之外的方式摘掉的），轮询才是
+             * 最终兜底。不标记的话播放器会把它当成「这首放完了」
+             * 一直切歌。
+             */
+            if (activeIds.value.includes(deviceId)) {
+              lostIds.value = new Set([...lostIds.value, deviceId]);
+              activeIds.value = activeIds.value.filter((item) => item !== deviceId);
+            }
+            delete statuses.value[deviceId];
+            return false;
+          }
           statuses.value[deviceId] = next;
           return true;
         } catch {
@@ -391,9 +878,30 @@ export const useMiPlayStore = defineStore('miplay', () => {
         }
       },
 
+      /**
+       * 这台设备是否还在投放组里。
+       *
+       * `fanout` 用它把已退出的设备排除出 `alive()`：被摘掉的设备
+       * `statuses` 可能还留着最后一帧 `streaming`，不排除的话
+       * `stopped` 判定会永远等它——表现是「一首放完就卡住」。
+       */
+      get alive(): boolean {
+        return activeIds.value.includes(deviceId);
+      },
+
+      /**
+       * 设备断开（不是播完）。
+       *
+       * 播放器看到它就不再切下一首，而是彻底退出投放退回本机。
+       * 没有这个信号的话，「设备断了」和「这首放完了」在
+       * `stopped` 上是同一个值，播放器只能一直切歌。
+       */
+      get lost(): boolean {
+        return lostIds.value.has(deviceId);
+      },
+
       get stopped(): boolean {
-        const state = statuses.value[deviceId];
-        if (!state) return true;
+        const state = statuses.value[deviceId];        if (!state) return true;
         /*
          * 三种「停了」：
          *   1. 会话已经停了 / 出错；
@@ -429,6 +937,16 @@ export const useMiPlayStore = defineStore('miplay', () => {
 
       async setMuted(muted: boolean): Promise<void> {
         await window.sakura.miplay.setMuted(deviceId, muted);
+        /*
+         * 回读一次，和上面的 `setVolume` 同理。
+         *
+         * 取消静音会还原到静音前的音量，不回读的话滑杆停在 0、
+         * 图标也还是静音态，用户以为没生效。
+         */
+        try {
+          const next = await window.sakura.miplay.status(deviceId);
+          if (next) statuses.value[deviceId] = next;
+        } catch { /* 会话可能刚好断了 */ }
       },
 
       get volume(): number | null {
@@ -448,11 +966,56 @@ export const useMiPlayStore = defineStore('miplay', () => {
       },
 
       get muted(): boolean {
-        return false;
+        /*
+         * 从音量推导，和卡片同一套逻辑。
+         *
+         * MiPlay 没有独立的静音命令（`SET_VOLUME` 只有音量值），
+         * 静音就是把音量设 0，所以协议层没有 muted 字段可读。
+         *
+         * 之前这里硬编码 `false`，后果是 `fanout` 的「全部静音才算静音」
+         * 永远为假——多设备投放时点静音，控制条图标不变。
+         */
+        return statuses.value[deviceId]?.volume === 0;
       },
 
+      /**
+       * 单台设备的 release。
+       *
+       * 三条路径都会走到这里：
+       *   1. 卡片电源键 → `deviceCard.release()` → `player.removeRemoteTarget()`
+       *      → `child.release()`（就是这里）
+       *   2. `player.detachRemote()` → `void output.release()` → 这里
+       *   3. `miplay.release()` 全退路径 → `window.sakura.miplay.release()`（不经过这里）
+       *
+       * **必须自己同步 `activeIds`。**
+       *
+       * 之前这里只 `delete statuses`，不动 `activeIds`。而卡片电源键走的是
+       * 路径 1——它根本不经过 `miplay.release()`，所以 `activeIds` 永远
+       * 清不掉：封面/歌名（来自 `castingTrack`）继续显示，状态词却因为
+       * `statuses` 已删变成「空闲」。用户看到的就是「点一下没退干净，
+       * 封面还在，要点第二下」。
+       *
+       * 第二下之所以有效：那时 `ownedByPlayer()` 已经是 false
+       * （`detachRemote` 把 `remote` 清了），`deviceCard.release()`
+       * 改走 `adapter().release()` → `miplay.release()` → 清 `activeIds`。
+       *
+       * 同步 `activeIds` 而不是调外层 `release()`：那条路径会反过来调
+       * `player.removeRemoteTarget()` → `child.release()`，无限递归。
+       */
       async release(): Promise<void> {
-        await release(deviceId);
+        try {
+          await window.sakura.miplay.release(deviceId);
+        } catch { /* 设备可能已经掉线，收尾这件事本身仍算完成 */ }
+        delete statuses.value[deviceId];
+        /*
+         * 从投放列表摘掉。
+         *
+         * `filter` 而不是 `splice`：整体替换才会触发数组的响应式更新，
+         * `adapter().activeIds` 和卡片 `casting` 都靠它。
+         */
+        if (activeIds.value.includes(deviceId)) {
+          activeIds.value = activeIds.value.filter((item) => item !== deviceId);
+        }
       },
     };
   }
@@ -460,9 +1023,9 @@ export const useMiPlayStore = defineStore('miplay', () => {
   /* ---------- 播放控制 ---------- */
 
   async function toggle(): Promise<void> {
-    if (!activeId.value) return;
-    if (player.playing) await window.sakura.miplay.pause(activeId.value);
-    else await window.sakura.miplay.play(activeId.value);
+    if (activeIds.value.length === 0) return;
+    if (player.playing) await pausePlayback();
+    else await resumePlayback();
     player.toggle();
   }
   /**
@@ -482,13 +1045,13 @@ export const useMiPlayStore = defineStore('miplay', () => {
    * 它走的是完整的 `MiPlayMediaInfo` 对象。
    */
   async function seek(seconds: number): Promise<void> {
-    const id = activeId.value;
-    if (!id) return;
+    const ids = [...activeIds.value];
+    if (ids.length === 0) return;
 
     const targetMs = Math.max(0, Math.round(seconds * 1000));
 
     /*
-     * 两件事并行，不要串行。
+     * 三件事，前两件并行，不要串行。
      *
      * 1. 主进程重锚时钟（IPC + 发 TIME_OFFSET 给电视）
      * 2. 渲染进程从 targetMs 重新编码
@@ -496,61 +1059,137 @@ export const useMiPlayStore = defineStore('miplay', () => {
      * 串行的话用户要等「IPC 往返 + RTSP 往返」才开始编码，
      * 拖一下进度条就多卡几百毫秒。两者互不依赖：
      * 管线推 AU 到主进程队列，主进程什么时候开始发由它自己决定。
+     *
+     * **多设备时所有设备必须发同一个 targetMs**。
+     * 这是多设备音画同步的基础：各自的 TIME_OFFSET 以同一个播放位置
+     * 为基准，才不会一台在 30 秒、另一台在 32 秒。
      */
-    const reanchor = window.sakura.miplay.seekToStart(id, targetMs);
-    restartAudio?.(id, targetMs);
+    const reanchor = Promise.all(
+      ids.map(async (id) => {
+        try {
+          await window.sakura.miplay.seekToStart(id, targetMs);
+        } catch (e) {
+          console.warn(`[MiPlay] seek 重锚时钟失败 (${id}):`, e);
+        }
+      }),
+    );
+    restartAudio?.(ids, targetMs);
 
-    try {
-      await reanchor;
-    } catch (e) {
-      console.warn('[MiPlay] seek 重锚时钟失败:', e);
-    }
+    await reanchor;
   }
   async function pausePlayback(): Promise<void> {
-    if (!activeId.value) return;
-    await window.sakura.miplay.pause(activeId.value);
+    await Promise.all(
+      activeIds.value.map(async (id) => {
+        try {
+          await window.sakura.miplay.pause(id);
+        } catch { /* 单台失败不影响其余 */ }
+      }),
+    );
   }
   async function resumePlayback(): Promise<void> {
-    if (!activeId.value) return;
-    await window.sakura.miplay.play(activeId.value);
+    await Promise.all(
+      activeIds.value.map(async (id) => {
+        try {
+          await window.sakura.miplay.play(id);
+        } catch { /* 单台失败不影响其余 */ }
+      }),
+    );
   }
+  /**
+   * 设音量（所有设备）。
+   *
+   * 多设备时逐台下发，但**每台各自回读自己的状态**——
+   * 设备可能把音量夹到自己的上限（有的只到 80），
+   * 各设备的最终值本来就可能不同。
+   */
   async function setVolume(level: number): Promise<void> {
-    if (!activeId.value) return;
-    const id = activeId.value;
-    await window.sakura.miplay.setVolume(id, level);
-    /*
-     * 立刻回读一次，不要等 1.5 秒的轮询。
-     *
-     * 主进程 `setVolume` 已经把新值写进 `deviceStatus.volume` 了，
-     * 这次 `status` 读到的就是刚设的值——滑杆松手后数字立刻跟上，
-     * 不会出现「拖到 60，数字还是 -」的中间态。
-     */
-    try {
-      const next = await window.sakura.miplay.status(id);
-      if (next) statuses.value[id] = next;
-    } catch { /* 会话可能刚好断了 */ }
+    const ids = [...activeIds.value];
+    if (ids.length === 0) return;
+    await Promise.all(
+      ids.map(async (id) => {
+        try {
+          await window.sakura.miplay.setVolume(id, level);
+          /*
+           * 立刻回读一次，不要等 1.5 秒的轮询。
+           *
+           * 主进程 `setVolume` 已经把新值写进 `deviceStatus.volume` 了，
+           * 这次 `status` 读到的就是刚设的值——滑杆松手后数字立刻跟上，
+           * 不会出现「拖到 60，数字还是 -」的中间态。
+           */
+          const next = await window.sakura.miplay.status(id);
+          if (next) statuses.value[id] = next;
+        } catch { /* 会话可能刚好断了 */ }
+      }),
+    );
   }
+  /**
+   * 静音 / 取消静音（所有设备）。
+   *
+   * 每台设备**各自记住**静音前的音量（在 session 里），
+   * 所以不同设备原本音量不同，取消静音后也各自还原，不会被统一成同一个值。
+   */
   async function setMuted(muted: boolean): Promise<void> {
-    if (!activeId.value) return;
-    await window.sakura.miplay.setMuted(activeId.value, muted);
+    const ids = [...activeIds.value];
+    if (ids.length === 0) return;
+    await Promise.all(
+      ids.map(async (id) => {
+        try {
+          await window.sakura.miplay.setMuted(id, muted);
+          const next = await window.sakura.miplay.status(id);
+          if (next) statuses.value[id] = next;
+        } catch { /* 会话可能刚好断了 */ }
+      }),
+    );
   }
   async function setMediaInfo(title: string, artist: string): Promise<void> {
-    if (!activeId.value) return;
-    await window.sakura.miplay.setMediaInfo(activeId.value, title, artist);
+    await Promise.all(
+      activeIds.value.map(async (id) => {
+        try {
+          await window.sakura.miplay.setMediaInfo(id, title, artist);
+        } catch { /* 单台失败不影响其余 */ }
+      }),
+    );
   }
 
   /* ---------- 状态轮询 ---------- */
 
-  /** 兜底拉一次当前活跃设备的状态。 */
+  /**
+   * 兜底拉一次所有活跃设备的状态。
+   *
+   * **只负责「全部停了」的收尾，不逐台摘除。**
+   *
+   * 逐台摘除是错的：`player.remote` 里的 fanout 组还挂着那台，
+   * `activeIds` 却已经不含它，两边状态不一致——fanout 的 `alive()`
+   * 仍会往它发指令，`setTargets` 也不再给它推 AU，结果是「设备在
+   * 播放列表里但不出声」。
+   *
+   * 单台掉线的处理交给 `fanout` 的 `onChildLost`（它在 `refresh()`
+   * 连续失败时回调）和 `outputFor().stopped`，那两条路径会正确地从
+   * 组里摘掉并同步 `activeIds`。
+   *
+   * 这里只做一件事：所有设备都停了 → 退出投放，恢复本机声音。
+   * 那是「一首歌播完」的正常路径，不能让界面卡在远端模式。
+   */
   async function pollActive(): Promise<void> {
-    if (!activeId.value) return;
-    try {
-      const s = await window.sakura.miplay.status(activeId.value);
-      if (s) statuses.value[s.id] = s;
-      if (s && (s.phase === 'stopped' || s.phase === 'error')) {
-        activeId.value = null;
-      }
-    } catch { /* 忽略 */ }
+    const ids = [...activeIds.value];
+    if (ids.length === 0) return;
+
+    let alive = 0;
+    await Promise.all(
+      ids.map(async (id) => {
+        try {
+          const s = await window.sakura.miplay.status(id);
+          if (!s) return;
+          statuses.value[s.id] = s;
+          if (s.phase !== 'stopped' && s.phase !== 'error') alive++;
+        } catch { /* 单台查询失败不算它死了 */ }
+      }),
+    );
+
+    if (alive > 0) return;
+
+    activeIds.value = [];
+    if (player.remote) await player.detachRemote(false);
   }
 
   return {
@@ -578,6 +1217,7 @@ export const useMiPlayStore = defineStore('miplay', () => {
     addByAddress,
     cast,
     castCurrent,
+    addTarget,
     setAudioRestarter,
     outputFor,
     release,

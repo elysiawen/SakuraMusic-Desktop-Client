@@ -110,6 +110,20 @@ const api: DesktopApi = {
     setMuted: (id: string, muted: boolean): Promise<void> =>
       ipcRenderer.invoke('cast:set-muted', id, muted),
     release: (id: string): Promise<void> => ipcRenderer.invoke('cast:release', id),
+
+    /**
+     * 订阅「会话异常结束」。
+     *
+     * 设备意外退出（断电、切 App、Wi-Fi 断）时 TLS socket 会断开。
+     * 主进程捕获后推这个事件，渲染侧据此弹 toast 并收尾投放状态。
+     *
+     * 返回取消订阅函数。
+     */
+    onSessionEnded: (callback: (id: string, reason: string) => void): (() => void) => {
+      const listener = (_e: unknown, id: string, reason: string): void => callback(id, reason);
+      ipcRenderer.on('cast:session-ended', listener);
+      return () => ipcRenderer.removeListener('cast:session-ended', listener);
+    },
   },
 
   miplay: {
@@ -171,6 +185,21 @@ const api: DesktopApi = {
       const listener = (_e: unknown, id: string, volume: number): void => callback(id, volume);
       ipcRenderer.on('miplay:volume-changed', listener);
       return () => ipcRenderer.removeListener('miplay:volume-changed', listener);
+    },
+
+    /**
+     * 订阅「会话异常结束」。
+     *
+     * 设备意外退出（断电、切 App、Wi-Fi 断）时 socket 会 ECONNRESET。
+     * 主进程捕获后推这个事件，渲染侧弹一条 toast——否则用户只看到
+     * 界面停在「正在播放」但一点声音都没有，不知道为什么。
+     *
+     * 返回取消订阅函数。
+     */
+    onSessionEnded: (callback: (id: string, reason: string) => void): (() => void) => {
+      const listener = (_e: unknown, id: string, reason: string): void => callback(id, reason);
+      ipcRenderer.on('miplay:session-ended', listener);
+      return () => ipcRenderer.removeListener('miplay:session-ended', listener);
     },
   },
 

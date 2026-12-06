@@ -3,6 +3,7 @@ import { requestGatewayJson, type GatewayClientOptions } from '../bff/gateway';
 import { buildDidlLite, type DidlTrack } from './dlna/didl';
 import { normalizeCoverUrl } from './dlna/didl';
 import { sniffAudioFormat, SNIFF_BYTES } from './dlna/mime';
+import { unescapeXml } from './dlna/xml';
 import { Renderer, sinkSupportsMime } from './dlna/renderer';
 
 /**
@@ -85,12 +86,69 @@ async function sniffUrl(url: string, headers: Record<string, string> = {}): Prom
       signal: AbortSignal.timeout(10000),
     });
     if (!response.ok && response.status !== 206) return null;
-    const buffer = Buffer.from(await response.arrayBuffer());
-    const format = sniffAudioFormat(buffer);
+    /*
+     * **只读前 `SNIFF_BYTES` 字节，然后立刻断开。**
+     *
+     * 不能直接 `arrayBuffer()`：CDN 或网关代理忽略 `Range` 时会回 200
+     * 全量内容，`arrayBuffer()` 就把整首歌读进内存了——无损 FLAC
+     * 50~100 MB，而每次 `cast()` / `resolvePlayable()` 都会走一次。
+     * 后果是主进程内存尖峰 + 完整下载一遍音频，「直连零带宽」的
+     * 设计前提被破坏。
+     *
+     * 流式读够就 `cancel()`，最多拿 SNIFF_BYTES 字节。
+     */
+    const reader = response.body?.getReader();
+    if (!reader) return null;
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (total < SNIFF_BYTES) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        const room = SNIFF_BYTES - total;
+        const slice = value.length > room ? value.subarray(0, room) : value;
+        chunks.push(slice);
+        total += slice.length;
+      }
+    } finally {
+      // 无论读够还是出错都断掉，别让连接挂着。
+      void reader.cancel().catch(() => undefined);
+    }
+    const format = sniffAudioFormat(Buffer.concat(chunks.map((item) => Buffer.from(item))));
     return format?.mime ?? null;
   } catch {
     return null;
   }
+}
+
+/**
+ * 按地址后缀猜容器。猜不出返回 null。
+ *
+ * 只在嗅探失败时兜底用。CDN 地址常常带查询串（`?...`）甚至重定向参数，
+ * 所以先剥掉 query 和 fragment 再看扩展名。
+ */
+function guessMimeFromUrl(url: string): string | null {
+  let pathname: string;
+  try {
+    pathname = new URL(url).pathname.toLowerCase();
+  } catch {
+    return null;
+  }
+  const table: Array<[string, string]> = [
+    ['.flac', 'audio/x-flac'],
+    ['.m4a', 'audio/mp4'],
+    ['.mp4', 'audio/mp4'],
+    ['.aac', 'audio/aac'],
+    ['.ogg', 'audio/ogg'],
+    ['.opus', 'audio/ogg'],
+    ['.wav', 'audio/wav'],
+    ['.mp3', 'audio/mpeg'],
+  ];
+  for (const [ext, mime] of table) {
+    if (pathname.endsWith(ext)) return mime;
+  }
+  return null;
 }
 
 /** 从 DIDL 里抠出标题/歌手（用于「看设备在放什么」）。 */
@@ -99,9 +157,24 @@ export function trackFromDidl(metadata: string): { title: string; artist: string
   if (title === undefined) return null;
   const artist = /<upnp:artist>([\s\S]*?)<\/upnp:artist>/i.exec(metadata)?.[1] ?? '';
   const album = /<upnp:album>([\s\S]*?)<\/upnp:album>/i.exec(metadata)?.[1] ?? '';
-  const un = (s: string): string =>
-    s.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&amp;/g, '&');
-  return { title: un(title), artist: un(artist), album: un(album) };
+  /*
+   * 复用 `xml.ts` 的 `unescapeXml`，不要在这里另写一份。
+   *
+   * 之前这里只处理 `&lt; &gt; &quot; &amp;`，漏了 `&apos;`（还有
+   * `&#39;` / `&#x27;`）。而 `buildDidlLite` 用 `escapeXml` 转义时
+   * 是把 `'` 转成 `&apos;` 的，转义链是：
+   *
+   *   DIDL 里 `It&apos;s` → SOAP 响应体 `It&amp;apos;s`
+   *   → `pickTag` 的 unescapeXml 做一次 → `It&apos;s`
+   *   → 这里不再处理 → **界面显示 `It&apos;s`**
+   *
+   * 英文歌名带单引号极常见，所以这个 bug 一眼就能看到。
+   */
+  return {
+    title: unescapeXml(title),
+    artist: unescapeXml(artist),
+    album: unescapeXml(album),
+  };
 }
 
 /**
@@ -155,7 +228,20 @@ export async function resolvePlayable(
 
   // 嗅探真实容器。直连时带上游要求的头（有些 CDN 对嗅探请求也挑剔）。
   const sniffed = await sniffUrl(url, route === 'direct' ? headers : {});
-  const mime = sniffed ?? 'audio/mpeg';
+  /*
+   * 嗅探失败时**按地址后缀猜，最后才退回 mp3**。
+   *
+   * 之前是 `sniffed ?? 'audio/mpeg'`——一律当 MP3。而 `mime.ts` 的
+   * 文件头自己就写了这种猜测的危害：「渲染器按 MP3 解，解不出来
+   * 直接停止播放，一声不响」。
+   *
+   * 后果比「不猜」更糟：`mimeSupported` 会因此判定「支持」，
+   * 用户看不到任何提示，只是没声音。
+   *
+   * 触发嗅探失败的场景不少：CDN 忽略 Range 后回非 200、代理 302 到
+   * 需要 cookie 的地址、10 秒超时。
+   */
+  const mime = sniffed ?? guessMimeFromUrl(url) ?? 'audio/mpeg';
 
   return { source: { url, route, mime, headers } };
 }
@@ -245,24 +331,53 @@ export function hmsToSeconds(value: string): number {
 }
 
 export async function readNowPlaying(renderer: Renderer): Promise<NowPlaying> {
-  const [transport, media, position] = await Promise.all([
+  /*
+   * **三个 action 各自独立降级，不能用 `Promise.all`。**
+   *
+   * 有些设备实现了 `GetTransportInfo`，但 `GetMediaInfo` 或
+   * `GetPositionInfo` 会回 401/500（老电视、部分音箱只实现子集）。
+   * `Promise.all` 一个失败就整体 reject，后果是一路放大：
+   *
+   *   1. `dlna:now-playing` 整个失败；
+   *   2. `withRetry` 以为 controlURL 变了，重拉一次 description.xml；
+   *   3. 仍然失败 → 渲染侧轮询 `fail()` 累加；
+   *   4. 到阈值 → 设备被移出投放。
+   *
+   * 用户看到的是「明明在放，界面什么都不显示，几秒后设备失联」。
+   *
+   * 用 `allSettled` 各字段独立降级：拿不到的留默认值，
+   * 能拿到多少就显示多少。
+   */
+  const [transportR, mediaR, positionR] = await Promise.allSettled([
     renderer.getTransportInfo(),
     renderer.getMediaInfo(),
     renderer.getPositionInfo(),
   ]);
 
-  const parsed = media.currentUriMetadata ? trackFromDidl(media.currentUriMetadata) : null;
+  const transport = transportR.status === 'fulfilled' ? transportR.value : null;
+  const media = mediaR.status === 'fulfilled' ? mediaR.value : null;
+  const position = positionR.status === 'fulfilled' ? positionR.value : null;
+
+  /*
+   * 三个都失败才算这一轮失败——那说明设备真的不可达，
+   * 交给上层计数并最终摘除。
+   */
+  if (!transport && !media && !position) {
+    throw new Error('设备没有返回任何播放信息');
+  }
+
+  const parsed = media?.currentUriMetadata ? trackFromDidl(media.currentUriMetadata) : null;
 
   return {
-    state: transport.state,
-    transportStatus: transport.status,
-    hasMedia: media.nrTracks > 0,
+    state: transport?.state ?? 'NO_MEDIA_PRESENT',
+    transportStatus: transport?.status ?? '',
+    hasMedia: (media?.nrTracks ?? 0) > 0,
     title: parsed?.title ?? '',
     artist: parsed?.artist ?? '',
     album: parsed?.album ?? '',
-    position: position.relTime,
-    duration: position.trackDuration,
-    positionSeconds: hmsToSeconds(position.relTime),
-    durationSeconds: hmsToSeconds(position.trackDuration),
+    position: position?.relTime ?? '00:00:00',
+    duration: position?.trackDuration ?? '00:00:00',
+    positionSeconds: hmsToSeconds(position?.relTime ?? ''),
+    durationSeconds: hmsToSeconds(position?.trackDuration ?? ''),
   };
 }

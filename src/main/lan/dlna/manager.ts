@@ -250,6 +250,23 @@ export class RendererManager {
    *
    * 设备重启后 controlURL 可能变（端口换了），此时旧的缓存地址会 500。
    * 失效重取一次就能恢复，不需要用户手动刷新。
+   *
+   * ## 只在「连不上」时重取
+   *
+   * 之前的实现是 `catch` 到任何错误都重取，包括**合法的 UPnP Fault**：
+   *
+   *   - `701 Transition not available`：设备还在缓冲，这会儿不能 seek；
+   *   - `714 Illegal MIME-type` / `402 Invalid Args`：参数问题；
+   *   - `710 Seek mode not supported`。
+   *
+   * 这些跟 controlURL 变没变毫无关系，重取一遍纯属浪费——而音量轮询
+   * 每秒一次，会被放大成持续的 description.xml 请求。
+   *
+   * 更糟的是重取本身可能失败（设备休眠、网络慢），于是抛出的
+   * 「设备描述获取失败」**覆盖掉了原始的 UPnP 错误码**，用户看到的
+   * 是完全错误的排查方向。
+   *
+   * 现在：UPnP Fault（有 `code`）直接抛出；只有网络层错误才重取。
    */
   async withRetry<T>(id: string, operation: (renderer: Renderer) => Promise<T>): Promise<T> {
     const entry = this.cache.get(id);
@@ -257,9 +274,39 @@ export class RendererManager {
     try {
       return await operation(entry.renderer);
     } catch (error) {
+      if (!isNetworkError(error)) throw error;
+
       this.invalidate(id);
-      const fresh = await this.resolveRenderer(entry.hit);
+      let fresh: Renderer;
+      try {
+        fresh = await this.resolveRenderer(entry.hit);
+      } catch (refreshError) {
+        /*
+         * 重取失败时**保留原始错误**：那才是「为什么这次操作失败」。
+         * 重取的失败只是附带信息。
+         */
+        const message = error instanceof Error ? error.message : String(error);
+        throw new Error(message, { cause: refreshError });
+      }
       return operation(fresh);
     }
   }
+}
+
+/**
+ * 这个错误是不是「设备连不上」（而不是设备明确回了一个业务错误）。
+ *
+ * SOAP 层的返回形状见 `soap.ts`：UPnP Fault 会把 `errorCode` 放进
+ * `faultCode`（401/402/501/701/714…）。那是设备在**正常应答**，
+ * 说明 controlURL 是好的，不该重取描述。
+ */
+function isNetworkError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return true;
+  const record = error as { faultCode?: unknown; status?: unknown };
+  // 有 UPnP 错误码 → 设备答了，是业务错误。
+  if (typeof record.faultCode === 'number') return false;
+  // 有 HTTP 状态码 → 同上。
+  if (typeof record.status === 'number' && record.status > 0) return false;
+  // 剩下的是 fetch 失败 / 超时 / DNS 之类。
+  return true;
 }

@@ -2,10 +2,12 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import AppIcon from '@/components/common/AppIcon.vue';
+import ConfirmDialog from '@/components/common/ConfirmDialog.vue';
 import AddDeviceDialog from '@/components/lan/AddDeviceDialog.vue';
 import type { RemoteDevice, RemotePlayMode } from '@/api/connect';
 import { useDevicesStore } from '@/stores/devices';
 import { useLanProtocols } from '@/stores/lan/registry';
+import { setTakeoverAsker, type TakeoverPrompt } from '@/stores/lan/occupancy';
 import { usePlayerStore } from '@/stores/player';
 import { useRoomStore } from '@/stores/room';
 import { useToast } from '@/composables/useToast';
@@ -22,6 +24,48 @@ const devices = useDevicesStore();
 const player = usePlayerStore();
 const room = useRoomStore();
 const toast = useToast();
+
+/* ---------------- 跨协议接管询问 ---------------- */
+
+/**
+ * 当前待确认的接管询问。
+ *
+ * `resolve` 存的是那次 `confirmTakeover()` 的 promise 出口——
+ * 用户点确认/取消时调它，投送那边的 `await` 才会继续。
+ */
+const takeover = ref<(TakeoverPrompt & { resolve: (ok: boolean) => void }) | null>(null);
+
+let unregisterAsker: (() => void) | null = null;
+
+/**
+ * 排队中的询问。
+ *
+ * 只有一个弹窗，但 `confirmTakeover` 可能被并发调用（用户快速点两台
+ * 设备的投放，或者多设备投放时逐台问）。直接覆盖 `takeover.value`
+ * 会让前一个 Promise 永远挂着——那次投送调用就卡死在 `await` 上。
+ *
+ * 所以串行化：新请求排队，当前这个答完再弹下一个。
+ */
+const pendingAsks: Array<{
+  prompt: TakeoverPrompt;
+  resolve: (ok: boolean) => void;
+}> = [];
+
+/** 弹下一个排队中的询问（如果有）。 */
+function showNextAsk(): void {
+  if (takeover.value) return; // 已经有一个在显示
+  const next = pendingAsks.shift();
+  if (!next) return;
+  takeover.value = { ...next.prompt, resolve: next.resolve };
+}
+
+function answerTakeover(ok: boolean): void {
+  const pending = takeover.value;
+  takeover.value = null;
+  pending?.resolve(ok);
+  // 让下一个排队的问题接着弹
+  void nextTick().then(showNextAsk);
+}
 
 /* ---------------- 局域网投放 ---------------- */
 
@@ -755,6 +799,19 @@ onMounted(() => {
   document.addEventListener('keydown', onDocumentKeyDown);
   document.addEventListener('scroll', onDocumentScroll, true);
   window.addEventListener('resize', onWindowResize);
+  /*
+   * 挂上「接管询问」的实现。
+   *
+   * `occupancy` 不能 import Vue 组件（会成环，而且它要保持纯数据），
+   * 所以反过来：UI 层把真正的弹窗注册进去，store 只负责发问。
+   */
+  unregisterAsker = setTakeoverAsker(
+    (prompt) =>
+      new Promise<boolean>((resolve) => {
+        pendingAsks.push({ prompt, resolve });
+        showNextAsk();
+      }),
+  );
   void initLan();
 });
 
@@ -765,6 +822,18 @@ onBeforeUnmount(() => {
   window.removeEventListener('resize', onWindowResize);
   if (tickTimer !== undefined) window.clearInterval(tickTimer);
   stopSettleTimer();
+  /*
+   * 注销询问并放行所有未决的弹窗。
+   *
+   * 不放行的话，用户在这个弹窗开着的时候切到别的页面，
+   * 那些 Promise 永远不会 resolve——投送调用一直挂着。
+   *
+   * 排队的也要一起放行，不能只处理当前显示的那个。
+   */
+  unregisterAsker?.();
+  takeover.value?.resolve(false);
+  takeover.value = null;
+  for (const item of pendingAsks.splice(0)) item.resolve(false);
   // 只停轮询，不断开投放：用户切到别的页面时音乐该继续放。
   lan.disposeAll();
 });
@@ -1406,6 +1475,27 @@ onBeforeUnmount(() => {
       :busy="manualBusy"
       @submit="commitManualAdd"
       @close="manualAdding = false"
+    />
+
+    <!--
+      跨协议接管询问。
+
+      一台小米电视同时支持妙播 / DLNA / Cast。用户在一台上放着，
+      又想用另一个协议推——直接抢会让老会话断得莫名其妙
+      （设备的 8899 只接受一个控制连接），所以先问一句。
+    -->
+    <ConfirmDialog
+      :visible="takeover !== null"
+      :title="takeover ? `这台设备正在用${takeover.ownerLabel}播放` : ''"
+      :message="
+        takeover
+          ? `${takeover.deviceName} 当前正在用 ${takeover.ownerLabel} 播放。停止它，改用 ${takeover.targetLabel} 投送到这台设备？`
+          : ''
+      "
+      :confirm-label="takeover ? `停止${takeover.ownerLabel}并切换` : '确定'"
+      cancel-label="不切换"
+      @confirm="answerTakeover(true)"
+      @close="answerTakeover(false)"
     />
   </div>
 </template>

@@ -126,7 +126,18 @@ export function searchRenderers(
       } catch {
         // 某些平台不允许，忽略——组播那条路仍然有效。
       }
-      const packet = buildSearchRequest(MEDIA_RENDERER, Math.max(1, Math.ceil(timeoutMs / 1000)));
+      /*
+       * MX 必须**小于**监听窗口。
+       *
+       * SSDP 允许设备在 0~MX 秒内随机延迟应答。之前 MX 等于窗口
+       * （都是 3 秒），最晚那批应答正好落在 `finish()` 之后——
+       * 慢设备（电视休眠唤醒、Wi-Fi 省电模式）会被随机漏掉，
+       * 重扫一次又能出来，就是典型的「有时扫得到有时扫不到」。
+       *
+       * 留 1 秒余量：MX = 窗口 - 1，最少 1 秒。
+       */
+      const mx = Math.max(1, Math.floor(timeoutMs / 1000) - 1);
+      const packet = buildSearchRequest(MEDIA_RENDERER, mx);
       const send = (target: string): void => {
         socket.send(packet, 0, packet.length, SSDP_PORT, target, () => {
           // 单个目标发失败不影响另一个，静默继续。

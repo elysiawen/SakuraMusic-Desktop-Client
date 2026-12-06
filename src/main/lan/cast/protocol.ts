@@ -188,6 +188,16 @@ export class CastConnection {
   private heartbeat: NodeJS.Timeout | null = null;
   private closed = false;
 
+  /**
+   * 连接断开回调（对端退出、socket 错误、心跳失败）。
+   *
+   * 由 session 挂上，用来把「设备断了」反映到会话状态。
+   *
+   * 没有这个回调时，`error` / `close` 只是静默清掉 `this.socket`，
+   * 上层完全不知道——用户看到的就是「投过去没反应」。
+   */
+  onDisconnect: ((reason: string) => void) | null = null;
+
   /** 本端 id，随便取一个稳定的字符串。 */
   readonly sourceId = 'sender-0';
   /** 目标接收器 id，固定 `receiver-0`。 */
@@ -203,6 +213,34 @@ export class CastConnection {
   /** 建立连接并完成 CONNECT 握手。 */
   connect(timeoutMs = 8000): Promise<void> {
     return new Promise((resolve, reject) => {
+      /*
+       * 一次连接里 `error` 和 `close` 常常接连触发（RST 之后必然 close）。
+       * 只让第一条上报，避免上层收到两遍「设备已断开」。
+       */
+      let reported = false;
+      const report = (reason: string): void => {
+        if (reported || this.closed) return;
+        reported = true;
+        this.onDisconnect?.(reason);
+      };
+
+      /**
+       * 是否**成功连上过**。
+       *
+       * 区分两种失败：
+       *
+       *   - **没连上**（端口没开、握手超时）：只 `reject`，不报 disconnect。
+       *     那次 `cast()` 调用会自己失败并弹错误，再报一次「设备已断开」
+       *     是假消息——它从来没连上过，用户会看到两条提示。
+       *
+       *   - **连上后断了**（ECONNRESET / 对端 close）：必须报，否则上层
+       *     永远停在「已连接」。
+       *
+       * 之前 `close` 分支无条件 `report`，而 Node 在 `error` 之后必然
+       * 再发一次 `close`——于是连接失败也会推一条「设备已断开连接」。
+       */
+      let connected = false;
+
       const socket = tls.connect(
         {
           host: this.host,
@@ -214,6 +252,7 @@ export class CastConnection {
         () => {
           socket.setTimeout(0);
           this.socket = socket;
+          connected = true;
           // 连上先连接收器：后续 LAUNCH / GET_STATUS 都靠它。
           this.send(NS_CONNECTION, this.receiverId, { type: 'CONNECT' });
           this.startHeartbeat();
@@ -223,7 +262,26 @@ export class CastConnection {
 
       socket.on('data', (chunk) => this.onData(chunk));
       socket.on('error', (error) => {
-        if (!this.closed) reject(error);
+        /*
+         * 连接建立**之后**的错误（ECONNRESET / EPIPE）不能只靠 reject：
+         * promise 早就 resolve 了，reject 是空操作，错误就此消失。
+         *
+         * 这类错误在设备意外退出时天天发生，必须上报给上层。
+         *
+         * 连接**还没**建立时只 reject，不报 disconnect——
+         * 那次 `cast()` 调用会自己失败并弹错误，再报一次是重复提示。
+         */
+        if (this.closed) return;
+        if (!this.socket) {
+          reject(error);
+          return;
+        }
+        const code = (error as NodeJS.ErrnoException).code;
+        report(
+          code === 'ECONNRESET' || code === 'EPIPE'
+            ? '设备已断开连接'
+            : `设备连接中断（${code ?? error.message}）`,
+        );
       });
       socket.on('timeout', () => {
         socket.destroy();
@@ -232,6 +290,16 @@ export class CastConnection {
       socket.on('close', () => {
         this.stopHeartbeat();
         this.socket = null;
+        /*
+         * 对端主动关闭（设备退出 App、关机）走的是 close 而不是 error。
+         * 这里也要上报，否则上层永远停在「已连接」。
+         *
+         * **只在真的连上过之后才报。**
+         * 连接失败时 Node 也会发 close，无条件上报会让用户在一次失败的
+         * 投放里同时看到「连接失败」和「设备已断开连接」两条提示，
+         * 而后者是假的——从来没连上。
+         */
+        if (connected) report('设备已断开连接');
       });
     });
   }
@@ -245,7 +313,20 @@ export class CastConnection {
       // 心跳回包不用往上抛。
       if (frame.namespace === NS_HEARTBEAT) {
         if (frame.payload.includes('PING')) {
-          this.send(NS_HEARTBEAT, this.receiverId, { type: 'PONG' });
+          /*
+           * **PONG 要发回发来 PING 的那个虚拟连接**，不是固定发给 `receiver-0`。
+           *
+           * CASTV2 的心跳是按虚拟连接（`transport-xxx`）独立维护的。
+           * 从 transport 发来的 PING 如果只回给 receiver-0，那条 transport
+           * 连接就永远收不到回应，设备会判定它死亡并丢弃后续媒体指令——
+           * 表现是「播着播着控制失效」。
+           */
+          const target = frame.sourceId || this.receiverId;
+          try {
+            this.send(NS_HEARTBEAT, target, { type: 'PONG' });
+          } catch {
+            // 连接已经断了，close 事件会处理。
+          }
         }
         continue;
       }
@@ -303,17 +384,48 @@ export class CastConnection {
    * Cast 的应答没有请求 id 可以对应（`requestId` 是设备自己生成的），
    * 只能按「命名空间 + type」匹配，所以这里做成一次性等待。
    */
+  /**
+   * 等一条满足条件的消息。
+   *
+   * ## 为什么要接受 `send` 回调
+   *
+   * 调用方原本都是这个顺序：
+   *
+   *     const wait = this.connection.waitFor(pred, timeoutMs);
+   *     this.connection.send(...);        // ← 这里可能同步抛错
+   *     const response = await wait;
+   *
+   * `send()` 在 socket 为 null / 已 destroy 时抛「Cast 连接未建立」。
+   * 抛了之后 `wait` 这个 promise 没人 await、也没人 catch，而它的
+   * 定时器 8~15 秒后 `reject` → **未捕获的 promise rejection**。
+   * Electron 主进程会打 `UnhandledPromiseRejection`，同时那个
+   * listener 在这段时间里还挂在 `listeners` 上。
+   *
+   * 把发送动作交给 `waitFor` 之后，顺序变成「先注册 → 再发送 →
+   * 发送失败立刻清理并 reject」，不会有悬挂的 promise。
+   */
   waitFor(
     predicate: (message: CastMessage & { json: Record<string, unknown> }) => boolean,
     timeoutMs = 8000,
+    send?: () => void,
   ): Promise<CastMessage & { json: Record<string, unknown> }> {
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
+      let settled = false;
+      let off: () => void = () => {};
+
+      const finish = (fn: () => void): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
         off();
-        reject(new Error('等待设备应答超时'));
+        fn();
+      };
+
+      const timer = setTimeout(() => {
+        finish(() => reject(new Error('等待设备应答超时')));
       }, timeoutMs);
 
-      const off = this.onMessage((message) => {
+      off = this.onMessage((message) => {
         let json: Record<string, unknown>;
         try {
           json = JSON.parse(message.payload) as Record<string, unknown>;
@@ -321,10 +433,16 @@ export class CastConnection {
           return;
         }
         if (!predicate({ ...message, json })) return;
-        clearTimeout(timer);
-        off();
-        resolve({ ...message, json });
+        finish(() => resolve({ ...message, json }));
       });
+
+      if (send) {
+        try {
+          send();
+        } catch (error) {
+          finish(() => reject(error instanceof Error ? error : new Error(String(error))));
+        }
+      }
     });
   }
 

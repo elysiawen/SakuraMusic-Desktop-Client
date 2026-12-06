@@ -20,13 +20,31 @@ export function escapeXml(value: string): string {
 
 /** 反转义。`&amp;` 必须最后处理，否则 `&amp;lt;` 会被二次还原成 `<`。 */
 export function unescapeXml(value: string): string {
+  /*
+   * 数字实体要做范围检查。
+   *
+   * `String.fromCodePoint(1114112)` 抛 `RangeError: Invalid code point`，
+   * 而异常会从 `pickTag` 冒出到调用方：
+   *
+   *   - `describeRenderer` 里让 `ingest` 返回 null → 设备从列表消失；
+   *   - `getTransportInfo` / `getMediaInfo` 里让 `readNowPlaying`
+   *     整体失败 → 轮询累加到阈值 → 设备被移出投放。
+   *
+   * 一个畸形实体不该让整台设备消失。超范围时按空串处理。
+   */
+  const codePoint = (raw: string, radix: number): string => {
+    const cp = Number.parseInt(raw, radix);
+    if (!Number.isFinite(cp) || cp < 0 || cp > 0x10ffff) return '';
+    return String.fromCodePoint(cp);
+  };
+
   return String(value)
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"')
     .replace(/&apos;/g, "'")
-    .replace(/&#(\d+);/g, (_, code: string) => String.fromCodePoint(Number(code)))
-    .replace(/&#x([0-9a-f]+);/gi, (_, code: string) => String.fromCodePoint(parseInt(code, 16)))
+    .replace(/&#(\d+);/g, (_, code: string) => codePoint(code, 10))
+    .replace(/&#x([0-9a-f]+);/gi, (_, code: string) => codePoint(code, 16))
     .replace(/&amp;/g, '&');
 }
 

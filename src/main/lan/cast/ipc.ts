@@ -1,3 +1,4 @@
+import { BrowserWindow } from 'electron';
 import { CastManager, type CastRendererInfo } from './manager.js';
 import { localIPv4Addresses } from '../localNet';
 import { createIpcGate } from '../ipcGate';
@@ -42,9 +43,34 @@ export function registerCastIpc(initialEnabled: boolean): void {
   enabled = initialEnabled;
   if (enabled) manager.startWatching();
 
+  /*
+   * 设备断开 → 推给所有窗口。
+   *
+   * 触发点：设备意外退出（断电、切 App、Wi-Fi 断），
+   * TLS socket 收到 ECONNRESET/EPIPE 或对端 FIN。
+   *
+   * 这些错误已经在 `CastConnection` 里被接住，不会变成未捕获异常
+   * 弹原生错误框，但用户仍然需要知道「为什么停了」。
+   */
+  manager.onSessionEnded = (id: string, reason: string): void => {
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed()) win.webContents.send('cast:session-ended', id, reason);
+    }
+  };
+
   handle('cast:discover', async (timeoutMs?: unknown): Promise<CastRendererInfo[]> => {
+    /*
+     * 钳到 [500, 10_000]，和 `dlna/ipc.ts` 保持一致。
+     *
+     * 不钳的话，渲染进程传个 `999999` 会把 5353 的 watcher 挂住 16 分钟，
+     * 端口扫描也同时挂住——这段时间内所有后续 discover 都在抢同一个
+     * UDP 端口（Windows 上多个 socket 绑同一端口时组播分发不保证每个
+     * socket 都收到），整个 Cast 面板不可用。
+     */
     const timeout =
-      typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) ? timeoutMs : 2500;
+      typeof timeoutMs === 'number' && Number.isFinite(timeoutMs)
+        ? Math.min(10_000, Math.max(500, timeoutMs))
+        : 2500;
     return manager.discover(timeout);
   });
 

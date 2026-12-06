@@ -1091,7 +1091,19 @@ export const usePlayerStore = defineStore('player', () => {
      * release 失败也不影响——设备已经死了，Stop 指令发过去没人接也无所谓。
      */
     remote.value = null;
-    void output.release().catch(() => {});
+    /*
+     * `await` 而不是 fire-and-forget。
+     *
+     * 各协议的 `release()` 现在还会同步自己的投放列表（MiPlay 的
+     * `activeIds`、DLNA 的 `activeIds` 等）。不 await 的话，调用方
+     * 紧接着读 `activeIds` 会拿到旧值——卡片封面还在、状态词已经变
+     * 「空闲」，用户看到「没退干净」。
+     *
+     * 代价是 UI 要等设备的 Stop 指令往返（SOAP 超时可能几秒）。
+     * 但 `remote.value` 已经先清了，顶栏 chip 和底栏立即消失，
+     * 剩下的只是卡片自己的清理，值得等。
+     */
+    await output.release().catch(() => {});
 
     if (!keepPlaying || !wasPlaying) {
       playing.value = false;
@@ -1117,10 +1129,38 @@ export const usePlayerStore = defineStore('player', () => {
     void output
       .refresh()
       .then((fresh) => {
+        /*
+         * **设备断开要在这里先拦。**
+         *
+         * 断开之后 `refresh()` 必然返回 false（会话没了），如果只在
+         * `applyRemoteStatus` 里判 `lost`，那条路径根本走不到——
+         * 失败分支直接 return 了。
+         *
+         * 而失败累计到 `REMOTE_MAX_FAILURES` 才收回本机，这期间
+         * 播放器已经把「stopped」当成「播完了」，一直在切歌。
+         *
+         * 所以断开信号必须在失败分支也读一次。
+         */
+        if (output.lost) {
+          console.log('[remote] 设备已断开，退出投放');
+          /*
+           * **这里不弹 toast。**
+           *
+           * 各协议 store 在收到 `session-ended` 时已经弹过一条
+           * 「设备意外断开：…」了（见 `miplay.ts` / `cast.ts`）。
+           * 这里再弹一次用户会看到两条一模一样的提示。
+           *
+           * player 只负责收尾：退出投放、退回本机。
+           */
+          void detachRemote(false).catch(() => { /* 已经断了 */ });
+          return;
+        }
         if (!fresh) {
           remoteFailures += 1;
           console.warn(
             `[remote] refresh 失败 ${remoteFailures}/${REMOTE_MAX_FAILURES}`,
+            'lost=', output.lost,
+            'stopped=', output.stopped,
           );
           if (remoteFailures >= REMOTE_MAX_FAILURES) {
             console.warn('[remote] 连续失败达上限，收回本机播放');
@@ -1142,6 +1182,37 @@ export const usePlayerStore = defineStore('player', () => {
   function applyRemoteStatus(output: RemoteOutput): void {
     // 期间可能已经解除了接管，别再往界面上写。
     if (remote.value !== output) return;
+
+    /*
+     * 设备**断开**了（意外退出、断电、Wi-Fi 断）。
+     *
+     * **必须放在 `status()` 判空之前。**
+     *
+     * 设备断开后 `status()` 返回 `null`（各协议都会把状态缓存删掉），
+     * 而下面的 `if (!status) return;` 会直接吃掉这个事件——于是
+     * 「断开」永远传不到切歌判定那里。
+     *
+     * 而 `stopped` 在状态为空时默认返回 `true`（见各 `outputFor`），
+     * 播放器就把它当成「这首放完了」，切下一首 → 新会话刚建又断 →
+     * 又切一首…… 用户看到的是「一直跳下一曲但没声音」。
+     *
+     * 所以先拦这里：彻底退出投放，退回本机，不切歌。
+     */
+    if (output.lost) {
+      console.log('[remote] 设备已断开，退出投放');
+      /*
+       * 只处理一次。
+       *
+       * `detachRemote` 之后 `remote.value` 变 null，这段不会再进来；
+       * 但同一轮里 `applyRemoteStatus` 可能被调多次（多设备 fanout
+       * 逐台刷新），用 token 挡住重复执行。
+       */
+      if (remoteEndedToken !== remotePlaybackToken) {
+        remoteEndedToken = remotePlaybackToken;
+        void detachRemote(false).catch(() => { /* 已经断了 */ });
+      }
+      return;
+    }
 
     const status = output.status();
     if (!status) return;
@@ -1255,6 +1326,14 @@ export const usePlayerStore = defineStore('player', () => {
       remoteAdvanceFailures < REMOTE_ADVANCE_RETRIES
     ) {      remoteEndedToken = remotePlaybackToken;
       advancing = true;
+      console.log(
+        '[remote] 判定播完，切下一首。lost=',
+        output.lost,
+        'stopped=',
+        output.stopped,
+        'alive=',
+        output.alive,
+      );
       /*
        * 单曲循环要在设备上重放同一首：`next()` 是「往后走」的语义，
        * 在单曲循环下会跳掉这首，和本机的行为对不上。

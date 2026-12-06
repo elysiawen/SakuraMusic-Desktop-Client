@@ -41,6 +41,59 @@ registerAppScheme();
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 app.setName(APP_NAME);
 
+/*
+ * 全局兜底：主进程里任何漏掉的异常都不要变成原生弹窗。
+ *
+ * ## 为什么需要
+ *
+ * Electron 主进程默认行为是：未捕获异常 → 弹一个系统级错误对话框
+ *
+ *     A JavaScript error occurred in the main process
+ *     Uncaught Exception: Error: read ECONNRESET
+ *
+ * 这个框挡在最前面、必须点确定才能继续，看起来像应用崩了。
+ * 而实际情况往往只是「电视那边退出了」这种正常网络事件。
+ *
+ * ## 为什么不在各处 catch 就够了
+ *
+ * 已经给 MiPlay 的 socket 都挂了 error 监听，但：
+ *   - 将来加新协议/新 socket 时容易漏
+ *   - 第三方库内部的异步回调也可能抛
+ *   - `unhandledRejection` 默认同样会弹窗
+ *
+ * 有这一层，漏掉的那些至少不会打断用户。真正的 bug 仍然会进日志。
+ */
+process.on('uncaughtException', (err: Error) => {
+  const code = (err as NodeJS.ErrnoException).code;
+  /*
+   * 网络类错误降级成一行日志。
+   *
+   * 这类错误在局域网投送里天天发生（设备关机、切 App、Wi-Fi 抖动），
+   * 打全栈会把日志刷满，真出问题时反而找不到。
+   */
+  if (code === 'ECONNRESET' || code === 'EPIPE' || code === 'ECONNREFUSED' || code === 'ETIMEDOUT') {
+    console.log(`[main] 网络错误已忽略（${code}）: ${err.message}`);
+    return;
+  }
+  console.error('[main] 未捕获异常:', err);
+});
+
+process.on('unhandledRejection', (reason: unknown) => {
+  /*
+   * Promise 未处理同样只记日志。
+   *
+   * 投送链路里有大量 fire-and-forget 的异步调用（`void xxx()`），
+   * 设备一断开就会有 rejection。让它弹窗等于「电视关机 = 应用报错」。
+   */
+  const err = reason instanceof Error ? reason : new Error(String(reason));
+  const code = (err as NodeJS.ErrnoException).code;
+  if (code === 'ECONNRESET' || code === 'EPIPE' || code === 'ECONNREFUSED' || code === 'ETIMEDOUT') {
+    console.log(`[main] 网络 rejection 已忽略（${code}）: ${err.message}`);
+    return;
+  }
+  console.error('[main] 未处理的 Promise rejection:', err);
+});
+
 const hasLock = app.requestSingleInstanceLock();
 if (!hasLock) {
   app.quit();

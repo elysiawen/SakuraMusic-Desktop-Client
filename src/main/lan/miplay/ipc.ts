@@ -47,6 +47,21 @@ export function registerMiPlayIpc(initialEnabled = true): void {
     }
   };
 
+  /*
+   * 会话异常结束 → 推给所有窗口。
+   *
+   * 触发点：设备意外退出（断电、切 App、Wi-Fi 断），socket 收到
+   * ECONNRESET/EPIPE。这些错误已经在 session 里被 `guardSocket` 接住，
+   * 不会变成未捕获异常，但用户仍然需要知道「为什么停了」。
+   *
+   * 渲染侧收到后弹 toast + 把该设备从投放列表摘掉。
+   */
+  manager.onSessionEnded = (id: string, reason: string): void => {
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed()) win.webContents.send('miplay:session-ended', id, reason);
+    }
+  };
+
   handle('miplay:discover', async (timeoutMs?: unknown): Promise<MiPlayRendererInfo[]> => {
     const timeout = typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) ? timeoutMs : 5000;
     return manager.discover(timeout);
@@ -105,7 +120,15 @@ export function registerMiPlayIpc(initialEnabled = true): void {
     manager.seekToStart(id, ms);
   });
   handle('miplay:set-volume', (id: unknown, level: unknown): void => {
-    if (typeof id === 'string' && typeof level === 'number') manager.setVolume(id, level);
+    /*
+     * `Number.isFinite` 不能省：`typeof NaN === 'number'` 为真，放行之后
+     * `encodeVolume` 里 `buf.writeUInt32BE(NaN)` 会抛
+     * `RangeError: The value of "value" is out of range`，异常冒到 IPC
+     * 调用方，音量静默不生效。
+     */
+    if (typeof id === 'string' && typeof level === 'number' && Number.isFinite(level)) {
+      manager.setVolume(id, level);
+    }
   });
   handle('miplay:set-muted', (id: unknown, muted: unknown): void => {
     if (typeof id === 'string' && typeof muted === 'boolean') manager.setMuted(id, muted);

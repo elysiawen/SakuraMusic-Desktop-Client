@@ -185,8 +185,17 @@ export function registerDlnaIpc(initialEnabled: boolean): void {
 
   handle('dlna:set-volume', async (rendererId: unknown, volume: unknown): Promise<DlnaVolume> => {
     const id = String(rendererId ?? '');
-    const value = Number(volume);
-    if (!Number.isFinite(value)) throw new Error('音量必须是数字');
+    /*
+     * **必须要求 `typeof === 'number'`，不能用 `Number()`。**
+     *
+     * `Number(null)` / `Number('')` / `Number([])` / `Number(false)`
+     * 全是 `0`，而 `Number.isFinite(0)` 为真——非法入参会被静默当成
+     * 「音量设为 0」，用户突然听不到声音，还没有任何报错。
+     */
+    if (typeof volume !== 'number' || !Number.isFinite(volume)) {
+      throw new Error('音量必须是数字');
+    }
+    const value = volume;
     return manager.withRetry(id, async (renderer) => {
       await renderer.setVolume(value);
       /*

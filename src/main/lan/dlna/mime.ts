@@ -49,8 +49,14 @@ export function sniffAudioFormat(head: Buffer): AudioFormat | null {
 
   // 少数 FLAC 前面挂了 ID3 标签。要确认 `fLaC` 后面跟着合法的 metadata block 头，
   // 否则会把 MP3 的 ID3 标签里恰好出现的 "fLaC" 文本误认成无损。
+  //
+  // **`flacAt + 5 <= head.length` 不能省。**
+  // `head` 只有 `SNIFF_BYTES` 字节，`fLaC` 落在末尾附近时 `head[flacAt + 4]`
+  // 是 undefined，而 `undefined & 0x7f === 0`、`0 <= 6` 成立——检查形同虚设，
+  // 直接判成 FLAC。后果是 MP3 被标成 `audio/x-flac`，设备用 FLAC 解码器
+  // 去解 MP3，静默停止播放（正是这个文件头描述的故障模式）。
   const flacAt = head.indexOf(Buffer.from('fLaC'), 0);
-  if (flacAt > 0 && flacAt <= 64 && (head[flacAt + 4] & 0x7f) <= 6) {
+  if (flacAt > 0 && flacAt + 5 <= head.length && (head[flacAt + 4]! & 0x7f) <= 6) {
     return AUDIO_FORMATS.flac;
   }
 

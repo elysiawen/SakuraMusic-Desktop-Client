@@ -45,6 +45,7 @@ import {
   decodeVolumeAck,
   decodeNotify,
   decodeKv,
+  MAX_PAYLOAD,
   type MiPlayFrame,
 } from './frame.js';
 
@@ -247,6 +248,47 @@ export class ControlSession {
     state: undefined,
     info: undefined,
   };
+
+  /**
+   * 最后一次收到对端任何帧的时刻（`Date.now()`）。
+   *
+   * ## 为什么需要
+   *
+   * 设备「意外退出」有两种，只有一种会让 socket 报错：
+   *
+   *   1. **进程被杀 / 断电 / Wi-Fi 断** → TCP RST，我们这条 socket
+   *      读的时候 `ECONNRESET`，能立刻发现。
+   *
+   *   2. **用户从电视上切走 App / 点退出** → 电视那边的播放器停了，
+   *      但 **TCP 连接还在**，我们继续写音频也照样写成功。
+   *      socket 一声不响，`failFromSocket` 永远不会被调用。
+   *
+   * 第 2 种就是「接收端退出之后它还是会往下放」的真正原因：
+   * 主进程完全不知道设备已经不播了，一路推到这首结束，
+   * 然后 `finished` 变 true → 切下一首 → 又推完 → 又切……
+   *
+   * 设备正常时会每秒回 `SET_POSITION_ACK(0x0057)`、
+   * 每 5 秒回 `HEARTBEAT_ACK(0x001b)`。用这个时间戳判断
+   * 「太久没收到任何东西」，就是最直接的存活检测。
+   */
+  private lastRecvAt = 0;
+
+  /**
+   * 最后收到对端帧的时刻，用来做存活检测。
+   *
+   * `0` 表示还没收到过任何帧（刚连上）。
+   */
+  get lastReceivedAt(): number {
+    return this.lastRecvAt;
+  }
+
+  /** 本端最近一次发心跳的时刻，用于「发过之后才开始计时」。 */
+  private lastHeartbeatSentAt = 0;
+
+  get lastHeartbeatAt(): number {
+    return this.lastHeartbeatSentAt;
+  }
+
   /**
    * `setVolume` 的调用计数。
    *
@@ -423,6 +465,28 @@ export class ControlSession {
     while (true) {
       if (this.readBuffer.length < 9) return;
       const len = this.readBuffer.readUInt32BE(5);
+      /*
+       * **长度必须有上界。**
+       *
+       * `frame.ts` 里定义了 `MAX_PAYLOAD`，但那个校验在 `decodeFrame`
+       * 内部——而下面 476 行的长度判断**先于** `decodeFrame` 执行，
+       * 所以这条路径永远走不到它。
+       *
+       * 触发是自激的：一次字节错位就能进 473 行的重同步（丢 1 字节），
+       * 读指针落到非帧边界后，466 行从错位数据里读出的 `len` 很容易是
+       * `0xFFFFFFFF` 量级；此后 `9 + len ≈ 4.29e9`，`readBuffer` 永远
+       * 不够长 → **永久 return**，而 417 行继续 `Buffer.concat` 追加。
+       *
+       * 后果：控制通道彻底死掉（心跳/音量/进度全停），同时 `readBuffer`
+       * 无界增长直到 OOM。不需要恶意对端，普通半包加一次错位就够。
+       */
+      if (len > MAX_PAYLOAD) {
+        console.error(
+          `[miplay] 帧长度异常（${len} > ${MAX_PAYLOAD}），丢弃缓冲重新同步`,
+        );
+        this.readBuffer = Buffer.alloc(0);
+        return;
+      }
       if (this.readBuffer.length < 9 + len) return;
 
       let frame: MiPlayFrame;
@@ -490,9 +554,19 @@ export class ControlSession {
        * 就地处理的好处：不管有没有人在 `nextFrame` 等着，通知都不会丢。
        */
       if (frame.command === CMD_NOTIFY) {
+        // NOTIFY 也是「对端活着」的证据，虽然它不进队列。
+        this.lastRecvAt = Date.now();
         this.handleNotify(frame.payload);
         continue;
       }
+
+      /*
+       * 记下「对端还活着」。
+       *
+       * 放在 `continue` 之后、入队之前：NOTIFY 也算存活证据，
+       * 但它已经 `continue` 了，所以要在前面单独记一次。
+       */
+      this.lastRecvAt = Date.now();
 
       this.frameQueue.push(frame);
     }
@@ -607,7 +681,24 @@ export class ControlSession {
   }
 
   private nextSeq(): number {
-    return ++this.seqCounter;
+    /*
+     * 序号是 16 位，必须取模。
+     *
+     * `frame.ts` 用 `buf.writeUInt16BE(frame.sequence, 3)` 写帧头，
+     * 而它只接受 0..65535——超过就抛
+     * `RangeError: The value of "value" is out of range`。
+     *
+     * 触发条件是单会话累计写帧数 > 65532：`setPosition` 每秒 1 帧 +
+     * 心跳每 5 秒 1 帧 + 音量/元数据，约 15 小时连续投送。
+     *
+     * 后果：之后所有 `writeFrame` 抛错。进度上报和心跳有 catch 会静默
+     * 吞掉（进度条和存活检测同时失效），而 `setVolume` / `sendMediaInfo`
+     * / `pause` 会把异常直接抛给 IPC 调用方。
+     *
+     * 协议本身就是 16 位序号，回绕是正常行为。
+     */
+    this.seqCounter = (this.seqCounter + 1) & 0xffff;
+    return this.seqCounter;
   }
 
   /* ---------- Legacy + Safety 完整 bootstrap ---------- */
@@ -1010,6 +1101,13 @@ export class ControlSession {
   heartbeat(value = 0): void {
     const p = Buffer.alloc(16);
     p.writeBigUInt64BE(BigInt(value), 0);
+    /*
+     * 记下「我刚问过」。
+     *
+     * 存活检测要区分「刚连上还没到心跳周期」和「问了但没回」——
+     * 只看 `lastRecvAt` 的话，前者会被误判成失联。
+     */
+    this.lastHeartbeatSentAt = Date.now();
     this.writeFrame({ command: CMD_HEARTBEAT, sequence: this.nextSeq(), payload: p });
   }
 

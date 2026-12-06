@@ -469,6 +469,13 @@ export interface CastApi {
   setMuted: (id: string, muted: boolean) => Promise<void>;
   /** 退出投放：停掉设备上的接收器。 */
   release: (id: string) => Promise<void>;
+  /**
+   * 订阅「会话异常结束」。
+   *
+   * 设备意外退出（断电、切 App、Wi-Fi 断）时 TLS socket 断开。
+   * 主进程捕获后推这个事件，渲染侧据此弹 toast 并收尾投放状态。
+   */
+  onSessionEnded: (callback: (id: string, reason: string) => void) => () => void;
 }
 
 export interface CacheApi {
@@ -842,4 +849,11 @@ export interface MiPlayApi {
    * 返回取消订阅函数。
    */
   onVolumeChanged: (callback: (id: string, volume: number) => void) => () => void;
+  /**
+   * 订阅「会话异常结束」。
+   *
+   * 设备意外退出（断电、切 App、Wi-Fi 断）时 socket 会 ECONNRESET。
+   * 主进程捕获后推这个事件，渲染侧据此弹 toast 并收尾投放状态。
+   */
+  onSessionEnded: (callback: (id: string, reason: string) => void) => () => void;
 }

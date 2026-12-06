@@ -92,7 +92,18 @@ export class RtspSource {
 
   /** OPTIONS * — 源端发出去的第一条；携带 timer_server_port（u32 ip + udp port）。 */
   m1Options(): Buffer {
-    const ipU32 = this.cfg.localIp.split('.').map((n) => parseInt(n, 10)).reduce((acc, n) => (acc << 8) | n, 0);
+    /*
+     * IP 转 u32 要用 `>>> 0` 转成无符号。
+     *
+     * `<<` 在 JS 里是 32 位**有符号**运算：`192.168.50.146` 累加出来是
+     * `-1062718830`，而正确值是 `3232248466`。发出去的头会变成
+     * `wfd_timer_server_port:-1062718830:PORT`，设备按 u32 解析拿到的是
+     * 错误地址，时钟对齐打不到我们。
+     */
+    const ipU32 = this.cfg.localIp
+      .split('.')
+      .map((n) => parseInt(n, 10))
+      .reduce((acc, n) => ((acc << 8) | n) >>> 0, 0);
     return encodeRtsp(
       'OPTIONS * RTSP/1.0',
       [

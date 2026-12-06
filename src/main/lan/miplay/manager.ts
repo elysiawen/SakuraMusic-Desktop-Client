@@ -66,6 +66,19 @@ export class MiPlayManager {
    */
   onDeviceVolumeChanged?: (id: string, volume: number) => void;
 
+  /**
+   * 会话异常结束回调（设备退出、socket 断开、握手失败）。
+   *
+   * 由 IPC 层挂上，把原因推给渲染进程弹 toast。
+   *
+   * 不挂也能用——渲染侧的 1.5 秒轮询读到 `phase: 'stopped'` 后会
+   * 自己收尾。但那样用户只看到「突然停了」，不知道为什么。
+   *
+   * @param id     设备 id
+   * @param reason 给用户看的原因（「设备已断开」/「连接被重置」）
+   */
+  onSessionEnded?: (id: string, reason: string) => void;
+
   /** 一轮扫描（给「点一下」用）。 */
   async discover(timeoutMs = 2500): Promise<MiPlayRendererInfo[]> {
     const { speakers, error } = await scanMiPlayServices(timeoutMs);
@@ -74,6 +87,18 @@ export class MiPlayManager {
     for (const s of speakers) {
       const existing = this.cache.get(s.host);
       const info: MiPlayRendererInfo = {
+        /*
+         * **先继承上轮查到的真名，再覆盖扫描能给的字段。**
+         *
+         * 之前这里从零重建对象，`miName` / `roomName` 全丢。后果是：
+         *
+         *   1. 下面 `!r.miName` 的过滤条件重新成立 → **每轮扫描都对每台
+         *      设备再开一条 8899 控制连接**（`fetchDeviceInfo`，1.2s 超时）；
+         *   2. 若这次 `fetchDeviceInfo` 失败（设备正忙、刚好在投送边缘），
+         *      卡片标题从「客厅电视」退回成 IP；
+         *   3. 和「设备同一时间只接受一个控制连接」的约束直接冲突。
+         */
+        ...existing,
         id: s.host,
         name: existing?.name || s.name,
         model: existing?.model || s.model,
@@ -227,15 +252,52 @@ export class MiPlayManager {
       onVolumeChanged: (volume) => {
         this.onDeviceVolumeChanged?.(id, volume);
       },
+      /*
+       * 设备断开（socket 层）→ 推给渲染进程弹 toast。
+       *
+       * 不挂的话，用户只看到「突然停了」，不知道是电视退出了还是
+       * 我们的 bug。挂上之后至少有一句「设备已断开连接」。
+       */
+      onEnded: (reason) => {
+        /*
+         * **只删自己。**
+         *
+         * 不加身份校验的话，一个已经被替换掉的旧会话（并发 cast 时
+         * 被 `existing.stop()` 停掉的那条）断开时会把表里那条健康的
+         * 新会话删掉——之后 `status()` 返回 null，播放/暂停/音量全变成
+         * 空操作，界面却还显示「投放中」。
+         */
+        if (this.sessions.get(id) === session) this.sessions.delete(id);
+        this.onSessionEnded?.(id, reason);
+      },
     });
     this.sessions.set(id, session);
 
     try {
       await session.start();
     } catch (e) {
-      // 起不来就摘掉，别在表里留一个坏会话让轮询一直读到错误状态
-      this.sessions.delete(id);
+      /*
+       * 起不来就摘掉，但**只摘自己**。
+       *
+       * 并发场景：A 先 `set(id, A)` 然后 `await A.start()`；B 进来看到
+       * `existing = A`，`A.stop()` 后 `set(id, B)`。A 的 `start()` 因
+       * socket 被销毁而 reject → 这里若无条件 `delete(id)` 就删掉了 B，
+       * 接着 B 的 `start()` 成功却走到下面 `!has(id)` 的检查，
+       * 报出误导性的「设备在握手过程中断开」。
+       */
+      if (this.sessions.get(id) === session) this.sessions.delete(id);
       throw e;
+    }
+
+    /*
+     * 握手期间设备就退了。
+     *
+     * `onEnded` 已经把会话从表里摘掉，但 `start()` 正常返回了——
+     * 这时候不能报「投送成功」，否则渲染侧会挂一个死会话，
+     * 卡片显示「投送中」但设备上什么都没发生。
+     */
+    if (!this.sessions.has(id)) {
+      throw new Error('设备在握手过程中断开');
     }
 
     return { ...session.status, id };
@@ -279,7 +341,14 @@ export class MiPlayManager {
   pause(id: string): void { this.sessions.get(id)?.pausePlayback(); this.sessions.get(id)?.pauseSocket(); }
   resume(id: string): void { this.sessions.get(id)?.resumePlayback(); this.sessions.get(id)?.resumeSocket(); }
   setVolume(id: string, level: number): void { this.sessions.get(id)?.setVolume(level); }
-  setMuted(id: string, muted: boolean): void { this.sessions.get(id)?.setVolume(muted ? 0 : 80); }
+  /**
+   * 静音 / 取消静音。
+   *
+   * 逻辑在 session 里：它要记住静音前的音量才能正确还原。
+   * 这里只转发——之前写成 `setVolume(muted ? 0 : 80)`，
+   * 取消静音固定回到 80，用户调好的 56 会被冲掉。
+   */
+  setMuted(id: string, muted: boolean): void { this.sessions.get(id)?.setMuted(muted); }
   seekToStart(id: string, startMs = 0): void { this.sessions.get(id)?.seekToStart(startMs); }
   setMediaInfo(id: string, titleOrInfo: string | MiPlayMediaInfo, artist?: string): void {
     this.sessions.get(id)?.setMediaInfo(titleOrInfo, artist);

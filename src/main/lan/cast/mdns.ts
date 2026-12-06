@@ -300,7 +300,7 @@ export function watchMdnsService(
   const flush = (): void => {
     for (const [instance, entry] of partial) {
       if (!entry.port || !entry.host) continue;
-      const address = entry.address ?? hosts.get(entry.host);
+      const address = entry.address ?? hosts.get(entry.host.toLowerCase());
       if (!address) continue;
 
       const txt = entry.txt ?? {};
@@ -384,7 +384,21 @@ export function watchMdnsService(
     for (const record of records) {
       // A 记录先收着：SRV 可能比它早到。
       if (record.type === TYPE_A && record.address) {
-        hosts.set(record.name, record.address);
+        /*
+         * **主机名按小写存。**
+         *
+         * DNS 名字大小写不敏感（RFC 4343），但 `readName` 是原样返回的。
+         * 设备可能在 SRV 里写 `Chromecast-ABC.local`、在 A 记录里写
+         * `chromecast-abc.local`（不同厂商实现确实会不一致）。
+         *
+         * 不做归一的话 `hosts.get()` 未命中 → `entry.address` 是 undefined
+         * → `flush()` 里同样未命中 → `continue` → **这台设备永远不上报**，
+         * 只能退回端口扫描，名字变成 IP。
+         *
+         * 本文件对服务名已经做了小写归一（见 `readName` 附近的处理），
+         * 主机名这里补上。
+         */
+        hosts.set(record.name.toLowerCase(), record.address);
         touched = true;
         continue;
       }
@@ -410,7 +424,8 @@ export function watchMdnsService(
         const entry = partial.get(instance) ?? {};
         entry.host = record.target;
         entry.port = record.port;
-        entry.address = hosts.get(record.target);
+        // 和 `hosts.set` 一致按小写查：DNS 名字大小写不敏感。
+        entry.address = hosts.get(record.target.toLowerCase());
         entry.serviceName = m.raw;
         partial.set(instance, entry);
         touched = true;
@@ -564,6 +579,17 @@ export function scanMdnsServices(
   return new Promise((resolve) => {
     const found = new Map<string, MdnsService>();
     let failure = '';
+    /** 只结算一次：提前收工和超时收工不能都执行。 */
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const finish = (): void => {
+      if (settled) return;
+      settled = true;
+      if (timer !== null) clearTimeout(timer);
+      watcher.stop();
+      resolve({ services: [...found.values()], error: failure });
+    };
 
     const watcher = watchMdnsService(
       { service: [...serviceList] },
@@ -571,17 +597,24 @@ export function scanMdnsServices(
         found.set(`${item.instance}@${item.address}:${item.port}`, item);
       },
       (error) => {
-        // 端口被占用时提前收工，别让用户白等满 2.5 秒。
+        /*
+         * 端口被占用时**真的提前收工**，别让用户白等满 2.5 秒。
+         *
+         * 之前这里只记下 `failure`，promise 仍然等到 `setTimeout`
+         * 才 resolve。表现：Windows 上 5353 被 Bonjour 占用时，
+         * 一台设备都扫不到，用户还要等满超时；加上 Cast 的 `discover`
+         * 还会再等端口扫描那 4 秒，就是「点扫描，卡 4 秒，空列表」。
+         *
+         * 端口都绑不上，后面也不可能再收到任何包，等下去没有意义。
+         */
         failure = error.message.includes('EADDRINUSE')
           ? 'mDNS 端口 5353 被占用（可能开着 Bonjour 或系统 mDNS 服务）'
           : `mDNS 监听失败：${error.message}`;
+        if (error.message.includes('EADDRINUSE')) finish();
       },
     );
 
-    setTimeout(() => {
-      watcher.stop();
-      resolve({ services: [...found.values()], error: failure });
-    }, timeoutMs);
+    timer = setTimeout(finish, timeoutMs);
   });
 }
 

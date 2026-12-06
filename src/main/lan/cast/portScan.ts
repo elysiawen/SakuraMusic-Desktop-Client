@@ -99,17 +99,16 @@ export function addressesInLocalSubnets(): string[] {
     if (maskParts.some((n: number) => !Number.isFinite(n))) continue;
 
     /*
-     * 只处理前缀长度 ≥ /24 的网段。
+     * **掩码短于 /24 时夹到 /24，而不是跳过。**
      *
-     * 掩码更短（/16、/8）时把范围夹到 /24：宁可漏掉极少数跨段的设备，
-     * 也不让一轮扫描变成几万次连接。
+     * 下面的枚举本来就只按前三段拼，天然就是 /24 的范围，所以这里
+     * 不需要额外处理，直接往下走即可。
+     *
+     * 之前这里是 `if (prefix < 24) continue;`——注释写的是「夹到 /24」，
+     * 代码却是跳过整个网段。后果是 /23（255.255.254.0，办公室网和部分
+     * 路由器默认值）或 /16 的网络里 `targets` 为空、端口扫描这条兜底
+     * 路径彻底失效——只广播 AirPlay/RAOP 的小米电视永远发现不了。
      */
-    const prefix = maskParts.reduce((sum: number, part: number) => {
-      let bits = 0;
-      for (let i = 7; i >= 0; i -= 1) if ((part >> i) & 1) bits += 1;
-      return sum + bits;
-    }, 0);
-    if (prefix < 24) continue;
 
     // /24 的网段：前三段固定。
     const base = `${ipParts[0]}.${ipParts[1]}.${ipParts[2]}`;

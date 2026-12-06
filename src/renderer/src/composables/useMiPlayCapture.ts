@@ -57,19 +57,44 @@ export interface MiPlayCapture {
    *
    * `src` 是渲染进程能 fetch 到的任何地址：`sakura://app/media/...`、
    * http(s) 直链、`blob:`。blob 也能用（内容就在本进程内存里）。
+   *
+   * @param ids 目标设备 id。**多个设备共享同一条管线**——编码只做一次，
+   *            AU 广播给所有目标。不是每台设备一条管线（那会编码 N 次）。
    */
-  start(id: string, src: string, opts?: MiPlayCaptureOptions): Promise<void>;
+  start(ids: string[], src: string, opts?: MiPlayCaptureOptions): Promise<void>;
   stop(): Promise<void>;
   suspend(): void;
   resume(): void;
   /** 是否还在推。 */
   isRunning(): boolean;
+  /** 当前推给了哪些设备。 */
+  targets(): string[];
+  /**
+   * 投放中更换目标（加一台 / 掉一台），**不重启管线**。
+   *
+   * 只换目标列表，编码游标和 PCM 都不动——重新 `start()` 会把
+   * `cursor` 归零、重编整首，还在放的那台会听到从头开始。
+   *
+   * @returns 管线当前是否在跑。`false` 表示调用方需要自己 `start()`：
+   *          目标有了但管线是停的（比如上一次全退后缓存还在），
+   *          只 `setTargets` 不会让它复活。
+   */
+  setTargets(ids: string[]): boolean;
 }
 
 export function useMiPlayCapture(): MiPlayCapture {
   let encoder: WC = null;
   let audioCtx: AudioContext | null = null;
-  let activeId: string | null = null;
+  /**
+   * 推流目标。
+   *
+   * **多设备共享一条管线**：编码只做一次，每个 AU 广播给所有目标。
+   * 之前的 `let activeId: string | null` 是单设备时代的写法。
+   *
+   * 用数组而不是 Set：顺序稳定，日志好读，而且只有个位数设备，
+   * `includes` 的开销可以忽略。
+   */
+  let targetIds: string[] = [];
   let running = false;
   let suspended = false;
 
@@ -137,17 +162,32 @@ export function useMiPlayCapture(): MiPlayCapture {
    *
    * 渲染进程编码一首歌只要两三秒，主进程按 46 AU/秒往外送。
    * 不等的话几秒内就能把队列灌满，队列一丢帧就等于丢歌。
+   *
+   * **多设备时取所有设备队列的深度**，不能只看一台：
+   * 每台设备的推流速度独立（网络、缓冲、解码能力都不同），
+   * 只看主设备的话，慢的那台队列会一路涨到丢帧。
+   * 最慢的那台决定整体节奏——这也是多设备时管线变慢的唯一原因。
    */
   async function waitForDrain(token: number): Promise<void> {
     for (;;) {
-      if (token !== loopToken || !running || !activeId) return;
-      let depth = 0;
+      if (token !== loopToken || !running || targetIds.length === 0) return;
+
+      let maxDepth = 0;
       try {
-        depth = await window.sakura.miplay.queueDepth(activeId);
+        const depths = await Promise.all(
+          targetIds.map(async (id) => {
+            try {
+              return await window.sakura.miplay.queueDepth(id);
+            } catch {
+              return 0; // 这台会话可能已经没了，不拖累其余
+            }
+          }),
+        );
+        maxDepth = depths.length > 0 ? Math.max(...depths) : 0;
       } catch {
-        return; // 会话可能已经没了
+        return;
       }
-      if (depth <= QUEUE_LOW) return;
+      if (maxDepth <= QUEUE_LOW) return;
       await new Promise((r) => setTimeout(r, 30));
     }
   }
@@ -199,7 +239,7 @@ export function useMiPlayCapture(): MiPlayCapture {
     }
   }
 
-  async function start(id: string, src: string, opts: MiPlayCaptureOptions = {}): Promise<void> {
+  async function start(ids: string[], src: string, opts: MiPlayCaptureOptions = {}): Promise<void> {
     /*
      * 不要在这里 `await stop()`。
      *
@@ -213,10 +253,11 @@ export function useMiPlayCapture(): MiPlayCapture {
      */
     closeResources();
     const token = ++loopToken;
-    activeId = id;
-    running = true;
+    targetIds = [...ids];
+    running = targetIds.length > 0;
     suspended = false;
     cursor = 0;
+    if (targetIds.length === 0) return;
     /*
      * 不要 `pcm = []`。
      *
@@ -278,11 +319,24 @@ export function useMiPlayCapture(): MiPlayCapture {
       cursor = startAu;
 
       encoder = createEncoder((au, ptsUs) => {
-        if (!activeId || !running) return;
-        try {
-          window.sakura.miplay.pushFrame(activeId, au, ptsUs);
-        } catch (e) {
-          console.warn('[MiPlay] pushFrame failed:', e);
+        if (targetIds.length === 0 || !running) return;
+        /*
+         * 广播给所有目标。
+         *
+         * **编码只做一次，AU 复用**——这是方案 B 的核心：
+         * 3 台设备不是编码 3 次，而是一次编码 3 次 pushFrame。
+         * AAC 帧是独立可解码单元，同一个 AU 给不同设备完全合法。
+         *
+         * PTS 也共享同一个值：各设备的 `TIME_OFFSET` 已在 `seekToStart`
+         * 里按同一个 `targetMs` 对齐，所以同一个 `ptsUs` 在每台设备上
+         * 都对应同一个播放位置。
+         */
+        for (const id of targetIds) {
+          try {
+            window.sakura.miplay.pushFrame(id, au, ptsUs);
+          } catch (e) {
+            console.warn(`[MiPlay] pushFrame 失败 (${id}):`, e);
+          }
         }
       });
 
@@ -315,11 +369,16 @@ export function useMiPlayCapture(): MiPlayCapture {
        * 主进程据此判断这首是否播完（AU 送完 ≠ 播完，还要等缓冲放完），
        * 播完之后才会让渲染侧切下一首。不通知的话它会一直以为还在编码，
        * 自动切歌永远不触发。
+       *
+       * **每台设备都要通知**：主进程是按会话判断的，漏掉一台那台就
+       * 永远停在「还在编码」，整组（fanout）的 `stopped` 也就永远为假。
        */
-      try {
-        window.sakura.miplay.sourceEnded(id);
-      } catch (e) {
-        console.warn('[MiPlay] sourceEnded 失败:', e);
+      for (const id of targetIds) {
+        try {
+          window.sakura.miplay.sourceEnded(id);
+        } catch (e) {
+          console.warn(`[MiPlay] sourceEnded 失败 (${id}):`, e);
+        }
       }
     } catch (e) {
       console.error('[MiPlay] 音频管线失败:', e);
@@ -351,7 +410,7 @@ export function useMiPlayCapture(): MiPlayCapture {
     running = false;
     suspended = false;
     loopToken++;
-    activeId = null;
+    targetIds = [];
     cursor = 0;
     pcm = [];
     // 停投放才清缓存；seek 走的是 start()，不经过这里
@@ -373,5 +432,30 @@ export function useMiPlayCapture(): MiPlayCapture {
     return running;
   }
 
-  return { start, stop, suspend, resume, isRunning };
+  function targets(): string[] {
+    return [...targetIds];
+  }
+
+  /**
+   * 投放中更换目标（加一台 / 掉一台），**不重启管线**。
+   *
+   * 只换目标列表，编码游标和 PCM 都不动——重新 `start()` 会把
+   * `cursor` 归零、重编整首，还在放的那台会听到从头开始。
+   *
+   * @returns 管线当前是否在跑。`false` 表示调用方需要自己 `start()`：
+   *          目标有了但管线是停的（比如上一次全退后缓存还在），
+   *          只 `setTargets` 不会让它复活。
+   */
+  function setTargets(ids: string[]): boolean {
+    targetIds = [...ids];
+    /*
+     * 全没了就把 `running` 置假，让编码循环自然退出。
+     *
+     * 不要在这里 `stop()`：那会清 PCM 缓存，下次再投要重新解码整首。
+     */
+    if (targetIds.length === 0) running = false;
+    return running;
+  }
+
+  return { start, stop, suspend, resume, isRunning, targets, setTargets };
 }

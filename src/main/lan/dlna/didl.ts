@@ -49,13 +49,21 @@ export function formatDidlDuration(durationMs: number): string {
  *
  * - 网易云（`music.126.net`）：追加 `?param=300y300` 让它返回缩略图，实测 232 KB → 9.8 KB；
  * - 统一把 `https://` 降级成 `http://`：老式渲染器只认 http，而这两个图床都同时支持。
+ *
+ * **幂等。**
+ *
+ * 这个函数会被调用两次：`playable.ts` 的 `castTrack` 先归一化一次
+ * 填进 `track.cover`，`buildDidlLite` 里又归一化一次。不做幂等判断的话
+ * 最终地址是 `...jpg?param=300y300&param=300y300`——同一参数重复，
+ * 网易云图床对重复参数的处理不确定（部分路径返回原图或 400），
+ * 「封面缩到 9.8 KB」的设计目标落空，部分电视直接不显示封面。
  */
 export function normalizeCoverUrl(url: string | null | undefined): string | null {
   if (!url) return null;
   let out = url.trim();
   if (!out) return null;
 
-  if (/music\.126\.net/i.test(out)) {
+  if (/music\.126\.net/i.test(out) && !/[?&]param=/i.test(out)) {
     out += (out.includes('?') ? '&' : '?') + 'param=300y300';
   }
 

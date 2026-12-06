@@ -101,20 +101,20 @@ export function createFanoutOutput(
   /** 每台设备是否已经被 `release` 过，避免重复下发停止指令。 */
   let released = false;
 
-  /** 当前还在轮询里的子设备。掉线的不再问，也不再挡住播完判定。 */
-  const lost = new Set<string>();
-
   /**
    * 还在生效的子设备。
    *
-   * 两道过滤都要：
-   * - `lost`：轮询判定它失联了（`refresh` 一直失败）；
-   * - `alive === false`：协议层已经把它从投放集合里摘掉（用户退出、
-   *   或者失败到阈值被 `onGiveUp` 移除）。这类设备的 `status()` 还能读出
-   *   最后一帧的 `PLAYING`，不排除掉就会永远等不到切歌。
+   * 只看 `alive === false`：协议层已经把它从投放集合里摘掉（用户退出、
+   * 设备断开、或者失败到阈值被 `onGiveUp` 移除）。这类设备的 `status()`
+   * 还能读出最后一帧的 `PLAYING`，不排除掉就会永远等不到切歌。
+   *
+   * **这里不查 `lost`。** 曾经有一个 `lost` Set 参与过滤，但它只有
+   * `has` / `delete`、从来没有 `add`——等于永远为空，是死代码。
+   * 「断开」的真实来源是各协议 store 的 `lostIds`（通过 `child.lost`
+   * 读到）和 `alive`，不在这里另存一份。
    */
   function alive(): RemoteOutput[] {
-    return children.filter((item) => !lost.has(item.id) && item.alive !== false);
+    return children.filter((item) => item.alive !== false);
   }
 
   /** 广播一个动作，忽略单台的失败——一台掉线不该打断其余设备。 */
@@ -172,7 +172,6 @@ export function createFanoutOutput(
       const index = children.findIndex((item) => item.id === id);
       if (index < 0) return false;
       children.splice(index, 1);
-      lost.delete(id);
       // 手动摘掉也通知 store，让它同步清 activeIds、停轮询这台。
       // silent=true：这是用户主动操作，不是设备掉线，不要弹「没有响应」toast。
       onChildLost?.(id, true);
@@ -260,7 +259,7 @@ export function createFanoutOutput(
      * 一报完就切歌，另一台会跟着被重新推流，听感上是「突然从头开始」。
      * 等还在放的那台也停下来再切，组内才是齐的。
      */
-    get stopped(): boolean {
+      get stopped(): boolean {
       const running = alive();
       if (running.length === 0) return false;
 
@@ -281,6 +280,21 @@ export function createFanoutOutput(
         return state !== undefined && RUNNING_STATES.has(state);
       });
       return !stillPlaying;
+    },
+
+    /**
+     * 组里**所有**设备都断开了。
+     *
+     * 只要还有一台活着就不算 lost：多设备投放时断一台，
+     * 剩下那台继续放是合理的（`alive()` 已经把它滤掉，
+     * 这里看的是「还有没有人」）。
+     *
+     * 全断了就没有「往哪投」了，播放器应当退出投放而不是切歌。
+     */
+    get lost(): boolean {
+      const running = alive();
+      if (running.length === 0) return true;
+      return running.every((child) => child.lost === true);
     },
 
     setVolume: (level: number) => broadcast((child) => child.setVolume(level)),

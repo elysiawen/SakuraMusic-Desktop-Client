@@ -259,43 +259,67 @@ export const useMiPlayCoordinator = defineStore('miplay-coordinator', () => {
      * `capture.start()` 自己会 `closeResources()`（同步关编码器和 AudioContext）
      * 并取新 token，不需要外部先 stop。缓存也就保住了。
      */
-    miplay.setAudioRestarter((id, startMs) => {
+    miplay.setAudioRestarter((ids, startMs) => {
       const src = currentAudioSrc();
       if (!src) {
         console.warn('[MiPlay] 重启音频管线时没有可用音频源');
         return;
       }
-      console.log(`[MiPlay] 从 ${startMs} ms 重启音频管线`);
-      void capture.start(id, src, { startS: startMs / 1000 }).catch((e) => {
+      console.log(`[MiPlay] 从 ${startMs} ms 重启音频管线（${ids.join(', ')}）`);
+      void capture.start(ids, src, { startS: startMs / 1000 }).catch((e) => {
         console.error('[MiPlay] 重启音频管线失败:', e);
       });
     });
 
-    // 1. MiPlay 投送启动 → 起音频管线（解码+编码）+ 本机静音
+    /*
+     * 1. MiPlay 投送启动 → 起音频管线（解码+编码）+ 本机静音
+     *
+     * 监听 `activeIds` 的**长度和首元素**，而不是整个数组：
+     * 多设备时 `activeIds` 会在投放过程中变化（加一台、掉一台），
+     * 每次变化都重启管线等于反复从头编码，声音会断续。
+     *
+     * 真正需要重启的是「从没投 → 有投」和「有投 → 全停」两种状态跃迁。
+     * 中途加减设备由 `miplay.castCurrent` / `release` 自己重新 attach，
+     * 管线靠 `capture.targets()` 动态读取——见下面的 `syncTargets`。
+     */
     watch(
-      () => miplay.activeId,
-      async (id, prev) => {
-        if (id && id !== prev) {
-          // 本机静音，声音只从电视出
+      () => miplay.activeIds.join(','),
+      async (joined, prevJoined) => {
+        const ids = joined ? joined.split(',') : [];
+        const had = !!prevJoined;
+
+        if (ids.length > 0 && !had) {
+          // 本机静音，声音只从设备出
           player.audioElement().muted = true;
-          await pushMediaInfo(id);
+
+          // 元数据逐台推
+          await Promise.all(ids.map((id) => pushMediaInfo(id)));
 
           const src = currentAudioSrc();
-          console.log('[MiPlay] active for', id, 'audioSrc =', src ?? '(none)');
+          console.log('[MiPlay] active for', ids.join(', '), 'audioSrc =', src ?? '(none)');
           if (src) {
             /*
              * 从中途投送时，本机播放器可能已经播到第 60 秒了。
-             * 这时候要从当前位置开始推，否则电视从 0 播、
+             * 这时候要从当前位置开始推，否则设备从 0 播、
              * 本机进度条却在 60 秒，两边永远对不上。
+             *
+             * **所有设备发同一个 startMs**——多设备同步的基础。
              */
             const startS = player.audioElement().currentTime || 0;
             if (startS > 0.5) {
               console.log(`[MiPlay] 从中途投送，起始位置 ${startS.toFixed(1)}s`);
-              void window.sakura.miplay.seekToStart(id, Math.round(startS * 1000));
+              const at = Math.round(startS * 1000);
+              await Promise.all(
+                ids.map(async (id) => {
+                  try {
+                    await window.sakura.miplay.seekToStart(id, at);
+                  } catch { /* 单台失败不影响其余 */ }
+                }),
+              );
             }
 
             // 解码 + 编码 + 推 AU 全在渲染进程，主进程只管打包
-            void capture.start(id, src, {
+            void capture.start(ids, src, {
               startS,
               onProgress: (done, total) => {
                 if (done % 500 === 0 || done === total) {
@@ -306,10 +330,53 @@ export const useMiPlayCoordinator = defineStore('miplay-coordinator', () => {
               console.error('[MiPlay] 音频管线失败:', e);
             });
           }
-        } else if (!id && prev) {
+        } else if (ids.length === 0 && had) {
           await capture.stop();
           player.audioElement().muted = false;
           console.log('[MiPlay] released, local unmuted');
+        } else if (ids.length > 0 && had) {
+          /*
+           * 投放中设备集合变了（加一台 / 掉一台）。
+           *
+           * **不重启管线**，只更新目标列表——管线是共享的，
+           * 换一批目标而已，重新编码等于让还在放的那台从头开始。
+           *
+           * 新加的设备需要自己的元数据和时钟锚点，这里补上。
+           */
+          const prevIds = prevJoined ? prevJoined.split(',') : [];
+          const added = ids.filter((id) => !prevIds.includes(id));
+          if (added.length > 0) {
+            console.log('[MiPlay] 投放中新增设备:', added.join(', '));
+            const startS = player.audioElement().currentTime || 0;
+            const at = Math.round(startS * 1000);
+            await Promise.all(
+              added.map(async (id) => {
+                await pushMediaInfo(id);
+                try {
+                  await window.sakura.miplay.seekToStart(id, at);
+                } catch { /* 忽略 */ }
+              }),
+            );
+          }
+          /*
+           * `setTargets` 返回管线是否还在跑。
+           *
+           * 通常是在跑的（加设备不重启）。但有一种情况它已经停了：
+           * 上一次全退时 `running` 被置假、PCM 缓存却还在，
+           * 然后用户又加了一台。这时只换目标不会让循环复活，
+           * 得重新 `start()` —— 好在缓存命中，不会重新解码整首。
+           */
+          const alive = capture.setTargets(ids);
+          if (!alive) {
+            const src = currentAudioSrc();
+            if (src) {
+              const startS = player.audioElement().currentTime || 0;
+              console.log('[MiPlay] 管线已停但目标恢复，重启管线');
+              void capture.start(ids, src, { startS }).catch((e) => {
+                console.error('[MiPlay] 重启音频管线失败:', e);
+              });
+            }
+          }
         }
       },
     );
@@ -318,15 +385,15 @@ export const useMiPlayCoordinator = defineStore('miplay-coordinator', () => {
     watch(
       () => player.playing,
       async (playing) => {
-        if (!miplay.activeId) return;
+        if (miplay.activeIds.length === 0) return;
         if (playing) {
           if (!lastPlaying) {
             capture.resume();
-            await window.sakura.miplay.play(miplay.activeId);
+            await miplay.resumePlayback();
           }
         } else {
           if (lastPlaying) {
-            await window.sakura.miplay.pause(miplay.activeId);
+            await miplay.pausePlayback();
             capture.suspend();
           }
         }
@@ -363,10 +430,10 @@ export const useMiPlayCoordinator = defineStore('miplay-coordinator', () => {
     watch(
       () => player.current?.key,
       async () => {
-        const id = miplay.activeId;
-        if (!id) return;
+        const ids = [...miplay.activeIds];
+        if (ids.length === 0) return;
         try {
-          await pushMediaInfo(id);
+          await Promise.all(ids.map((id) => pushMediaInfo(id)));
         } catch { /* ignore */ }
       },
     );
@@ -377,10 +444,10 @@ export const useMiPlayCoordinator = defineStore('miplay-coordinator', () => {
      * **这一步不能省。** `player.loadLyric()` 是异步的（要请求网关），
      * 而上面两个 watcher 都在它返回之前就跑了：
      *
-     *   投送瞬间   → activeId 变 → pushMediaInfo（此时 lyric.lrc 是空串）
+     *   投送瞬间   → activeIds 变 → pushMediaInfo（此时 lyric.lrc 是空串）
      *   切歌瞬间   → current.key 变 → pushMediaInfo（同上）
      *
-     * 结果就是电视永远收不到歌词——封面能显示（它是独立 fetch 的），
+     * 结果就是设备永远收不到歌词——封面能显示（它是独立 fetch 的），
      * 歌词却是空的。
      *
      * 这里监听 `player.lyric.lrc`：歌词到了就补推。因为
@@ -393,13 +460,13 @@ export const useMiPlayCoordinator = defineStore('miplay-coordinator', () => {
     watch(
       () => player.lyric?.lrc,
       async (lrc) => {
-        const id = miplay.activeId;
-        if (!id) return;
+        const ids = [...miplay.activeIds];
+        if (ids.length === 0) return;
         // 歌词被清空（切歌瞬间）时不必推——真正的新歌词随后会到
         if (!lrc) return;
         try {
-          await pushMediaInfo(id);
-          console.log(`[MiPlay] 歌词已到达，补推元数据（${lrc.length} 字符）`);
+          await Promise.all(ids.map((id) => pushMediaInfo(id)));
+          console.log(`[MiPlay] 歌词已到达，补推元数据（${lrc.length} 字符，${ids.length} 台设备）`);
         } catch { /* ignore */ }
       },
     );
@@ -407,7 +474,7 @@ export const useMiPlayCoordinator = defineStore('miplay-coordinator', () => {
 
   async function dispose(): Promise<void> {
     await capture.stop();
-    if (miplay.activeId) await miplay.release(miplay.activeId);
+    if (miplay.activeIds.length > 0) await miplay.release();
   }
 
   return { init, dispose };
