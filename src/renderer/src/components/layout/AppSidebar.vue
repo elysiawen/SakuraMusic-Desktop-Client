@@ -367,8 +367,23 @@ function isActiveShortcut(tab: LibraryTab): boolean {
   /* 顶部不留内边距：品牌行自己撑满 --titlebar-h，与右侧顶栏同高。 */
   padding: 0 14px 16px;
   border-right: 1px solid var(--border);
-  /* 明确的浅灰底：整窗只有左右分层，靠这道色差把两列分开（不靠顶栏横线）。 */
-  background: var(--bg-soft);
+  /*
+   * 侧边栏底色：`--sidebar-bg` 内部已经把「用户调的透明度 → 默认值」
+   * 两级回退算好了（见 themes.css）。
+   */
+  background: var(--sidebar-bg);
+}
+
+/*
+ * 只有需要模糊时才开。
+ *
+ * 常开 `backdrop-filter` 会让侧边栏变成独立合成层，滚动列表时每帧都要重算
+ * ——完全不透明的时候这份开销纯属白付。
+ */
+:root[data-wallpaper='on'] .sidebar,
+:root[data-sidebar-blur='on'] .sidebar {
+  backdrop-filter: blur(var(--sidebar-blur));
+  -webkit-backdrop-filter: blur(var(--sidebar-blur));
 }
 
 /*

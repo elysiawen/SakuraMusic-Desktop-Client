@@ -26,6 +26,7 @@ import type {
   TrayMenuWindowSize,
   SaveServerInput,
   ServerProbeResult,
+  WallpaperChooseResult,
 } from '@shared/ipc';
 
 /**
@@ -48,6 +49,9 @@ const api: DesktopApi = {
   updateConfig: (patch: DesktopConfigPatch): Promise<DesktopConfig> =>
     ipcRenderer.invoke('config:update', patch),
   chooseDirectory: (): Promise<string | null> => ipcRenderer.invoke('dialog:choose-directory'),
+  chooseWallpaper: (): Promise<WallpaperChooseResult | null> =>
+    ipcRenderer.invoke('wallpaper:choose'),
+  clearWallpaper: (): Promise<DesktopConfig> => ipcRenderer.invoke('wallpaper:clear'),
   getAppInfo: (): Promise<AppInfo> => ipcRenderer.invoke('app:info'),
   openExternal: (url: string): Promise<void> => ipcRenderer.invoke('shell:open-external', url),
   showItemInFolder: (path: string): Promise<void> => ipcRenderer.invoke('shell:show-item', path),

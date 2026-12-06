@@ -3,6 +3,7 @@ import { request as httpRequest } from 'node:http';
 import { extname, resolve, sep } from 'node:path';
 import { Readable } from 'node:stream';
 import { net, protocol } from 'electron';
+import { resolveWallpaperPath } from '../wallpaper';
 
 /**
  * 页面与全部请求共用的固定 origin。
@@ -42,6 +43,16 @@ const MIME: Record<string, string> = {
 };
 
 const BFF_PREFIXES = ['/api/', '/media/', '/offline/', '/connect/'];
+
+/**
+ * 自定义背景图走这个前缀。
+ *
+ * 背景图存在 userData 下，不在 rendererRoot 里，所以 `serveAsset` 那条
+ * 静态路径走不通（它的越界检查会直接 403）。这里单独放行，并交给
+ * `resolveWallpaperPath` 做文件名收敛——只认单层文件名，杜绝被当成
+ * 任意文件读取的口子。
+ */
+const WALLPAPER_PREFIX = '/wallpaper/';
 
 /** Host 指向 sakura://app，编码与长度由 Chromium 重算；这些头带过去只会出错。 */
 const STRIP_HEADERS = new Set([
@@ -206,12 +217,39 @@ async function serveAsset(
   }
 }
 
+async function serveWallpaper(pathname: string): Promise<Response> {
+  const name = pathname.slice(WALLPAPER_PREFIX.length);
+  const filePath = resolveWallpaperPath(name);
+  if (!filePath) return notFound();
+
+  try {
+    const data = await readFile(filePath);
+    const ext = extname(filePath).toLowerCase();
+    return new Response(data, {
+      status: 200,
+      headers: {
+        'Content-Type': MIME[ext] ?? 'application/octet-stream',
+        'Content-Length': String(data.length),
+        'X-Content-Type-Options': 'nosniff',
+        /*
+         * 文件名是内容哈希，内容变了名字必然变，所以可以长缓存。
+         * 换背景图时 URL 跟着换，不存在"换了图还显示旧图"的问题。
+         */
+        'Cache-Control': 'public, max-age=31536000, immutable',
+      },
+    });
+  } catch {
+    return notFound();
+  }
+}
+
 /** 在 app.whenReady() 之后、任何窗口 loadURL 之前调用。 */
 export function registerAppProtocol(options: AppProtocolOptions): void {
   protocol.handle(APP_SCHEME, async (request) => {
     const url = new URL(request.url);
     const pathAndQuery = url.pathname + url.search;
     try {
+      if (url.pathname.startsWith(WALLPAPER_PREFIX)) return await serveWallpaper(url.pathname);
       if (isBffPath(url.pathname)) return await forwardToBff(request, options, pathAndQuery);
       return await serveAsset(request, options, pathAndQuery, url.pathname);
     } catch {

@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import SakuraPetals from '@/components/common/SakuraPetals.vue';
+import AppWallpaper from '@/components/common/AppWallpaper.vue';
 import AppSidebar from '@/components/layout/AppSidebar.vue';
 import { nowPlayingModeDef } from '@/components/nowPlaying/nowPlayingModes';
 import { initNowPlayingHost } from '@/nowPlaying/host';
@@ -16,8 +17,10 @@ import { usePreferencesStore } from '@/stores/preferences';
 import { useRoomStore } from '@/stores/room';
 import { useThemeStore } from '@/stores/theme';
 import { useUiStore } from '@/stores/ui';
+import { useWallpaperStore } from '@/stores/wallpaper';
 
 const theme = useThemeStore();
+const wallpaper = useWallpaperStore();
 const player = usePlayerStore();
 const transport = useTransport();
 const library = useLibraryStore();
@@ -157,6 +160,13 @@ async function onKeydown(event: KeyboardEvent): Promise<void> {
 
 onMounted(() => {
   window.addEventListener('keydown', onKeydown);
+  // 自定义背景：拉一次本地配置，读到之后背景层才会显示。
+  void window.sakura
+    .getConfig()
+    .then((config) => wallpaper.apply(config))
+    .catch(() => {
+      // 读不到配置就当没设过背景，用纯色底继续跑。
+    });
   // 平台开关与静态能力：拉一次云端配置，失败时用本地快照顶着。
   void preferences.ensureInitialized();
   // 本地下载索引：播放器据此决定是走本地文件还是在线取流。
@@ -178,6 +188,7 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="app-shell">
+    <AppWallpaper />
     <SakuraPetals v-if="theme.petals" />
 
     <!--

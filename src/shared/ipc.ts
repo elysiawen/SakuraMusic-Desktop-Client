@@ -98,6 +98,49 @@ export interface DesktopConfig {
   nowPlayingBounds: WindowBounds | null;
   /** Windows 任务栏预览：自绘封面卡片 + 缩略图控制按钮。其它平台忽略。 */
   taskbarPreview: boolean;
+  /**
+   * 自定义背景图文件名（不含目录，存在 userData/wallpapers 下）。
+   *
+   * null 表示用纯色底。存文件名而不是绝对路径：目录由主进程决定，
+   * 渲染端只负责拼成 `sakura://app/wallpaper/<file>` 交给协议层。
+   */
+  wallpaperFile: string | null;
+  /** 背景图模糊半径（px）；0 = 不模糊。 */
+  wallpaperBlur: number;
+  /** 背景图不透明度（0.1~1）。调低等于让底色透出来。 */
+  wallpaperOpacity: number;
+  /**
+   * 遮罩强度（0~1）：背景图上叠一层底色，压住画面保证前景文字可读。
+   *
+   * 0 表示完全不遮，图片原样铺满——好看但深色主题下字会糊，
+   * 所以默认给一个中间值而不是 0。
+   */
+  wallpaperDim: number;
+  /**
+   * 侧边栏模糊（px）。
+   *
+   * null 表示用主题默认值（浅色 22 / 深色 28）。调过之后只影响侧边栏自己，
+   * 播放条与浮层不受影响。
+   */
+  sidebarBlur: number | null;
+  /**
+   * 侧边栏底色不透明度（0~1）。
+   *
+   * null 表示用默认：没背景图时 1（实心），有背景图时 0.62（透出图片）。
+   * 这个「默认随背景图变」的行为很重要——新装用户没有背景图时，
+   * 侧边栏就该是原来的实心浅灰。
+   */
+  sidebarOpacity: number | null;
+  /**
+   * 播放条模糊（px）。null 表示用主题默认值。
+   */
+  playerBarBlur: number | null;
+  /**
+   * 播放条底色不透明度（0.3~1）。
+   *
+   * 默认 0.84。调低会让底下的内容（尤其自定义背景图）透上来。
+   */
+  playerBarOpacity: number;
 }
 
 export interface HealthPayload {
@@ -173,6 +216,14 @@ export interface DesktopConfigPatch {
   lyricShowTrans?: boolean;
   lyricTwoLine?: boolean;
   taskbarPreview?: boolean;
+  wallpaperFile?: string | null;
+  wallpaperBlur?: number;
+  wallpaperOpacity?: number;
+  wallpaperDim?: number;
+  sidebarBlur?: number | null;
+  sidebarOpacity?: number | null;
+  playerBarBlur?: number | null;
+  playerBarOpacity?: number;
 }
 
 /** 桌面歌词的一个字（逐字歌词才有）。 */
@@ -614,6 +665,12 @@ export interface TrayApi {
   hide: () => void;
 }
 
+/** 选背景图的结果：成功时带上新配置，失败时只有原因（配置原样返回）。 */
+export interface WallpaperChooseResult {
+  config: DesktopConfig;
+  error?: string;
+}
+
 export interface DesktopApi {
   /** `darwin` / `win32` / `linux`，用于标题栏与快捷键差异。 */
   platform: string;
@@ -624,6 +681,10 @@ export interface DesktopApi {
   clearSession: () => Promise<{ ok: boolean }>;
   updateConfig: (patch: DesktopConfigPatch) => Promise<DesktopConfig>;
   chooseDirectory: () => Promise<string | null>;
+  /** 选一张自定义背景图；用户取消时返回 null。 */
+  chooseWallpaper: () => Promise<WallpaperChooseResult | null>;
+  /** 移除自定义背景图（同时删掉已入库的文件）。 */
+  clearWallpaper: () => Promise<DesktopConfig>;
   getAppInfo: () => Promise<AppInfo>;
   openExternal: (url: string) => Promise<void>;
   showItemInFolder: (path: string) => Promise<void>;

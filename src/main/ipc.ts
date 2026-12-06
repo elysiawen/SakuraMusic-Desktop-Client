@@ -38,6 +38,7 @@ import {
 import { logTaskbarPreview, setTaskbarPreviewImage } from './windows/taskbarPreview';
 import { applyTrayWindowSize, getTrayMenuState, hideTrayMenu, pushTrayMenuState } from './trayMenu';
 import { probeServer } from './bff/gateway';
+import { clearWallpaperFiles, importWallpaper } from './wallpaper';
 
 interface IpcContext {
   getMainWindow: () => BrowserWindow | null;
@@ -136,6 +137,14 @@ export function registerIpc(context: IpcContext): void {
       lyricShowTrans,
       lyricTwoLine,
       taskbarPreview,
+      wallpaperFile,
+      wallpaperBlur,
+      wallpaperOpacity,
+      wallpaperDim,
+      sidebarBlur,
+      sidebarOpacity,
+      playerBarBlur,
+      playerBarOpacity,
     } = patch ?? {};
     const next = saveConfig({
       deviceName,
@@ -158,6 +167,14 @@ export function registerIpc(context: IpcContext): void {
       lyricShowTrans,
       lyricTwoLine,
       taskbarPreview,
+      wallpaperFile,
+      wallpaperBlur,
+      wallpaperOpacity,
+      wallpaperDim,
+      sidebarBlur,
+      sidebarOpacity,
+      playerBarBlur,
+      playerBarOpacity,
     });
     // 额度调小后立刻按 LRU 压回去，设置页的占用统计也会随之下降。
     trimCache('audio');
@@ -277,6 +294,44 @@ export function registerIpc(context: IpcContext): void {
       : await dialog.showOpenDialog(options);
     if (result.canceled) return null;
     return result.filePaths[0] ?? null;
+  });
+
+  /*
+   * 选一张背景图。
+   *
+   * 选完就立刻复制进 userData：用户接下来很可能把原图挪走或删掉，
+   * 直接引用原路径的话下次启动背景就静默消失了。
+   */
+  ipcMain.handle(
+    'wallpaper:choose',
+    async (event): Promise<{ config: DesktopConfig; error?: string } | null> => {
+      const options: Electron.OpenDialogOptions = {
+        title: '选择背景图',
+        properties: ['openFile'],
+        filters: [{ name: '图片', extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif', 'avif'] }],
+      };
+      const window = windowOf(event);
+      const result = window
+        ? await dialog.showOpenDialog(window, options)
+        : await dialog.showOpenDialog(options);
+      // 用户取消：返回 null 让渲染端什么都不做（不要弹 toast）。
+      if (result.canceled || !result.filePaths[0]) return null;
+
+      const picked = await importWallpaper(result.filePaths[0]);
+      if (!picked.file) return { config: getConfig(), error: picked.error ?? '读取图片失败' };
+
+      const next = saveConfig({ wallpaperFile: picked.file });
+      context.onConfigChanged?.(next);
+      return { config: next };
+    },
+  );
+
+  // 移除背景图：清配置 + 删文件，别在 userData 里留垃圾。
+  ipcMain.handle('wallpaper:clear', async (): Promise<DesktopConfig> => {
+    await clearWallpaperFiles();
+    const next = saveConfig({ wallpaperFile: null });
+    context.onConfigChanged?.(next);
+    return next;
   });
 
   ipcMain.handle(

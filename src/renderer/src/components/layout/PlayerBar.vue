@@ -382,9 +382,20 @@ function openRemoteDevice(): void {
   flex: none;
   padding: 0 18px;
   border-top: 1px solid var(--border);
-  background: color-mix(in srgb, var(--bg) 84%, transparent);
-  backdrop-filter: blur(var(--glass-blur));
-  -webkit-backdrop-filter: blur(var(--glass-blur));
+  /*
+   * 底色透明度可调（设置 → 外观 → 播放条）。
+   *
+   * `--player-bar-alpha` 没设过时兜底 0.84，就是原来的观感。
+   * 用 `color-mix` 与 `--bg` 混合而不是写死 rgba：深色主题下才不会发白。
+   */
+  background: color-mix(
+    in srgb,
+    var(--bg) calc(var(--player-bar-alpha, 0.84) * 100%),
+    transparent
+  );
+  /* 模糊同样可单独调；没调过时回落到全局 --glass-blur（跟随主题）。 */
+  backdrop-filter: blur(var(--player-bar-blur, var(--glass-blur)));
+  -webkit-backdrop-filter: blur(var(--player-bar-blur, var(--glass-blur)));
 }
 
 .player-inner {

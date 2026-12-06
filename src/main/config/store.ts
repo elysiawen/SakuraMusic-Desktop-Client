@@ -65,6 +65,19 @@ function defaultConfig(): DesktopConfig {
     mainWindowMaximized: false,
     nowPlayingBounds: null,
     taskbarPreview: true,
+    // 默认没有背景图：新装用户看到的就是干净的白底/深色底。
+    wallpaperFile: null,
+    // 给一点模糊和遮罩：用户随手选一张照片也不至于让文字糊成一片。
+    wallpaperBlur: 24,
+    wallpaperOpacity: 1,
+    wallpaperDim: 0.35,
+    // 侧边栏 / 播放条各自独立；null = 用主题默认值。
+    sidebarBlur: null,
+    // null = 默认：没背景图时实心，有背景图时 0.62。
+    sidebarOpacity: null,
+    playerBarBlur: null,
+    // 0.84 是原来的写死值，保持默认观感不变。
+    playerBarOpacity: 0.84,
   };
 }
 
@@ -98,6 +111,18 @@ function sanitize(input: Partial<DesktopConfig> | null | undefined): DesktopConf
   const retentionDays = (value: number, fallback: number): number => {
     if (value === -1) return -1;
     return Number.isFinite(value) ? Math.min(3650, Math.max(1, Math.round(value))) : fallback;
+  };
+  /**
+   * 模糊半径：0–64px。
+   *
+   * `null` / `undefined` 要保留成 null（表示「跟随主题」），
+   * 不能像其它数值字段那样回落到默认值——那会让「跟随主题」变成一个
+   * 永远固定在 22px 的死值，明暗切换时不再变化。
+   */
+  const blurValue = (value: unknown): number | null => {
+    if (value === null || value === undefined || value === '') return null;
+    const num = Number(value);
+    return Number.isFinite(num) ? Math.min(64, Math.max(0, Math.round(num))) : null;
   };
 
   const lyricFontSize = Number(raw.lyricFontSize);
@@ -167,6 +192,48 @@ function sanitize(input: Partial<DesktopConfig> | null | undefined): DesktopConf
     nowPlayingBounds: bounds(raw.nowPlayingBounds),
     // 缺省为开：配置记录里没这个字段时也要默认启用。
     taskbarPreview: raw.taskbarPreview !== false,
+    /*
+     * 背景图文件名：只收单层文件名。
+     *
+     * 配置是可以被手改的 JSON，如果这里放行 `../` 或盘符，协议层就会变成
+     * 任意文件读取的入口。真正的收敛在 `resolveWallpaperPath` 里又做了一遍
+     * （那道才是安全边界），这里只是不让脏值进配置文件。
+     */
+    wallpaperFile: /^[0-9a-f]{8,64}\.(png|jpe?g|webp|gif|avif)$/i.test(
+      String(raw.wallpaperFile ?? ''),
+    )
+      ? String(raw.wallpaperFile)
+      : null,
+    // 模糊上限 64px：再高就看不出是图片了，而且大半径滤镜会明显掉帧。
+    wallpaperBlur: Number.isFinite(Number(raw.wallpaperBlur))
+      ? Math.min(64, Math.max(0, Math.round(Number(raw.wallpaperBlur))))
+      : fallback.wallpaperBlur,
+    wallpaperOpacity: Number.isFinite(Number(raw.wallpaperOpacity))
+      ? Math.round(Math.min(1, Math.max(0.1, Number(raw.wallpaperOpacity))) * 100) / 100
+      : fallback.wallpaperOpacity,
+    wallpaperDim: Number.isFinite(Number(raw.wallpaperDim))
+      ? Math.round(Math.min(1, Math.max(0, Number(raw.wallpaperDim))) * 100) / 100
+      : fallback.wallpaperDim,
+    /*
+     * 侧边栏 / 播放条的独立模糊。
+     *
+     * null 表示「没调过」，用主题默认值。必须区分「没设过」和「设成 0」
+     * ——0 是合法值（完全不模糊，追求极致性能或纯色观感的用户会这么选），
+     * 不能和 null 混成同一个。
+     */
+    sidebarBlur: blurValue(raw.sidebarBlur),
+    playerBarBlur: blurValue(raw.playerBarBlur),
+    // 侧边栏透明度：null 保留「随背景图变」的默认行为。
+    sidebarOpacity:
+      raw.sidebarOpacity === null || raw.sidebarOpacity === undefined
+        ? null
+        : Number.isFinite(Number(raw.sidebarOpacity))
+          ? Math.round(Math.min(1, Math.max(0, Number(raw.sidebarOpacity))) * 100) / 100
+          : null,
+    // 下限 0.3：再低控制键就压不住背景了。
+    playerBarOpacity: Number.isFinite(Number(raw.playerBarOpacity))
+      ? Math.round(Math.min(1, Math.max(0.3, Number(raw.playerBarOpacity))) * 100) / 100
+      : fallback.playerBarOpacity,
   };
 }
 

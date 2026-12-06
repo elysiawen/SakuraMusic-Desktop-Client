@@ -64,6 +64,12 @@
   --text-faint: #8a93a6;
 
   --shadow-color: rgba(20, 30, 60, 0.14);
+  /*
+   * 界面毛玻璃的模糊半径（主题默认值）。
+   *
+   * 浮层、菜单、队列面板直接用它；侧边栏与播放条各有自己的 override，
+   * 没单独调过时才回落到这里——两级回退，不再有中间的「全局 override」。
+   */
   --glass-blur: 22px;
 
   --input-bg: rgba(255, 255, 255, 0.82);
@@ -75,6 +81,40 @@
 
   --accent-soft: color-mix(in srgb, var(--accent) 14%, transparent);
   --accent-softer: color-mix(in srgb, var(--accent) 6%, transparent);
+
+  /*
+   * 外壳底色。侧边栏用它，而不是直接写 `--bg-soft`。
+   *
+   * `-base` 是「没调过时该是多少」：没背景图时完全不透明（就是原来的实心
+   * 浅灰），有背景图时降到 62% 让图透上来。用户拖过滑杆后
+   * `--sidebar-alpha` 覆盖它，形成三级回退。
+   *
+   * 之所以走中间变量而不是直接改 `--bg-soft`：那个还被下拉、浮层用着，
+   * 那些地方必须保持不透明，否则弹层后面的内容会透出来，像没渲染完。
+   */
+  --sidebar-alpha-base: 1;
+  --sidebar-bg: color-mix(
+    in srgb,
+    var(--bg-soft) calc(var(--sidebar-alpha, var(--sidebar-alpha-base)) * 100%),
+    transparent
+  );
+  /*
+   * 侧边栏自己的模糊。
+   *
+   * 没单独调过时回落到主题默认 `--glass-blur`，所以老用户的观感完全不变。
+   * 调过之后与全局脱钩，播放条和浮层不受影响。
+   */
+  --sidebar-blur: var(--sidebar-blur-override, var(--glass-blur));
+}
+
+/*
+ * 自定义背景图开启时：外壳默认变半透明，让图透上来。
+ *
+ * 只是把**默认值**降下来；用户拖过滑杆之后 `--sidebar-alpha` 优先，
+ * 这里就不再影响。
+ */
+:root[data-wallpaper='on'] {
+  --sidebar-alpha-base: 0.62;
 }
 
 /* 深色：同一套变量换一组值，配色（accent）跟随上面的 data-palette。 */
@@ -119,6 +159,7 @@
   --text-faint: var(--dark-text-faint);
 
   --shadow-color: var(--dark-shadow-color);
+  /* 深色下界面更「厚」，模糊给大一点，和浅色的 22px 拉开层次。 */
   --glass-blur: var(--dark-glass-blur);
 
   --input-bg: var(--dark-input-bg);
