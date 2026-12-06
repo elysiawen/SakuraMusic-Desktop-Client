@@ -826,7 +826,15 @@ export interface MiPlayApi {
    *
    * `startMs` 是曲目内的起始位置；非 0 时 PTS 和进度条都从这里起算。
    */
-  seekToStart: (id: string, startMs?: number) => Promise<void>;
+  /**
+   * 重锚到指定位置。
+   *
+   * `anchorUs` 是多设备同步用的统一时间基准（主进程单调时钟，µs）。
+   * 同一批设备传同一个值，`TIME_OFFSET` 就完全相同，播放位置对齐。
+   */
+  seekToStart: (id: string, startMs?: number, anchorUs?: number) => Promise<void>;
+  /** 取一个统一时间锚点（µs，主进程单调时钟）。 */
+  syncAnchor: (leadMs?: number) => Promise<number>;
   /** renderer WebCodecs 编码的 AAC AU → 主进程。 */
   pushFrame: (id: string, au: Buffer | Uint8Array, ptsUs: number) => void;
   /**

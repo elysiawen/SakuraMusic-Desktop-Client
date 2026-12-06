@@ -225,16 +225,29 @@ export function createFanoutOutput(
      *
      * 只要有一台拿到有效数据就算这一轮成功：不能因为组里有一台
      * 掉线，就让 `player` 把整组判成「设备失去响应」并收回本机。
+     *
+     * ## 这里**不摘设备**
+     *
+     * 曾经写成 `if (!fresh) onChildLost(child.id)`，那是错的：
+     *
+     * `child.refresh()` 返回 false 只代表「这一轮没读到状态」，
+     * 而刚投送完的设备本来就会有一小段时间读不到——它还在
+     * `SetAVTransportURI` 的过渡期，`GetPositionInfo` 会回 Fault
+     * 或者返回空。这时立刻摘掉它，用户看到的就是
+     * **「一台在放，另一台投了但不在放」**，而且它再也不会被
+     * 重新纳入广播。
+     *
+     * 真正的「掉线」判定在协议层：各 store 有自己的失败计数
+     * （`MAX_POLL_FAILURES`，连续 5 次、约 7.5 秒），到阈值才摘。
+     * 这一层没有计数，就不该替协议层做决定。
      */
     async refresh(): Promise<boolean> {
       const results = await Promise.all(
         alive().map(async (child) => {
           try {
-            const fresh = await child.refresh();
-            if (!fresh) options.onChildLost?.(child.id);
-            return fresh;
+            return await child.refresh();
           } catch {
-            options.onChildLost?.(child.id);
+            // 单台抛异常：这一轮算它没读到，但不动它的成员资格。
             return false;
           }
         }),

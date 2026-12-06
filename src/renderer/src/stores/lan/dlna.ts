@@ -435,6 +435,11 @@ export const useDlnaStore = defineStore('dlna', () => {
        * 已经在投的别的设备要留着——多设备投放时 `playTrack` 会对每台
        * 各调一次 `castTrack`，如果这里整体覆盖，第一台刚记上就被
        * 第二台挤掉了，结果只有最后一台有状态。
+       *
+       * 这里读-写之间没有 `await`，是同步完成的，所以不会丢写。
+       * 真正需要小心的并发写状态表在 `refresh()` 里
+       * （`nowPlaying.value[id] = ...`，那里跨了 await），
+       * 见那处的注释。
        */
       if (!activeIds.value.includes(rendererId)) {
         activeIds.value = [...activeIds.value, rendererId];
@@ -542,10 +547,23 @@ export const useDlnaStore = defineStore('dlna', () => {
         durationSeconds: corrected.durationSeconds,
         errored: corrected.transportStatus === 'ERROR_OCCURRED',
       });
-      nowPlaying.value = {
-        ...nowPlaying.value,
-        [rendererId]: corrected,
-      };
+      /*
+       * **直接改属性，不要整体替换对象。**
+       *
+       * 写成 `nowPlaying.value = { ...nowPlaying.value, [id]: corrected }`
+       * 是读-改-写：多台设备并发 `refresh` 时（投送多台、轮询同一轮），
+       * 两个调用都可能在 `await api().nowPlaying()` 处挂起，醒来后
+       * 各自拿着**旧的**快照展开再赋值——后写的把先写的整台设备抹掉。
+       *
+       * 后果：被抹掉的那台 `nowPlaying[id]` 变成 undefined，
+       * `singleOutputFor.refresh()` 返回 false，卡片显示「未投放」，
+       * 而设备其实在正常播放。这正是用户说的
+       * **「一台在放，另一台不在放」**。
+       *
+       * `nowPlaying.value` 是 `reactive`/`ref` 包的对象，逐键赋值同样
+       * 触发响应式更新，而且不会互相覆盖。
+       */
+      nowPlaying.value[rendererId] = corrected;
       if (hasVolume(volume)) applyDeviceVolume(rendererId, volume);
       poller.succeed(rendererId);
     } catch {
@@ -685,19 +703,42 @@ export const useDlnaStore = defineStore('dlna', () => {
 
   /* ---------------- 传输控制 ---------------- */
 
-  /** 对全部投放中的设备广播一个动作。单设备时退化成一次调用。 */
+  /**
+   * 对全部投放中的设备广播一个动作。单设备时退化成一次调用。
+   *
+   * ## 多设备同步的现实
+   *
+   * DLNA 和 MiPlay 的本质不同：设备自己按 URL 拉流、自己解码播放，
+   * 我们手里没有 `TIME_OFFSET` 这种时间基准可以下发。能做的只有
+   * **让指令尽可能同时到达**。
+   *
+   * `Promise.all` 已经把 IPC 发出压在同一批微任务里，剩下的抖动来自
+   * 主进程对每台设备各自的 SOAP 往返（HTTP 请求 + 设备响应），
+   * 这个我们控制不了——设备什么时候执行 `Seek` 是它自己的事。
+   *
+   * 所以 DLNA 的同步下限就是「指令同时发出」，实际误差取决于设备。
+   * 不假装能做到 MiPlay 那种毫秒级对齐。
+   */
   async function broadcastPer<T>(fn: (id: string) => Promise<T>): Promise<void> {
     const ids = activeIds.value;
     if (ids.length === 0) return;
-    await Promise.all(
-      ids.map(async (id) => {
-        try {
-          await fn(id);
-        } catch (cause) {
-          toast.error(describe(cause));
-        }
-      }),
-    );
+    /*
+     * 先建好所有 promise，再一起 await。
+     *
+     * 直接在 `map` 里 `await` 会让第二台的请求等第一台的响应回来才发出，
+     * 那就是串行了——十台设备能差出好几秒。
+     *
+     * 写成两段：`map` 只负责发起（同步跑完，所有请求同时入队），
+     * `Promise.all` 负责等结果。
+     */
+    const pending = ids.map(async (id) => {
+      try {
+        await fn(id);
+      } catch (cause) {
+        toast.error(describe(cause));
+      }
+    });
+    await Promise.all(pending);
   }
 
   async function play(): Promise<void> {
@@ -897,12 +938,82 @@ export const useDlnaStore = defineStore('dlna', () => {
         }
       },
 
+      /**
+       * 让设备继续播放。
+       *
+       * ## 为什么不能只发 `Play`
+       *
+       * AVTransport 的 `Play` 在 `PAUSED_PLAYBACK` 上应该恢复播放，
+       * 但实测那台 Redmi 电视**不认**——发了它还是停着。
+       * 部分设备在暂停后还会把传输状态掉到 `STOPPED`，
+       * 那时 `Play` 直接回 Fault（没有「当前播放位置」可恢复）。
+       *
+       * ## 回退策略
+       *
+       * 发 `Play` → 等一下 → 读状态。如果还在暂停/停止，
+       * 就**重新投一次**（`castTrack` + 定位到上次进度）。
+       *
+       * 重投是破坏性的（会 `SetAVTransportURI` 打断当前播放），
+       * 所以只在「Play 确实没生效」时才做，不能无条件重投。
+       *
+       * 这条路径只在 `resume()` 被显式调用时走——用户在控制条上按
+       * 播放，或者追加设备后让老设备跟上。正常播放中不会被触发。
+       */
       async resume(): Promise<void> {
+        const before = nowPlaying.value[rendererId];
+        const resumeFrom = before?.positionSeconds ?? 0;
+
         try {
           await api().play(rendererId);
-        } catch (cause) {
-          toast.error(describe(cause));
+        } catch {
+          // `Play` 被拒（多半是 STOPPED）：直接走下面的重投。
         }
+
+        /*
+         * 等设备响应再判断。
+         *
+         * 300ms 是实测的最小可靠值：更短的话设备还没来得及更新
+         * `TransportState`，读到的是旧的暂停态，会误判成「没生效」
+         * 而白白重投一次。
+         */
+        await new Promise((resolve) => { window.setTimeout(resolve, 300); });
+
+        let state: DlnaNowPlaying | null = null;
+        try {
+          state = await api().nowPlaying(rendererId);
+        } catch {
+          state = null;
+        }
+
+        const playingNow =
+          state?.state === 'PLAYING' ||
+          (state !== null && state.positionSeconds > resumeFrom + 0.5);
+
+        if (playingNow) {
+          if (state) {
+            nowPlaying.value[rendererId] = inferPlayback(rendererId, state);
+          }
+          return;
+        }
+
+        /*
+         * `Play` 没生效：重新投一次。
+         *
+         * 用 `player.current` 而不是缓存——用户可能已经切歌了，
+         * 重投的必须是**当前**这首。
+         */
+        const track = player.current;
+        if (!track) return;
+        console.warn(
+          `[dlna] Play 未生效（状态 ${state?.state ?? '未知'}），重投 ${resumeFrom.toFixed(1)}s`,
+        );
+        await castTrack(rendererId, track);
+        if (resumeFrom > 1) {
+          await api()
+            .seek(rendererId, formatHms(resumeFrom))
+            .catch(() => { /* 设备不接受定位：从头放总比不响好 */ });
+        }
+        await refresh(rendererId);
       },
 
       async seek(seconds: number): Promise<void> {
@@ -1027,7 +1138,13 @@ export const useDlnaStore = defineStore('dlna', () => {
   /* ---------------- 音量 ---------------- */
 
   function applyDeviceVolume(rendererId: string, next: DlnaVolume): void {
-    volumes.value = { ...volumes.value, [rendererId]: next };
+    /*
+     * 逐键赋值，不要整体替换。
+     *
+     * `refresh` 里对多台设备是并发的（投送多台时 `Promise.all`，
+     * 轮询也是并发 tick），整体替换是读-改-写，会互相覆盖。
+     */
+    volumes.value[rendererId] = next;
   }
 
   /**
@@ -1063,10 +1180,8 @@ export const useDlnaStore = defineStore('dlna', () => {
      * 真正的结果以 IPC 回读为准——设备接受就落地，忽略就回到设备真实值。
      */
     const current = volumes.value[rendererId];
-    volumes.value = {
-      ...volumes.value,
-      [rendererId]: { volume: value, mute: current?.mute ?? null },
-    };
+    // 逐键赋值：整体替换在多设备并发时会互相覆盖（见 applyDeviceVolume）。
+    volumes.value[rendererId] = { volume: value, mute: current?.mute ?? null };
 
     try {
       const volume = await api().setVolume(rendererId, value);

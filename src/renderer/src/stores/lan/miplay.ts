@@ -282,6 +282,66 @@ export const useMiPlayStore = defineStore('miplay', () => {
     });
   }
 
+  /* ---------- 多设备同步锚点 ---------- */
+
+  /**
+   * 取一个**统一时间锚点**，供所有设备在同一时刻起播。
+   *
+   * 为什么必须由主进程生成：`nowUs` 底层是 `performance.now()`，
+   * 那是**进程内**单调时钟。渲染进程的 `performance.now()` 和主进程
+   * 的数值完全不可比（起点不同）。锚点要传给主进程里的各个 session
+   * 用，就只能用主进程的基准。
+   *
+   * `leadMs` 是提前量：锚点不能是「现在」，得给各设备留出收到指令、
+   * 开始推流的时间。太小的话慢的设备收到时锚点已过期，电视会把
+   * latency 钳到 0 从当前点开始播，反而更乱。
+   */
+  async function makeSyncAnchor(leadMs = 500): Promise<number | undefined> {
+    try {
+      return await window.sakura.miplay.syncAnchor(leadMs);
+    } catch (e) {
+      console.warn('[MiPlay] 取同步锚点失败，退回各自计时:', e);
+      return undefined;
+    }
+  }
+
+  /**
+   * 「同一轮」内共享的锚点。
+   *
+   * 多设备的 `playTrack` 是 fanout **并发**调进来的（`Promise.all`），
+   * 每台各调一次 `seekToStart`。如果每台自己取锚点，就又退回
+   * 「各取各的当前时刻」，同步白做。
+   *
+   * 关键点：**共享的是一个 Promise，不是值。**
+   *
+   * 并发调用会在同一微任务批次里一起进来，那时 `sharedAnchor` 还是空的。
+   * 如果缓存的是值，第一个 `await` 还没返回，第二个调用看到空值又去
+   * 生成一次——两边拿到不同锚点，同步照样失败。
+   *
+   * 缓存 Promise 就对了：第一个调用建 Promise，其余立刻复用同一个，
+   * 最终 `await` 出来的是同一个数值。
+   *
+   * `WINDOW_MS` 取 2000ms：比任何一次用户操作间隔都短，
+   * 又足够覆盖一次投送/切歌里所有设备的调用。
+   */
+  const ANCHOR_WINDOW_MS = 2_000;
+  let sharedAnchor: { promise: Promise<number | undefined>; at: number } | null = null;
+
+  function sharedSyncAnchor(): Promise<number | undefined> {
+    const now = Date.now();
+    if (sharedAnchor && now - sharedAnchor.at < ANCHOR_WINDOW_MS) {
+      return sharedAnchor.promise;
+    }
+    const promise = makeSyncAnchor();
+    sharedAnchor = { promise, at: now };
+    return promise;
+  }
+
+  /** 一轮结束：下一轮重新取锚点。 */
+  function resetSharedAnchor(): void {
+    sharedAnchor = null;
+  }
+
   /* ---------- 投送 ---------- */
 
   /**
@@ -385,6 +445,14 @@ export const useMiPlayStore = defineStore('miplay', () => {
       }
 
       /*
+       * 追加设备 = 整组一起播（见 `player.attachRemote` 的说明）。
+       *
+       * 这里不再尝试「保持暂停」：`cast(id)` 的 RTSP `PLAY` 已经让
+       * 电视进入渲染态，事后补 PAUSE 只能按回去，中间会有声音漏出来。
+       * 与其做半吊子的继承，不如统一成「点了投放就一起响」。
+       */
+
+      /*
        * 把这一台交给 `player.attachRemote` 去并进当前组。
        *
        * **不要自己拼 fanout 再 attach。**
@@ -419,6 +487,63 @@ export const useMiPlayStore = defineStore('miplay', () => {
        * `pushFrame` 会打空。
        */
       activeIds.value = [...activeIds.value, id];
+
+      /*
+       * **整组重锚。**
+       *
+       * 新设备是「从当前进度开始播」，但老设备从它们的旧锚点一路播到了
+       * 现在——两边的 `TIME_OFFSET` 不同，播放位置就不同，听起来就是
+       * 「新加的那台慢半拍/快半拍」。
+       *
+       * 只给新设备锚定没用：老设备不会自动跟过来。必须让**整组**
+       * 统一到同一个锚点、同一个位置，这才是真正对齐。
+       *
+       * 这等价于用户手动拖一下进度条（那正是他验证过能同步的操作），
+       * 只是这里自动做了。
+       *
+       * 位置取 `player.preciseTime()`：它比 `currentTime` 精确
+       * （后者只靠 `timeupdate` 刷新，约 4Hz，差零点几秒）。
+       */
+      const groupIds = [...activeIds.value];
+      if (groupIds.length > 1) {
+        const positionMs = Math.max(0, Math.round(player.preciseTime() * 1000));
+        const anchorUs = await makeSyncAnchor();
+        for (const gid of groupIds) {
+          try {
+            await window.sakura.miplay.seekToStart(gid, positionMs, anchorUs);
+          } catch (e) {
+            console.warn(`[MiPlay] 整组重锚失败 (${gid}):`, e);
+          }
+        }
+        /*
+         * **显式唤醒每一台。**
+         *
+         * 追加设备 = 整组一起播（见 `player.attachRemote`）。
+         * 光靠 `seekToStart` 不够：它清的是主进程会话的 `paused`，
+         * 而电视侧的渲染器可能仍停在暂停上——特别是用户手动
+         * 暂停过的那台，它收到的是 `PAUSE` 指令。
+         *
+         * 所以要逐台补一条 `RESUME`。对已经在播的幂等。
+         */
+        for (const gid of groupIds) {
+          try {
+            await window.sakura.miplay.play(gid);
+          } catch (e) {
+            console.warn(`[MiPlay] 唤醒失败 (${gid}):`, e);
+          }
+        }
+        /*
+         * 管线也要跟着重来一遍，否则它还在按旧游标推 AU，
+         * 而各设备已经按新锚点排程——第一批 AU 的 PTS 会对不上。
+         *
+         * 无条件重启：追加设备 = 整组一起播（见 `player.attachRemote`）。
+         */
+        restartAudio?.(groupIds, positionMs);
+        console.log(
+          `[MiPlay] 整组重锚到 ${positionMs} ms（${groupIds.length} 台，` +
+          `锚点 ${anchorUs ?? '各自计时'}）`,
+        );
+      }
     } finally {
       addingTarget = false;
     }
@@ -555,6 +680,42 @@ export const useMiPlayStore = defineStore('miplay', () => {
 
     activeIds.value = ids;
 
+    /*
+     * **首次投送多台：整组统一重锚。**
+     *
+     * 每台设备的 `cast()` 是串行跑的（`attachRemote` 内部逐台），
+     * 各自的 `TIME_OFFSET` 在**自己握手完成那一刻**生成
+     * （`session.ts` 的 `streamStartedAtUs = nowUs()`）。
+     *
+     * 第一台和第二台握手差两三秒，它们的 `TIME_OFFSET` 就差两三秒，
+     * 播放位置也差两三秒——这就是用户听到的「刚投送时差得最多」。
+     *
+     * 修法：全部建好会话之后，用**同一个锚点 + 同一个位置**让整组
+     * 重新锚定一次。等价于用户手动拖一下进度条（他验证过那样能同步），
+     * 只是这里自动做。
+     *
+     * 单台不需要：一台设备没有「和谁对齐」的问题。
+     */
+    if (ids.length > 1) {
+      const positionMs = Math.max(0, Math.round(player.preciseTime() * 1000));
+      const anchorUs = await makeSyncAnchor();
+      await Promise.all(
+        ids.map(async (id) => {
+          try {
+            await window.sakura.miplay.seekToStart(id, positionMs, anchorUs);
+          } catch (e) {
+            console.warn(`[MiPlay] 整组重锚失败 (${id}):`, e);
+          }
+        }),
+      );
+      // 无条件重启：投送 = 播放（见 `player.attachRemote` 的说明）。
+      restartAudio?.(ids, positionMs);
+      console.log(
+        `[MiPlay] 首次投送整组重锚到 ${positionMs} ms（${ids.length} 台，` +
+        `锚点 ${anchorUs ?? '各自计时'}）`,
+      );
+    }
+
     const names = ids
       .map((id) => renderers.value.find((r) => r.id === id)?.name ?? id)
       .join('、');
@@ -602,6 +763,15 @@ export const useMiPlayStore = defineStore('miplay', () => {
      * 收尾失败不影响 UI——设备已经不在投放列表里了。
      */
     activeIds.value = remaining;
+
+    /*
+     * 整组退干净了 → 下一轮重新取锚点。
+     *
+     * 不清的话，用户在 2 秒内「全退再全投」会复用上一轮的锚点，
+     * 那个时刻可能已经过期（设备收到时锚点在过去），电视会把
+     * latency 钳到 0 从当前点开始播，反而错位。
+     */
+    if (remaining.length === 0) resetSharedAnchor();
 
     /*
      * 交给 `player` 收尾的条件：**要退的那些设备里，有被 player 接管的**。
@@ -735,7 +905,18 @@ export const useMiPlayStore = defineStore('miplay', () => {
              * 管线靠 coordinator 的 `setTargets()` 把它纳入广播，
              * 编码游标不动。
              */
-            await window.sakura.miplay.seekToStart(deviceId, at);
+            /*
+             * 先把这台锚到当前进度。
+             *
+             * **这只是过渡**：老设备还停在它们各自的旧锚点上，所以
+             * `addTarget` 会在 attach 完成后做一次**整组重锚**，
+             * 把所有设备（含这一台）统一到同一个锚点。
+             *
+             * 这里仍要调一次，是因为 `setTargets()` 之后管线会立刻
+             * 开始给新设备推 AU，不先锚定的话它收到的第一批 AU
+             * 会按错误的基准排程，听起来是「从别处开始」。
+             */
+            await window.sakura.miplay.seekToStart(deviceId, at, await sharedSyncAnchor());
           } else {
             /*
              * 切歌（手动下一首 / 自动切歌）：会话已经在。
@@ -756,7 +937,7 @@ export const useMiPlayStore = defineStore('miplay', () => {
              * `while (suspended) await sleep(50)`，于是推不出任何 AU，
              * 新歌一点声音都没有。
              */
-            await window.sakura.miplay.seekToStart(deviceId, at);
+            await window.sakura.miplay.seekToStart(deviceId, at, await sharedSyncAnchor());
             /*
              * 先让 player 回到「在播」状态。
              *
@@ -770,7 +951,21 @@ export const useMiPlayStore = defineStore('miplay', () => {
              * 顺序必须在 `restartAudio` 之前——它是同步调用，
              * 会立刻开始 `capture.start()`。
              */
+            /*
+             * 恢复播放态并重启管线。
+             *
+             * `start()` 在调这里之前设了 `playing.value = false`，
+             * coordinator 的 `player.playing` watcher 会因此
+             * `capture.suspend()`。而新管线的编码循环开头是
+             * `while (suspended) await sleep(50)`，于是推不出任何 AU，
+             * 新歌一点声音都没有。
+             *
+             * 无条件置 true：追加设备 = 整组一起播（见
+             * `player.attachRemote`）。顺序必须在 `restartAudio` 之前
+             * ——它是同步调用，会立刻开始 `capture.start()`。
+             */
             player.playing = true;
+            player.intendsToPlay = true;
             await window.sakura.miplay.play(deviceId);
             /*
              * 用 `scheduleRestart` 而不是直接调。
@@ -1060,14 +1255,15 @@ export const useMiPlayStore = defineStore('miplay', () => {
      * 拖一下进度条就多卡几百毫秒。两者互不依赖：
      * 管线推 AU 到主进程队列，主进程什么时候开始发由它自己决定。
      *
-     * **多设备时所有设备必须发同一个 targetMs**。
-     * 这是多设备音画同步的基础：各自的 TIME_OFFSET 以同一个播放位置
-     * 为基准，才不会一台在 30 秒、另一台在 32 秒。
+     * **多设备时所有设备必须发同一个 targetMs 和同一个 anchorUs**。
+     * 位置相同只保证「从第几秒开始」，时间基准相同才保证
+     * 「同一时刻开始」——两者缺一，两台设备就还是错位的。
      */
+    const anchorUs = ids.length > 1 ? await makeSyncAnchor() : undefined;
     const reanchor = Promise.all(
       ids.map(async (id) => {
         try {
-          await window.sakura.miplay.seekToStart(id, targetMs);
+          await window.sakura.miplay.seekToStart(id, targetMs, anchorUs);
         } catch (e) {
           console.warn(`[MiPlay] seek 重锚时钟失败 (${id}):`, e);
         }

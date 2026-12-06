@@ -188,6 +188,22 @@ export const usePlayerStore = defineStore('player', () => {
   const queue = ref<UnifiedTrack[]>([]);
   const index = ref(-1);
   const playing = ref(false);
+  /**
+   * **用户的播放意图**（按没按过暂停），和 `playing` 分开记。
+   *
+   * `playing` 是个混合状态：它既表示「用户想听」，也被内部流程临时
+   * 改掉——`start()` 切歌时会先置 false 停掉本机声音，`attachRemote`
+   * 也会置 false 再恢复。
+   *
+   * 于是「用户按了暂停」和「内部正在切歌」在 `playing` 上长得一样。
+   * 多设备场景需要区分：暂停中追加一台设备，不该因为内部那次
+   * `playing = false` 就把暂停当成「没在播」，也不该反过来把
+   * 暂停翻成播放。
+   *
+   * 这个标志只由**用户动作**（`toggle` / 播放器 UI）改写，
+   * 内部流程不碰它。
+   */
+  const intendsToPlay = ref(false);
   const loading = ref(false);
   const error = ref('');
   const currentTime = ref(0);
@@ -933,21 +949,49 @@ export const usePlayerStore = defineStore('player', () => {
     if (remote.value) {
       const added = await addRemoteTarget(output);
       if (!added) return false;
+
       /*
-       * 新设备要从**当前进度**开始，不是从头。
-       * 否则用户加第二台时会听到「从头开始」的错位。
+       * **只投新设备，老设备不重投。**
        *
-       * 用 `preciseTime()` 而不是 `currentTime`：后者只靠 `timeupdate`
-       * 刷新（约 4Hz），续播基准会差零点几秒——加第二台时两台之间
-       * 就对不齐，听起来是「错位」，用户要的正是「接着放」。
+       * `output` 是刚加进来的那一台，`playTrack` 让它从当前进度起播。
+       *
+       * 不能对整组调 `remote.value.playTrack()`：那会让**每一台**都重走
+       * `SetAVTransportURI`，而老设备正在播——重新设置 URI 会打断它，
+       * 接着 `resumeAt` 又要重新定位（最多 6 轮 × 300ms），
+       * 期间新设备也被同一个 `Promise.all` 拖着。
+       *
+       * 用户看到的就是「投第二台，两台都不对劲 / 第二台投不过去」。
+       *
+       * 位置用 `preciseTime()` 而不是 `currentTime`：后者只靠
+       * `timeupdate` 刷新（约 4Hz），续播基准会差零点几秒。
        */
-      const ok = await output.playTrack(track, preciseTime());
-      if (!ok) {
+      const at = preciseTime();
+      const started = await output.playTrack(track, at);
+      if (!started) {
         // 这一台没起来：把它摘掉，别让组里留一台不出声的。
         removeRemoteTarget(output.id);
         toast.error('这台设备投放失败');
         return false;
       }
+
+      /*
+       * **然后让老设备也播起来。**
+       *
+       * 追加设备 = 整组一起播（产品决定，见下）。
+       *
+       * 老设备可能停在暂停态——用户先暂停再去投第二台，很常见。
+       * 这时只发 `Play` 有的设备不认（DLNA 各厂商实现不一致，
+       * 有些在 `PAUSED_PLAYBACK` 上收到 Play 会回 Fault）。
+       *
+       * 所以先发 `resume`；协议层如果知道 `Play` 不生效，
+       * 自己会退回「重新投一次」。这一层不做重投——
+       * 那会把正在播的设备也打断。
+       *
+       * `resume` 对已经在播的设备是幂等的，多发一次无害。
+       */
+      await remote.value?.resume().catch(() => { /* 单台失败不影响其它 */ });
+      playing.value = true;
+      intendsToPlay.value = true;
       void output.setVolume(Math.round(volume.value * 100)).catch(() => {
         // 设备可能不支持音量，忽略。
       });
@@ -957,6 +1001,16 @@ export const usePlayerStore = defineStore('player', () => {
     // 先把本机声音停掉，避免解析地址那几秒里两处同时出声。
     const element = ensureAudio();
     if (!element.paused) element.pause();
+    /*
+     * 记下投送前的播放态。
+     *
+     * 用 `intendsToPlay`（用户意图）而不是 `playing`：后者会被内部流程
+     * 临时改（`start()` 切歌时置 false），拿它判断会把「用户暂停了」
+     * 和「内部正在切歌」混为一谈。
+     *
+     * 首次投送也必须尊重暂停态，否则「暂停 → 投送一台」会突然响起来。
+     */
+    const wasPlaying = intendsToPlay.value;
     playing.value = false;
 
     const startAt = preciseTime();
@@ -987,7 +1041,20 @@ export const usePlayerStore = defineStore('player', () => {
       // 设备可能不支持音量，忽略。
     });
 
-    playing.value = true;
+    /*
+     * 恢复投送前的播放态。
+     *
+     * `playTrack` 已经让设备开始放了，所以这里不能只写 `playing = true`：
+     * 用户投送前是暂停的话，投完就该是暂停——补一次 pause 把它按回去。
+     *
+     * 顺序：先 pause 再置 `playing`。反过来的话，
+     * `player.playing` 的 watcher 会先看到 true 去 resume，
+     * 和这里的 pause 打架。
+     */
+    if (!wasPlaying) {
+      await remote.value?.pause().catch(() => { /* 单台失败不影响其它 */ });
+    }
+    playing.value = wasPlaying;
     startRemotePolling();
     return true;
   }
@@ -1718,6 +1785,8 @@ export const usePlayerStore = defineStore('player', () => {
   /** 播放队列里的第 `at` 首（队列本身不变，只挪指针）。 */
   async function playAt(at: number): Promise<void> {
     if (at < 0 || at >= queue.value.length) return;
+    // 用户点了某首 = 想听。内部自动切歌不走这里。
+    intendsToPlay.value = true;
     index.value = at;
     pendingSeek = 0;
     currentTime.value = 0;
@@ -1727,6 +1796,15 @@ export const usePlayerStore = defineStore('player', () => {
 
   async function next(auto = false): Promise<void> {
     if (queue.value.length === 0) return;
+
+    /*
+     * 用户手动点「下一首」= 想听；自动切歌不算。
+     *
+     * 自动切歌时用户可能已经按了暂停（暂停期间一般不会自动切，
+     * 但设备播完上报晚于暂停操作的情况是存在的），
+     * 那种情况不该把意图翻成「要播」。
+     */
+    if (!auto) intendsToPlay.value = true;
 
     // 电台是「一路往前」的流：随机跳回听过的歌、或列表循环绕回开头都不合语义。
     const endlessRadio = Boolean(radio.value);
@@ -1773,6 +1851,8 @@ export const usePlayerStore = defineStore('player', () => {
 
   async function prev(): Promise<void> {
     if (queue.value.length === 0) return;
+    // 用户点「上一首」= 想听。
+    intendsToPlay.value = true;
     if (currentTime.value > 4) {
       seek(0);
       return;
@@ -1786,6 +1866,8 @@ export const usePlayerStore = defineStore('player', () => {
   }
 
   function play(): void {
+    // 用户意图：播放。内部流程不会改这个标志。
+    intendsToPlay.value = true;
     // 远端接管：让设备继续，本机 audio 不参与。
     if (remote.value) {
       /*
@@ -1820,6 +1902,8 @@ export const usePlayerStore = defineStore('player', () => {
   function pause(): void {
     // 明确暂停 = 不想听：队尾等续播的那次自动接上也一并撤掉。
     radioTailStopped = false;
+    // 用户意图：暂停。内部流程不会改这个标志。
+    intendsToPlay.value = false;
 
     if (remote.value) {
       /*
@@ -2327,6 +2411,14 @@ export const usePlayerStore = defineStore('player', () => {
     queue,
     index,
     playing,
+    /**
+     * 用户的播放意图（按没按过暂停）。
+     *
+     * 和 `playing` 的区别：`playing` 会被内部流程临时改（切歌时
+     * `start()` 会先置 false 停掉本机声音），所以它不能用来判断
+     * 「用户是不是暂停了」。多设备追加设备时需要后者。
+     */
+    intendsToPlay,
     loading,
     error,
     currentTime,

@@ -1900,8 +1900,20 @@ export class MiPlaySession {
    *
    * `startMs` 是曲目内的起始位置。非 0 时 PTS 从这里起算，
    * TIME_OFFSET 也要跟着平移，否则电视算出来的播放点和进度条对不上。
+   *
+   * ## `anchorUs`：多设备同步的关键
+   *
+   * 不传的话取 `nowUs()`，也就是「这台设备自己收到指令的那一刻」。
+   * 多设备时每台各取各的，差值就是 IPC 往返 + 事件循环 + socket 写入
+   * 的抖动，实测切歌能差出几百毫秒、追加设备能差出两三秒。
+   *
+   * 传进来则所有设备用同一个基准，`TIME_OFFSET` 完全相同，
+   * 播放位置也就完全相同。
+   *
+   * 锚点必须是**主进程** `performance.now() * 1000` 的基准——
+   * 渲染进程是另一个进程的单调时钟，数值不可比。
    */
-  seekToStart(startMs = 0): void {
+  seekToStart(startMs = 0, anchorUs?: number): void {
     /*
      * 判断是不是「热 seek」：链路已经 stream 过、电视侧缓冲是热的。
      *
@@ -1914,7 +1926,15 @@ export class MiPlaySession {
     this.source.flush();
     this.streamSentCount = 0;
     this.basePositionUs = Math.max(0, startMs) * 1000;
-    this.streamStartedAtUs = this.cfg.nowUs();
+    /*
+     * 用统一锚点，没有才退回当前时刻。
+     *
+     * 这里不要加 `playbackDelayUs` 之外的东西：锚点的语义是
+     * 「媒体 PTS=0 对应哪个墙钟时刻」，而 `timeOffsetUs` 是
+     * 「开始播放对应哪个墙钟时刻」。两者的关系就是差一个
+     * 起播延迟，其余各设备完全一致。
+     */
+    this.streamStartedAtUs = anchorUs ?? this.cfg.nowUs();
     this.timeOffsetUs = this.streamStartedAtUs + this.playbackDelayUs;
     this.sendTimeOffset(this.timeOffsetUs);
     this.hotSeek = hot;

@@ -371,8 +371,15 @@ export const useCastStore = defineStore('cast', () => {
       // 投送成功立刻拉一次状态，别让界面空一个轮询周期。
       await refresh(deviceId);
       startPolling();
-      const name = renderers.value.find((item) => item.id === deviceId)?.name ?? '设备';
-      toast.success(`已投到「${name}」`);
+      /*
+       * **这里不弹成功提示。**
+       *
+       * 多设备投送时 `fanout.playTrack` 会并发给每台调一次，
+       * 三台设备就弹三个 toast，叠在一起看不清。
+       *
+       * 成功提示由上层（`castCurrent` / 卡片）统一给一次。
+       * 失败仍然在这里弹——那是每台各自的问题，用户需要知道是哪台。
+       */
       return true;
     } catch (caught) {
       toast.error(caught instanceof Error ? caught.message : '投放失败');
@@ -393,7 +400,19 @@ export const useCastStore = defineStore('cast', () => {
           positionSeconds: status.positionSeconds,
           durationSeconds: status.durationSeconds,
         });
-        statuses.value = { ...statuses.value, [deviceId]: status };
+        /*
+         * **直接改属性，不要整体替换对象。**
+         *
+         * `statuses.value = { ...statuses.value, [id]: status }` 是读-改-写。
+         * 多台并发 `refresh`（投送多台、轮询同一轮）时，两个调用都可能
+         * 在 `await window.sakura.cast.status()` 处挂起，醒来后各自拿着
+         * **旧的**快照展开再赋值——后写的把先写的整台设备抹掉。
+         *
+         * 被抹掉的那台 `statuses[id]` 变成 undefined，卡片显示「未投放」，
+         * 而设备其实在正常播放。DLNA 那边同款问题，用户看到的就是
+         * 「一台在放，另一台不在放」。
+         */
+        statuses.value[deviceId] = status;
       }
       poller.succeed(deviceId);
     } catch {
@@ -514,12 +533,14 @@ export const useCastStore = defineStore('cast', () => {
           // 只更新音量/静音，不碰播放状态：这台可能根本没在投。
           const current = statuses.value[deviceId];
           if (current) {
-            statuses.value = {
-              ...statuses.value,
-              [deviceId]: { ...current, volume: status.volume, muted: status.muted },
+            // 逐键赋值，避免并发读-改-写把别的设备抹掉（见 refresh 的说明）。
+            statuses.value[deviceId] = {
+              ...current,
+              volume: status.volume,
+              muted: status.muted,
             };
           } else {
-            statuses.value = { ...statuses.value, [deviceId]: status };
+            statuses.value[deviceId] = status;
           }
         }
       } catch {
@@ -531,53 +552,109 @@ export const useCastStore = defineStore('cast', () => {
   const startPolling = (): void => poller.start();
   const stopPolling = (): void => poller.stop();
 
+  /**
+   * 广播播放到所有投放中的设备。
+   *
+   * **必须并发，不能 `for` 串行。**
+   *
+   * 串行时每台的 `await` 要等上一台的 IPC + CASTV2 往返（几十到
+   * 几百毫秒）走完才发下一条。三台设备就能差出半秒以上——
+   * 用户按一下播放，几台设备先后响起来，听起来是「卡顿」。
+   *
+   * `seek` 早就改成并发了，这里之前漏了，同一个文件里两种风格。
+   */
   async function play(): Promise<void> {
-    for (const id of activeIds.value) {
-      try {
-        await window.sakura.cast.play(id);
-        await refresh(id);
-      } catch (caught) {
-        toast.error(caught instanceof Error ? caught.message : '播放失败');
-      }
-    }
+    const ids = [...activeIds.value];
+    if (ids.length === 0) return;
+    await Promise.all(
+      ids.map(async (id) => {
+        try {
+          await window.sakura.cast.play(id);
+          await refresh(id);
+        } catch (caught) {
+          toast.error(caught instanceof Error ? caught.message : '播放失败');
+        }
+      }),
+    );
   }
 
+  /** 广播暂停到所有投放中的设备。并发理由同 `play`。 */
   async function pause(): Promise<void> {
-    for (const id of activeIds.value) {
-      try {
-        await window.sakura.cast.pause(id);
-        await refresh(id);
-      } catch (caught) {
-        toast.error(caught instanceof Error ? caught.message : '暂停失败');
-      }
-    }
+    const ids = [...activeIds.value];
+    if (ids.length === 0) return;
+    await Promise.all(
+      ids.map(async (id) => {
+        try {
+          await window.sakura.cast.pause(id);
+          await refresh(id);
+        } catch (caught) {
+          toast.error(caught instanceof Error ? caught.message : '暂停失败');
+        }
+      }),
+    );
   }
 
-  /** 播放/暂停切换。用主设备状态判定，多设备下 fanout 已经同步。 */
+  /**
+   * 播放/暂停切换。
+   *
+   * **判定用「任一在播」而不是主设备。**
+   *
+   * 原来读 `activeState`，那是 `statuses[activeIds[0]]`——只看第一台。
+   * 多设备时第一台可能因为刚投送还在 `BUFFERING`，或者它先掉队了，
+   * 于是用户按暂停却变成了播放，按播放又变成暂停，来回跳。
+   *
+   * 和 `fanout.mergeStatus` 的取舍一致：只要还有一台在响，
+   * 这次点击的语义就是「暂停」。
+   */
   async function toggle(): Promise<void> {
-    const state = activeState.value?.state;
-    if (state === 'PLAYING') await pause();
+    const anyPlaying = activeIds.value.some(
+      (id) => statuses.value[id]?.state === 'PLAYING',
+    );
+    if (anyPlaying) await pause();
     else await play();
   }
 
+  /**
+   * 广播 seek 到所有投放中的设备。
+   *
+   * ## 必须是并发，不能 `for` 串行
+   *
+   * 原来这里是：
+   *
+   *     for (const id of activeIds.value) { await seek(id) }
+   *
+   * 每台的 `await` 要等上一台的 IPC + CASTV2 往返（几十到几百毫秒）
+   * 走完才发下一条。三台设备就能差出半秒以上，用户听到的正是
+   * 「拖一下进度条，几台设备各走各的」。
+   *
+   * 改成先全部发起、再一起等：所有 `SEEK` 压在同一批微任务里
+   * 交给主进程，各设备收到的时刻只差 IPC 调度的那点抖动。
+   *
+   * 注意 Cast 和 DLNA 一样，设备自己拉流、自己解码，我们手里没有
+   * 时间基准可下发，所以能做的只是「让指令同时到达」。
+   */
   async function seek(seconds: number): Promise<void> {
-    for (const id of activeIds.value) {
+    const ids = [...activeIds.value];
+    if (ids.length === 0) return;
+    const pending = ids.map(async (id) => {
       try {
         await window.sakura.cast.seek(id, seconds);
         await refresh(id);
       } catch (caught) {
         toast.error(caught instanceof Error ? caught.message : '调整进度失败');
       }
-    }
+    });
+    await Promise.all(pending);
   }
 
   async function setVolume(deviceId: string, level: number): Promise<void> {
     try {
       await window.sakura.cast.setVolume(deviceId, level);
       // 本地先记下来，免得滑杆在下一轮状态回来前弹回去。
+      // 逐键赋值：整体替换在并发写时会互相覆盖（见 refresh 的说明）。
       const current = statuses.value[deviceId];
       if (current) {
-        statuses.value = { ...statuses.value, [deviceId]: { ...current, volume: level } };
+        statuses.value[deviceId] = { ...current, volume: level };
       }
     } catch (caught) {
       toast.error(caught instanceof Error ? caught.message : '调整音量失败');
@@ -589,7 +666,7 @@ export const useCastStore = defineStore('cast', () => {
       await window.sakura.cast.setMuted(deviceId, muted);
       const current = statuses.value[deviceId];
       if (current) {
-        statuses.value = { ...statuses.value, [deviceId]: { ...current, muted } };
+        statuses.value[deviceId] = { ...current, muted };
       }
     } catch (caught) {
       toast.error(caught instanceof Error ? caught.message : '切换静音失败');

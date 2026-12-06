@@ -130,12 +130,46 @@ export function registerMiPlayIpc(initialEnabled = true): void {
   handle('miplay:pause', (id: unknown): void => {
     if (typeof id === 'string') manager.pause(id);
   });
-  handle('miplay:seek-to-start', (id: unknown, startMs: unknown): void => {
+  /*
+   * `seek-to-start` 支持可选的**统一锚点**。
+   *
+   * 多设备同步的核心：每台设备各自在 `seekToStart` 里取 `nowUs()`，
+   * 而 `nowUs()` 是 `performance.now()`——进程内单调时钟，各次调用
+   * 之间会差出 IPC 调度、事件循环、socket 写入的时间。并发调十台，
+   * 慢的那台可能晚 200ms 才锚定，播放位置就差 200ms。
+   *
+   * 传同一个 `anchorUs` 进来，所有设备就用同一个时间基准，
+   * 播放位置的差只剩电视自己的渲染抖动。
+   *
+   * `anchorUs` 必须是**主进程**的 `performance.now() * 1000` 基准：
+   * 渲染进程的 `performance.now()` 是另一个进程的单调时钟，
+   * 数值不可比。所以锚点由主进程的 `miplay:sync-anchor` 生成，
+   * 渲染侧拿到之后原样透传。
+   */
+  handle('miplay:seek-to-start', (id: unknown, startMs: unknown, anchorUs?: unknown): void => {
     if (typeof id !== 'string') return;
     const ms = typeof startMs === 'number' && Number.isFinite(startMs) && startMs > 0
       ? startMs
       : 0;
-    manager.seekToStart(id, ms);
+    const anchor = typeof anchorUs === 'number' && Number.isFinite(anchorUs) && anchorUs > 0
+      ? anchorUs
+      : undefined;
+    manager.seekToStart(id, ms, anchor);
+  });
+  /*
+   * 生成一个统一锚点，供多设备在**同一时刻**起播。
+   *
+   * `leadMs` 是提前量：锚点不能是「现在」，得给各设备留出收到指令、
+   * 开始推流的时间。太小的话慢的设备收到时锚点已过期，电视会把
+   * latency 钳到 0 从当前点开始播，反而更乱。
+   *
+   * 默认 500ms：覆盖最慢的 IPC 往返 + socket 写入，实测留有余量。
+   */
+  handle('miplay:sync-anchor', (leadMs?: unknown): number => {
+    const lead = typeof leadMs === 'number' && Number.isFinite(leadMs)
+      ? Math.min(3_000, Math.max(0, leadMs))
+      : 500;
+    return Math.floor(performance.now() * 1000) + Math.round(lead * 1000);
   });
   handle('miplay:set-volume', (id: unknown, level: unknown): void => {
     /*

@@ -72,7 +72,8 @@ const api: DesktopApi = {
       rendererId: string,
       track: DlnaTrackInput,
       quality?: string,
-    ): Promise<DlnaCastResult> => ipcRenderer.invoke('dlna:cast', rendererId, track, quality),
+    ): Promise<DlnaCastResult> =>
+      ipcRenderer.invoke('dlna:cast', rendererId, track, quality),
     nowPlaying: (rendererId: string): Promise<DlnaNowPlaying> =>
       ipcRenderer.invoke('dlna:now-playing', rendererId),
     getVolume: (rendererId: string): Promise<DlnaVolume> =>
@@ -156,8 +157,26 @@ const api: DesktopApi = {
       titleOrInfo: string | MiPlayMediaInfo,
       artist?: string,
     ): Promise<void> => ipcRenderer.invoke('miplay:set-media-info', id, titleOrInfo, artist),
-    seekToStart: (id: string, startMs?: number): Promise<void> =>
-      ipcRenderer.invoke('miplay:seek-to-start', id, startMs ?? 0),
+    /**
+     * 重锚到指定位置。
+     *
+     * `anchorUs` 是多设备同步用的统一时间基准（主进程
+     * `performance.now() * 1000` 基准）。同一批设备传同一个值，
+     * 它们的 `TIME_OFFSET` 就完全相同，播放位置也就对齐了。
+     * 不传则退回「各自取当前时刻」。
+     */
+    seekToStart: (id: string, startMs?: number, anchorUs?: number): Promise<void> =>
+      ipcRenderer.invoke('miplay:seek-to-start', id, startMs ?? 0, anchorUs),
+    /**
+     * 取一个统一时间锚点（µs，主进程单调时钟）。
+     *
+     * 锚点必须由主进程生成：`nowUs` 底层是 `performance.now()`，
+     * 那是进程内时钟，渲染进程和主进程的数值不可比。
+     *
+     * `leadMs` 是提前量，给各设备留出收到指令、开始推流的时间。
+     */
+    syncAnchor: (leadMs?: number): Promise<number> =>
+      ipcRenderer.invoke('miplay:sync-anchor', leadMs) as Promise<number>,
     /** renderer WebCodecs 编码好的 AAC AU 推给主进程 MiPlaySession。 */
     pushFrame: (id: string, au: Buffer | Uint8Array, ptsUs: number): void => {
       // 注意：invoke 是 async，但我们不想每帧都 await（48000/1024 ≈ 46 帧/秒）

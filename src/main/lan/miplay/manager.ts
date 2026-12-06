@@ -375,7 +375,36 @@ export class MiPlayManager {
    * 取消静音固定回到 80，用户调好的 56 会被冲掉。
    */
   setMuted(id: string, muted: boolean): void { this.sessions.get(id)?.setMuted(muted); }
-  seekToStart(id: string, startMs = 0): void { this.sessions.get(id)?.seekToStart(startMs); }
+  /**
+   * 把一台设备重锚到指定位置。
+   *
+   * @param startMs  曲目内的起始位置（毫秒）
+   * @param anchorUs 统一时间锚点（主进程 `performance.now() * 1000` 基准）。
+   *                 多设备同步时所有设备传**同一个值**，各自的
+   *                 `TIME_OFFSET` 就会完全相同，播放位置也就对齐了。
+   *                 不传则退回「各自取当前时刻」，那是单设备的行为。
+   */
+  seekToStart(id: string, startMs = 0, anchorUs?: number): void {
+    this.sessions.get(id)?.seekToStart(startMs, anchorUs);
+  }
+
+  /**
+   * 批量重锚：所有设备用同一个锚点、同一个位置。
+   *
+   * 逐个 `seekToStart` 而不走批量接口的话，调用方得自己保证
+   * 锚点一致——这里收口成一次调用，避免调用方漏传。
+   *
+   * 单台失败不影响其余：多设备场景下，一台掉线不该拖垮整个组。
+   */
+  seekAllToStart(ids: string[], startMs: number, anchorUs: number): void {
+    for (const id of ids) {
+      try {
+        this.seekToStart(id, startMs, anchorUs);
+      } catch (err) {
+        console.warn(`[miplay] 重锚失败 (${id}):`, err);
+      }
+    }
+  }
   setMediaInfo(id: string, titleOrInfo: string | MiPlayMediaInfo, artist?: string): void {
     this.sessions.get(id)?.setMediaInfo(titleOrInfo, artist);
   }
