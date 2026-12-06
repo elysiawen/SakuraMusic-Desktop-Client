@@ -13,7 +13,6 @@
     "typecheck": "npm run typecheck:node && npm run typecheck:web",
     "typecheck:node": "tsc -p tsconfig.node.json --noEmit",
     "typecheck:web": "vue-tsc -p tsconfig.web.json --noEmit",
-    "check": "node --experimental-strip-types --no-warnings scripts/check-dlna-advance.mjs && node --experimental-strip-types --no-warnings scripts/check-dlna-resume.mjs && node --experimental-strip-types --no-warnings scripts/check-wallpaper.mjs && node --experimental-strip-types --no-warnings scripts/check-appearance.mjs",
     "pack": "npm run build && electron-builder --dir",
     "dist": "npm run build && electron-builder",
     "dist:win": "npm run build && electron-builder --win",

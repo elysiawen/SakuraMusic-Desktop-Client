@@ -1670,15 +1670,28 @@ onBeforeUnmount(() => {
 
 /* ---------------- 两栏切换 ---------------- */
 
-/* 一颗会滑的滑块：两条等宽 tab，thumb 用 translateX 在两格间移动。 */
+/*
+ * 一颗会滑的滑块：两条等宽 tab，thumb 用 translateX 在两格间移动。
+ *
+ * 铺满整行，与上方的 hero、下方的卡片同宽——它是一条「栏位切换」，
+ * 和内容区同宽才显得是这一层的控件，收窄反而会浮在中间不像边界。
+ *
+ * 底色不用 `--bg-soft`：那个和卡片底色几乎一样，铺满之后整条读起来
+ * 像一块空卡片。换成很淡的透明染，只留「这里是个槽」的暗示。
+ */
 .tabs {
   position: relative;
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  /*
+   * 两栏等宽。`minmax(0, 1fr)` 而不是 `1fr 1fr`：两个标签字数不同
+   * （「我的设备」比「局域网」长），按内容分配会让滑块滑过去时
+   * 两格宽度不齐，看起来像没对齐。
+   */
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   padding: 3px;
   border: 1px solid var(--border);
   border-radius: 999px;
-  background: var(--bg-soft);
+  background: color-mix(in srgb, var(--text) 4%, transparent);
 }
 
 .tab-thumb {

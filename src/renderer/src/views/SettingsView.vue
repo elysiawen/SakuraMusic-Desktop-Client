@@ -746,6 +746,260 @@ function supportedCapabilities(platform: Platform): Capability[] {
       </div>
     </section>
 
+    <!-- 外观 -->
+    <section class="section">
+      <header class="section-head">
+        <div class="section-title">
+          <span class="section-icon"><AppIcon name="palette" :size="14" /></span>
+          <div>
+            <h2>外观</h2>
+            <p>明暗与配色在右上角的调色板里切换，这里调的是各个表面自己的质感。</p>
+          </div>
+        </div>
+        <!--
+          一个总的重置，而不是每项旁边挂一个「跟随主题」。
+          四项设置各配一个重置按钮，光是读那些按钮就比读滑杆费劲。
+        -->
+        <button
+          type="button"
+          class="option"
+          :disabled="saving || !appearanceDirty"
+          title="把外观区的所有设置恢复为默认值"
+          @click="resetAppearance"
+        >
+          恢复默认
+        </button>
+      </header>
+
+      <!--
+        选图单独占一行，放在页签**上方**。
+        
+        它是个「选什么」的开关，不是「调多少」的参数——和下面那些滑杆
+        不是一类东西。混进「主体」页签里，用户想换图得先切到那一页，
+        而这个动作其实随时都可能发生。
+      -->
+      <div class="panel wallpaper-pick">
+        <div class="row">
+          <div class="row-copy">
+            <strong>自定义背景</strong>
+            <small>
+              {{
+                config?.wallpaperFile
+                  ? '已设置背景图，可随时换一张或移除'
+                  : '支持 PNG / JPG / WebP / GIF / AVIF，最大 32 MB'
+              }}
+            </small>
+          </div>
+          <div class="wallpaper-actions">
+            <button type="button" class="option" :disabled="saving" @click="chooseWallpaper">
+              {{ config?.wallpaperFile ? '换一张' : '选择图片' }}
+            </button>
+            <button
+              v-if="config?.wallpaperFile"
+              type="button"
+              class="option danger"
+              :disabled="saving"
+              @click="removeWallpaper"
+            >
+              移除
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!--
+        三个面板切换而不是一路堆下来。
+        原来六七个滑杆摊在一列里，用户很难看出哪个属于哪块——
+        分组之后每个面板只显示自己那几个，认知负担小得多。
+
+        没选背景图时不显示这排页签：那时候没有任何滑杆可调，
+        摆一排空页签只会让人困惑。选了图之后页签才出现。
+      -->
+      <div v-if="config?.wallpaperFile" class="appearance-tabs" role="tablist">
+        <button
+          v-for="tab in APPEARANCE_TABS"
+          :key="tab.id"
+          type="button"
+          role="tab"
+          class="appearance-tab"
+          :class="{ active: appearanceTab === tab.id }"
+          :aria-selected="appearanceTab === tab.id"
+          @click="appearanceTab = tab.id"
+        >
+          {{ tab.label }}
+        </button>
+      </div>
+
+      <!-- ---------- 主体 ---------- -->
+      <div v-if="config?.wallpaperFile && appearanceTab === 'body'" class="panel">
+        <div class="row stack">
+          <div class="row-copy">
+            <strong>图片模糊</strong>
+            <small>把背景虚化，前景的文字和图标更容易看清</small>
+          </div>
+          <div class="range-row">
+            <input
+              class="range"
+              type="range"
+              min="0"
+              max="64"
+              step="2"
+              :value="wallpaperBlur"
+              :disabled="saving"
+              @input="onWallpaperBlurInput"
+              @change="commitWallpaperBlur"
+            />
+            <span class="range-value">{{ wallpaperBlur }}px</span>
+          </div>
+        </div>
+
+        <div class="row stack">
+          <div class="row-copy">
+            <strong>图片不透明度</strong>
+            <small>调低会让主题底色透出来，背景更淡</small>
+          </div>
+          <div class="range-row">
+            <input
+              class="range"
+              type="range"
+              min="10"
+              max="100"
+              step="5"
+              :value="Math.round(wallpaperOpacity * 100)"
+              :disabled="saving"
+              @input="onWallpaperOpacityInput"
+              @change="commitWallpaperOpacity"
+            />
+            <span class="range-value">{{ Math.round(wallpaperOpacity * 100) }}%</span>
+          </div>
+        </div>
+
+        <div class="row stack">
+          <div class="row-copy">
+            <strong>遮罩</strong>
+            <small>在背景上叠一层底色；强度越高前景越清楚，0 为原图直出</small>
+          </div>
+          <div class="range-row">
+            <input
+              class="range"
+              type="range"
+              min="0"
+              max="100"
+              step="5"
+              :value="Math.round(wallpaperDim * 100)"
+              :disabled="saving"
+              @input="onWallpaperDimInput"
+              @change="commitWallpaperDim"
+            />
+            <span class="range-value">{{ Math.round(wallpaperDim * 100) }}%</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- ---------- 侧边栏 ---------- -->
+      <div v-else-if="config?.wallpaperFile && appearanceTab === 'sidebar'" class="panel">
+        <div class="row stack">
+          <div class="row-copy">
+            <strong>模糊</strong>
+            <small>侧边栏自己的毛玻璃强度；默认跟随主题（浅色 22px、深色 28px）</small>
+          </div>
+          <div class="range-row">
+            <input
+              class="range"
+              type="range"
+              min="0"
+              max="64"
+              step="2"
+              :value="sidebarBlurValue"
+              :disabled="saving"
+              @input="onSidebarBlurInput"
+              @change="commitSidebarBlur"
+            />
+            <span class="range-value">{{ sidebarBlurValue }}px</span>
+          </div>
+        </div>
+
+        <div class="row stack">
+          <div class="row-copy">
+            <strong>不透明度</strong>
+            <small>
+              {{
+                config?.wallpaperFile
+                  ? '调低让背景图透上来；默认 62%'
+                  : '没有背景图时默认不透明，调低会露出窗口底色'
+              }}
+            </small>
+          </div>
+          <div class="range-row">
+            <input
+              class="range"
+              type="range"
+              min="0"
+              max="100"
+              step="2"
+              :value="sidebarOpacityValue"
+              :disabled="saving"
+              @input="onSidebarOpacityInput"
+              @change="commitSidebarOpacity"
+            />
+            <span class="range-value">{{ sidebarOpacityValue }}%</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- ---------- 播放条 ---------- -->
+      <!--
+        这里必须是 `v-else-if` 而不是 `v-else`。
+        
+        用 `v-else` 的话它是无条件的兜底分支：没有背景图时第一个面板
+        （带 `config?.wallpaperFile`）不渲染，就轮到它接管，于是页签都
+        没显示、播放条的滑杆却露在上面。
+      -->
+      <div v-else-if="config?.wallpaperFile" class="panel">
+        <div class="row stack">
+          <div class="row-copy">
+            <strong>模糊</strong>
+            <small>播放条自己的毛玻璃强度；默认跟随主题（浅色 22px、深色 28px）</small>
+          </div>
+          <div class="range-row">
+            <input
+              class="range"
+              type="range"
+              min="0"
+              max="64"
+              step="2"
+              :value="playerBarBlurValue"
+              :disabled="saving"
+              @input="onPlayerBarBlurInput"
+              @change="commitPlayerBarBlur"
+            />
+            <span class="range-value">{{ playerBarBlurValue }}px</span>
+          </div>
+        </div>
+
+        <div class="row stack">
+          <div class="row-copy">
+            <strong>不透明度</strong>
+            <small>调低会让底下的内容透上来；文字与控制键始终有模糊垫底</small>
+          </div>
+          <div class="range-row">
+            <input
+              class="range"
+              type="range"
+              min="30"
+              max="100"
+              step="2"
+              :value="Math.round(playerBarOpacity * 100)"
+              :disabled="saving"
+              @input="onPlayerBarOpacityInput"
+              @change="commitPlayerBarOpacity"
+            />
+            <span class="range-value">{{ Math.round(playerBarOpacity * 100) }}%</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
     <!-- 播放 -->
     <section class="section">
       <header class="section-head">
@@ -931,253 +1185,6 @@ function supportedCapabilities(platform: Platform): Capability[] {
           >
             清理全部
           </button>
-        </div>
-      </div>
-    </section>
-
-    <!-- 外观 -->
-    <section class="section">
-      <header class="section-head">
-        <div class="section-title">
-          <span class="section-icon"><AppIcon name="palette" :size="14" /></span>
-          <div>
-            <h2>外观</h2>
-            <p>明暗与配色在右上角的调色板里切换，这里调的是各个表面自己的质感。</p>
-          </div>
-        </div>
-        <!--
-          一个总的重置，而不是每项旁边挂一个「跟随主题」。
-          四项设置各配一个重置按钮，光是读那些按钮就比读滑杆费劲。
-        -->
-        <button
-          type="button"
-          class="option"
-          :disabled="saving || !appearanceDirty"
-          title="把外观区的所有设置恢复为默认值"
-          @click="resetAppearance"
-        >
-          恢复默认
-        </button>
-      </header>
-
-      <!--
-        选图单独占一行，放在页签**上方**。
-        
-        它是个「选什么」的开关，不是「调多少」的参数——和下面那些滑杆
-        不是一类东西。混进「主体」页签里，用户想换图得先切到那一页，
-        而这个动作其实随时都可能发生。
-      -->
-      <div class="panel wallpaper-pick">
-        <div class="row">
-          <div class="row-copy">
-            <strong>自定义背景</strong>
-            <small>
-              {{
-                config?.wallpaperFile
-                  ? '已设置背景图，可随时换一张或移除'
-                  : '支持 PNG / JPG / WebP / GIF / AVIF，最大 32 MB'
-              }}
-            </small>
-          </div>
-          <div class="wallpaper-actions">
-            <button type="button" class="option" :disabled="saving" @click="chooseWallpaper">
-              {{ config?.wallpaperFile ? '换一张' : '选择图片' }}
-            </button>
-            <button
-              v-if="config?.wallpaperFile"
-              type="button"
-              class="option danger"
-              :disabled="saving"
-              @click="removeWallpaper"
-            >
-              移除
-            </button>
-          </div>
-        </div>
-      </div>
-
-      <!--
-        三个面板切换而不是一路堆下来。
-        原来六七个滑杆摊在一列里，用户很难看出哪个属于哪块——
-        分组之后每个面板只显示自己那几个，认知负担小得多。
-
-        没选背景图时不显示这排页签：那时候没有任何滑杆可调，
-        摆一排空页签只会让人困惑。选了图之后页签才出现。
-      -->
-      <div v-if="config?.wallpaperFile" class="appearance-tabs" role="tablist">
-        <button
-          v-for="tab in APPEARANCE_TABS"
-          :key="tab.id"
-          type="button"
-          role="tab"
-          class="appearance-tab"
-          :class="{ active: appearanceTab === tab.id }"
-          :aria-selected="appearanceTab === tab.id"
-          @click="appearanceTab = tab.id"
-        >
-          {{ tab.label }}
-        </button>
-      </div>
-
-      <!-- ---------- 主体 ---------- -->
-      <div v-if="config?.wallpaperFile && appearanceTab === 'body'" class="panel">
-        <div class="row stack">
-          <div class="row-copy">
-            <strong>图片模糊</strong>
-            <small>把背景虚化，前景的文字和图标更容易看清</small>
-          </div>
-          <div class="range-row">
-            <input
-              class="range"
-              type="range"
-              min="0"
-              max="64"
-              step="2"
-              :value="wallpaperBlur"
-              :disabled="saving"
-              @input="onWallpaperBlurInput"
-              @change="commitWallpaperBlur"
-            />
-            <span class="range-value">{{ wallpaperBlur }}px</span>
-          </div>
-        </div>
-
-        <div class="row stack">
-          <div class="row-copy">
-            <strong>图片不透明度</strong>
-            <small>调低会让主题底色透出来，背景更淡</small>
-          </div>
-          <div class="range-row">
-            <input
-              class="range"
-              type="range"
-              min="10"
-              max="100"
-              step="5"
-              :value="Math.round(wallpaperOpacity * 100)"
-              :disabled="saving"
-              @input="onWallpaperOpacityInput"
-              @change="commitWallpaperOpacity"
-            />
-            <span class="range-value">{{ Math.round(wallpaperOpacity * 100) }}%</span>
-          </div>
-        </div>
-
-        <div class="row stack">
-          <div class="row-copy">
-            <strong>遮罩</strong>
-            <small>在背景上叠一层底色；强度越高前景越清楚，0 为原图直出</small>
-          </div>
-          <div class="range-row">
-            <input
-              class="range"
-              type="range"
-              min="0"
-              max="100"
-              step="5"
-              :value="Math.round(wallpaperDim * 100)"
-              :disabled="saving"
-              @input="onWallpaperDimInput"
-              @change="commitWallpaperDim"
-            />
-            <span class="range-value">{{ Math.round(wallpaperDim * 100) }}%</span>
-          </div>
-          </div>
-      </div>
-
-      <!-- ---------- 侧边栏 ---------- -->
-      <div v-else-if="appearanceTab === 'sidebar'" class="panel">
-        <div class="row stack">
-          <div class="row-copy">
-            <strong>模糊</strong>
-            <small>侧边栏自己的毛玻璃强度；默认跟随主题（浅色 22px、深色 28px）</small>
-          </div>
-          <div class="range-row">
-            <input
-              class="range"
-              type="range"
-              min="0"
-              max="64"
-              step="2"
-              :value="sidebarBlurValue"
-              :disabled="saving"
-              @input="onSidebarBlurInput"
-              @change="commitSidebarBlur"
-            />
-            <span class="range-value">{{ sidebarBlurValue }}px</span>
-          </div>
-        </div>
-
-        <div class="row stack">
-          <div class="row-copy">
-            <strong>不透明度</strong>
-            <small>
-              {{
-                config?.wallpaperFile
-                  ? '调低让背景图透上来；默认 62%'
-                  : '没有背景图时默认不透明，调低会露出窗口底色'
-              }}
-            </small>
-          </div>
-          <div class="range-row">
-            <input
-              class="range"
-              type="range"
-              min="0"
-              max="100"
-              step="2"
-              :value="sidebarOpacityValue"
-              :disabled="saving"
-              @input="onSidebarOpacityInput"
-              @change="commitSidebarOpacity"
-            />
-            <span class="range-value">{{ sidebarOpacityValue }}%</span>
-          </div>
-        </div>
-      </div>
-
-      <!-- ---------- 播放条 ---------- -->
-      <div v-else class="panel">
-        <div class="row stack">
-          <div class="row-copy">
-            <strong>模糊</strong>
-            <small>播放条自己的毛玻璃强度；默认跟随主题（浅色 22px、深色 28px）</small>
-          </div>
-          <div class="range-row">
-            <input
-              class="range"
-              type="range"
-              min="0"
-              max="64"
-              step="2"
-              :value="playerBarBlurValue"
-              :disabled="saving"
-              @input="onPlayerBarBlurInput"
-              @change="commitPlayerBarBlur"
-            />
-            <span class="range-value">{{ playerBarBlurValue }}px</span>
-          </div>
-        </div>
-
-        <div class="row stack">
-          <div class="row-copy">
-            <strong>不透明度</strong>
-            <small>调低会让底下的内容透上来；文字与控制键始终有模糊垫底</small>
-          </div>
-          <div class="range-row">
-            <input
-              class="range"
-              type="range"
-              min="30"
-              max="100"
-              step="2"
-              :value="Math.round(playerBarOpacity * 100)"
-              :disabled="saving"
-              @input="onPlayerBarOpacityInput"
-              @change="commitPlayerBarOpacity"
-            />
-            <span class="range-value">{{ Math.round(playerBarOpacity * 100) }}%</span>
-          </div>
         </div>
       </div>
     </section>
