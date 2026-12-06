@@ -101,12 +101,35 @@ function parseTxt(data: Buffer): Record<string, string> {
   return out;
 }
 
-/** 把整个报文解成记录列表。只关心应答段（an）。 */
+/**
+ * 把整个报文解成记录列表。
+ *
+ * **必须读三个段：应答(AN) + 权威(NS) + 附加(AR)。**
+ *
+ * 这不是「保险起见多读一点」——mDNS 的真实报文结构就是：
+ *
+ *     QD=0  AN=1  NS=0  AR=4
+ *     [an] PTR:_mi-connect._udp.local
+ *     [ar] SRV:SoundFlow-Pad(HEyl21v15g)._mi-connect._udp.local
+ *          TXT:SoundFlow-Pad(HEyl21v15g)._mi-connect._udp.local
+ *          A:SoundFlow-Pad(HEyl21v15g).local
+ *          AAAA:...
+ *
+ * 设备只把 PTR 放应答段，SRV/TXT/A 全塞在附加段（RFC 6763 允许且实际
+ * 实现普遍这么做）。只读 AN 的话拿到的是一堆只有服务名、没有 host、
+ * 没有 port、没有 TXT 的空壳记录——`flush()` 里 `!entry.port || !entry.host`
+ * 每次都成立，**一台设备都上报不了**。
+ *
+ * 之前妙播设备全靠 8899 端口扫描兜底，名字永远是 IP，根因就在这里。
+ * 对照 miplay-cast `discovery.ts:99`：`for (let i = 0; i < an + ns + ar; i++)`。
+ */
 export function parseMdnsPacket(buffer: Buffer): DnsRecord[] {
   if (buffer.length < 12) return [];
 
   const qdCount = buffer.readUInt16BE(4);
   const anCount = buffer.readUInt16BE(6);
+  const nsCount = buffer.readUInt16BE(8);
+  const arCount = buffer.readUInt16BE(10);
   const records: DnsRecord[] = [];
 
   let offset = 12;
@@ -117,7 +140,8 @@ export function parseMdnsPacket(buffer: Buffer): DnsRecord[] {
     if (offset > buffer.length) return records;
   }
 
-  for (let i = 0; i < anCount; i++) {
+  const total = anCount + nsCount + arCount;
+  for (let i = 0; i < total; i++) {
     if (offset + 10 > buffer.length) break;
     const { name, next } = readName(buffer, offset);
     offset = next;
@@ -152,28 +176,50 @@ export function parseMdnsPacket(buffer: Buffer): DnsRecord[] {
 
 /* ---------------- 查询构造 ---------------- */
 
-/** 拼一个 PTR 查询报文。 */
-export function buildMdnsQuery(service: string): Buffer {
-  const parts = service.split('.').filter(Boolean);
-  const labels: Buffer[] = [];
-  for (const part of parts) {
-    const bytes = Buffer.from(part, 'utf8');
-    labels.push(Buffer.from([bytes.length]), bytes);
+/**
+ * 拼一个 PTR 查询报文。
+ *
+ * `service` 可以是单个服务名，也可以是多个——多个服务放在同一个报文里
+ * 一次问完，比发多个包更省事，也避免设备对连续查询做限速。
+ */
+export function buildMdnsQuery(service: string | string[]): Buffer {
+  const services = Array.isArray(service) ? service : [service];
+  const questions: Buffer[] = [];
+
+  for (const svc of services) {
+    const parts = svc.split('.').filter(Boolean);
+    const labels: Buffer[] = [];
+    for (const part of parts) {
+      const bytes = Buffer.from(part, 'utf8');
+      labels.push(Buffer.from([bytes.length]), bytes);
+    }
+    labels.push(Buffer.from([0]));
+    const qname = Buffer.concat(labels);
+
+    const tail = Buffer.alloc(4);
+    tail.writeUInt16BE(TYPE_PTR, 0);
+    /*
+     * 0x8001 = QCLASS IN + QU 位。
+     *
+     * QU（unicast response requested）让设备用**单播**回给我们，而不是
+     * 组播。少了这一位，设备可能选择组播应答，而 Windows 上多个进程
+     * 抢同一个 5353 时组播分发并不保证每个 socket 都收到——
+     * 单播是点对点发到我们的源端口，稳得多。
+     *
+     * 对照 miplay-cast `discovery.ts:53`：`tail.writeUInt16BE(0x8001, 2)`。
+     */
+    tail.writeUInt16BE(0x8001, 2);
+
+    questions.push(Buffer.concat([qname, tail]));
   }
-  labels.push(Buffer.from([0]));
-  const qname = Buffer.concat(labels);
 
   const header = Buffer.alloc(12);
   header.writeUInt16BE(0, 0); // ID 固定 0
   header.writeUInt16BE(0, 2); // 标准查询
-  header.writeUInt16BE(1, 4); // QDCOUNT
+  header.writeUInt16BE(services.length, 4); // QDCOUNT
   header.writeUInt16BE(0, 6);
 
-  const tail = Buffer.alloc(4);
-  tail.writeUInt16BE(TYPE_PTR, 0);
-  tail.writeUInt16BE(1, 2); // IN
-
-  return Buffer.concat([header, qname, tail]);
+  return Buffer.concat([header, ...questions]);
 }
 
 /* ---------------- 发现 ---------------- */
@@ -190,20 +236,44 @@ export interface MdnsService {
   address: string;
   /** TXT 记录（Cast 用它带 id / fn / md）。 */
   txt: Record<string, string>;
+  /**
+   * 这条记录来自哪个服务名（多服务查询时用来区分来源）。
+   *
+   * 单服务查询时等于传入的那个服务名，不会是 `undefined`。
+   */
+  serviceName: string;
 }
 
 export interface MdnsWatchOptions {
-  /** 服务类型，例如 `_googlecast._tcp.local`。 */
-  service: string;
+  /** 服务类型，例如 `_googlecast._tcp.local`。可以是多个。 */
+  service: string | string[];
   /** 单个设备在这么久没再出现就从列表里移除。 */
   staleMs?: number;
 }
 
 /**
- * 持续监听某个 mDNS 服务。
+ * 持续监听 mDNS 服务。
  *
  * 返回一个可停止的句柄，`onService` 在每次发现/更新时调用。
  * 关掉时务必 `stop()`：5353 是共享端口，留着 socket 会一直收全网广播。
+ *
+ * **开两个 socket**，这是必须的，不是冗余：
+ *
+ *   1. 绑 **5353**：收组播应答。大部分设备（电视、音箱）走这条路。
+ *   2. 绑 **临时端口**：收**单播**应答。
+ *
+ * 有些设备（实测小米平板 `SoundFlow-Pad`）**只回单播**——它收到查询后
+ * 不往 224.0.0.251 组播，而是直接发回请求方的源端口。查询报文里的
+ * QU 位（0x8001）就是「请单播回我」的意思，设备照做了，但如果我们
+ * 只绑 5353，那个单播包发到 5353 之外的临时端口，**永远收不到**。
+ *
+ * 实测对照（同一网络、同一时刻）：
+ *     绑 5353    → 只扫到电视
+ *     绑临时端口 → 电视 + 平板 SoundFlow-Pad
+ *
+ * 对照 miplay-cast `discovery.ts:295-330`：它对
+ * `[MDNS_PORT, MDNS_PORT_LEGACY]` 各开一个 socket，第二个 `bind(0)`。
+ * 我们不开 5355——实测该端口无任何设备应答。
  */
 export interface MdnsWatcher {
   stop(): void;
@@ -216,7 +286,7 @@ export function watchMdnsService(
   onError?: (error: Error) => void,
 ): MdnsWatcher {
   const { service } = options;
-  const socket = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+  const serviceList = Array.isArray(service) ? service : [service];
 
   /** 实例名 → 半成品（SRV/TXT/A 可能分批到）。 */
   const partial = new Map<string, Partial<MdnsService>>();
@@ -233,7 +303,27 @@ export function watchMdnsService(
       const address = entry.address ?? hosts.get(entry.host);
       if (!address) continue;
 
-      const key = `${instance}@${address}:${entry.port}`;
+      const txt = entry.txt ?? {};
+      /*
+       * 去重 key **必须包含 TXT 内容**。
+       *
+       * 只按 `instance@address:port` 去重有两个坑：
+       *
+       * 1. **TXT 晚到会被永久丢弃**。RFC 6763 允许 SRV 和 TXT 分报文发。
+       *    先收到 SRV 时 `entry.txt` 还是空的，flush 上报 `txt={}`；
+       *    之后 TXT 到了，key 已存在 → `continue` → TXT 永远拿不到。
+       *    结果就是设备名退化成一串 idHash。
+       *
+       * 2. **TXT 更新收不到**。设备改名或缓存刷新时只重发 TXT，
+       *    同样被 key 挡住，界面上名字永远停在第一次看到的值。
+       *
+       * 把 TXT 序列化进 key 之后，内容变了就是新 key，能正常上报；
+       * 内容没变仍然去重，不会重复回调。
+       */
+      const txtKey = Object.keys(txt).length === 0
+        ? ''
+        : JSON.stringify(Object.keys(txt).sort().map((k) => [k, txt[k]]));
+      const key = `${instance}@${address}:${entry.port}#${txtKey}`;
       if (reported.has(key)) continue;
       reported.add(key);
 
@@ -242,12 +332,19 @@ export function watchMdnsService(
         host: entry.host,
         port: entry.port,
         address,
-        txt: entry.txt ?? {},
+        txt,
+        serviceName: entry.serviceName ?? serviceList[0],
       });
     }
   };
 
-  socket.on('message', (message) => {
+  /**
+   * 处理一个 mDNS 报文。
+   *
+   * 两个 socket 共用这一份逻辑——它们收到的报文结构完全一样，
+   * 只是传输方式不同（组播 vs 单播）。
+   */
+  const handleMessage = (message: Buffer): void => {
     if (closed) return;
     let records: DnsRecord[];
     try {
@@ -265,9 +362,24 @@ export function watchMdnsService(
      * DNS 名字大小写不敏感（RFC 4343），设备偶尔会用不同大小写回同一个服务名，
      * 直接 `===` 会漏。
      */
-    const suffix = `.${service.toLowerCase()}`;
-    /** 这条记录的名字是不是属于我们要的那个服务。 */
-    const belongs = (name: string): boolean => name.toLowerCase().endsWith(suffix);
+    const suffixes = serviceList.map((s) => ({
+      raw: s,
+      suffix: `.${s.toLowerCase()}`,
+    }));
+
+    /**
+     * 这条记录属于哪个服务？
+     *
+     * 多个服务共用一个 socket 时必须逐条判断——否则
+     * `_airplay._tcp.local` 的 TXT 会被当成妙播的 TXT 混进来。
+     */
+    const matchService = (name: string): { raw: string; suffix: string } | null => {
+      const lower = name.toLowerCase();
+      for (const s of suffixes) {
+        if (lower.endsWith(s.suffix)) return s;
+      }
+      return null;
+    };
 
     for (const record of records) {
       // A 记录先收着：SRV 可能比它早到。
@@ -290,14 +402,16 @@ export function watchMdnsService(
          * 判据用「记录名以 `.<service>` 结尾」：服务实例的 SRV 名恒为
          * `<实例名>.<服务名>`，而实例名里即便带点也不影响后缀匹配。
          */
-        if (!belongs(record.name)) continue;
+        const m = matchService(record.name);
+        if (!m) continue;
 
         // SRV 的 name 是实例全名，去掉服务后缀就是实例名。
-        const instance = record.name.slice(0, -(suffix.length));
+        const instance = record.name.slice(0, -m.suffix.length);
         const entry = partial.get(instance) ?? {};
         entry.host = record.target;
         entry.port = record.port;
         entry.address = hosts.get(record.target);
+        entry.serviceName = m.raw;
         partial.set(instance, entry);
         touched = true;
         continue;
@@ -305,46 +419,95 @@ export function watchMdnsService(
 
       if (record.type === TYPE_TXT && record.kv) {
         // TXT 同理：别的服务的 TXT 不该混进来。
-        if (!belongs(record.name)) continue;
-        const instance = record.name.slice(0, -(suffix.length));
+        const m = matchService(record.name);
+        if (!m) continue;
+        const instance = record.name.slice(0, -m.suffix.length);
         const entry = partial.get(instance) ?? {};
         entry.txt = record.kv;
+        entry.serviceName = entry.serviceName ?? m.raw;
         partial.set(instance, entry);
         touched = true;
       }
     }
 
     if (touched) flush();
-  });
+  };
 
-  socket.on('error', (error) => {
+  /*
+   * 两个 socket：
+   *   multicastSocket 绑 5353，收组播应答
+   *   unicastSocket   绑临时端口，收单播应答
+   */
+  const multicastSocket = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+  const unicastSocket = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+
+  multicastSocket.on('message', handleMessage);
+  unicastSocket.on('message', handleMessage);
+
+  multicastSocket.on('error', (error) => {
     /*
      * 端口被占用是最常见的一种：Windows 的系统 mDNS 服务（以及装了
      * Bonjour 的机器）会占着 5353。这时收不到任何设备是**协议层失败**，
      * 不是「局域网里没有设备」，必须让上层能区分，否则用户只会看到
      * 一个空列表，无从判断该去关哪个服务。
+     *
+     * 注意只看组播 socket 的错——单播 socket 绑的是临时端口，
+     * 不会 EADDRINUSE，它的错误没有诊断价值。
      */
     if (!closed) {
       closed = true;
-      try {
-        socket.close();
-      } catch {
-        // 已经关了。
+      for (const s of [multicastSocket, unicastSocket]) {
+        try { s.close(); } catch { /* 已经关了 */ }
       }
       onError?.(error instanceof Error ? error : new Error(String(error)));
     }
   });
+  // 单播 socket 的错误不影响主流程，静默忽略。
+  unicastSocket.on('error', () => { /* 临时端口绑不上就退化成只有组播 */ });
 
-  socket.bind(MDNS_PORT, () => {
+  /** 发一次查询（两个 socket 都发，让设备两种回法都能到达我们）。 */
+  const sendQuery = (): void => {
+    if (closed) return;
+    const query = buildMdnsQuery(serviceList);
+    for (const s of [multicastSocket, unicastSocket]) {
+      try {
+        s.send(query, MDNS_PORT, MDNS_ADDRESS);
+      } catch {
+        // 该 socket 还没就绪或已关。
+      }
+    }
+  };
+
+  multicastSocket.bind(MDNS_PORT, () => {
     if (closed) return;
     try {
-      socket.addMembership(MDNS_ADDRESS);
-      // 主动问一次，不用等设备自己广播。
-      const query = buildMdnsQuery(service);
-      socket.send(query, MDNS_PORT, MDNS_ADDRESS);
+      multicastSocket.addMembership(MDNS_ADDRESS);
     } catch {
       // 没有可用网卡（比如纯离线）：静默失败，discover 会返回空列表。
+      return;
     }
+    sendQuery();
+    /*
+     * 再补一枪。
+     *
+     * 有的设备在刚开机/刚切网时会把第一条查询丢掉（RFC 6762 允许延迟应答，
+     * 但实现常直接丢）。第二次发送成本几乎为零，能救回这种情况。
+     *
+     * 对照 miplay-cast `discovery.ts:320-326`。
+     */
+    setTimeout(sendQuery, 800);
+  });
+
+  /*
+   * 绑端口 0 = 让系统分配临时端口。
+   *
+   * **不加 addMembership**：这个 socket 只负责收单播应答，不需要组播成员身份。
+   * 加了反而会和上面那个抢组播分发。
+   */
+  unicastSocket.bind(0, () => {
+    if (closed) return;
+    sendQuery();
+    setTimeout(sendQuery, 800);
   });
 
   return {
@@ -352,14 +515,12 @@ export function watchMdnsService(
       if (closed) return;
       closed = true;
       try {
-        socket.dropMembership(MDNS_ADDRESS);
+        multicastSocket.dropMembership(MDNS_ADDRESS);
       } catch {
         // 没加入成功过。
       }
-      try {
-        socket.close();
-      } catch {
-        // 已经关了。
+      for (const s of [multicastSocket, unicastSocket]) {
+        try { s.close(); } catch { /* 已经关了 */ }
       }
       partial.clear();
       hosts.clear();
@@ -381,12 +542,31 @@ export interface MdnsScanResult {
 }
 
 export function scanMdnsService(service: string, timeoutMs = 2500): Promise<MdnsScanResult> {
+  return scanMdnsServices([service], timeoutMs);
+}
+
+/**
+ * 扫一轮多个服务就停。
+ *
+ * **只开一个 socket**，把所有服务名放进同一个查询报文（QDCOUNT=N）。
+ *
+ * 为什么不给每个服务各开一个：Windows 上多个 socket 绑同一 UDP 端口时，
+ * 组播分发不保证每个 socket 都收到，后绑的会抢走前面的。妙播要查四个服务，
+ * 各开一个的结果就是「有时扫得到、有时扫不到」。
+ *
+ * 对照 miplay-cast `discovery.ts:295-330`：它也是两个端口各一个 socket，
+ * 把 `services` 数组一次塞进查询。
+ */
+export function scanMdnsServices(
+  serviceList: readonly string[],
+  timeoutMs = 2500,
+): Promise<MdnsScanResult> {
   return new Promise((resolve) => {
     const found = new Map<string, MdnsService>();
     let failure = '';
 
     const watcher = watchMdnsService(
-      { service },
+      { service: [...serviceList] },
       (item) => {
         found.set(`${item.instance}@${item.address}:${item.port}`, item);
       },
