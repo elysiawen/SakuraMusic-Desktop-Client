@@ -225,6 +225,39 @@ export const usePlayerStore = defineStore('player', () => {
   const REMOTE_MAX_FAILURES = 5;
 
   /**
+   * 推下一首失败的连续次数。
+   *
+   * 为什么要允许重试：`remoteEndedToken` 是在**推之前**记下的，而
+   * `remotePlaybackToken` 只在推成功后自增。中间那次 `start()` 如果失败
+   * （地址解析超时、设备拒收、CDN 返回 404），两个 token 就永远相等，
+   * 播完判定被永久锁死——设备停在最后一帧，之后再也不切歌。
+   * 用户看到的就是「有时候播完不动了」，而且重启投放才好。
+   *
+   * 但也不能无限重试：真的没歌可放时会每 1.5 秒弹一次失败提示。
+   */
+  let remoteAdvanceFailures = 0;
+  const REMOTE_ADVANCE_RETRIES = 3;
+
+  /**
+   * `remoteAdvanceFailures` 属于哪一次推送。
+   *
+   * 计数必须跟着「第几次推送」走，否则它在耗尽后永远不归零：用户手动切一首
+   * 成功之后，下一次播完又会被这个陈旧计数挡住，等于再也自动切不了歌。
+   * 推送成功会让 `remotePlaybackToken` 自增，这里跟着重置。
+   */
+  let remoteAdvanceToken = -1;
+
+  /**
+   * `advancing` 的保险丝。
+   *
+   * `next()` / `start()` 里有一次网络往返（解析播放地址）。这一步如果
+   * 因为网络问题挂住不返回，`advancing` 会一直是 true，而播完判定要求
+   * `!advancing`——于是这一首之后**永远**不切歌，且没有任何提示。
+   */
+  let advancingWatchdog: number | undefined;
+  const REMOTE_ADVANCE_TIMEOUT_MS = 20000;
+
+  /**
    * 用户刚调过音量/静音，到这一刻之前不要用设备回读值覆盖。
    *
    * 设备侧 `SetVolume` 是**异步**生效的，而轮询每 1.5 秒读一次 `GetVolume`。
@@ -903,8 +936,12 @@ export const usePlayerStore = defineStore('player', () => {
       /*
        * 新设备要从**当前进度**开始，不是从头。
        * 否则用户加第二台时会听到「从头开始」的错位。
+       *
+       * 用 `preciseTime()` 而不是 `currentTime`：后者只靠 `timeupdate`
+       * 刷新（约 4Hz），续播基准会差零点几秒——加第二台时两台之间
+       * 就对不齐，听起来是「错位」，用户要的正是「接着放」。
        */
-      const ok = await output.playTrack(track, currentTime.value);
+      const ok = await output.playTrack(track, preciseTime());
       if (!ok) {
         // 这一台没起来：把它摘掉，别让组里留一台不出声的。
         removeRemoteTarget(output.id);
@@ -922,7 +959,7 @@ export const usePlayerStore = defineStore('player', () => {
     if (!element.paused) element.pause();
     playing.value = false;
 
-    const startAt = currentTime.value;
+    const startAt = preciseTime();
 
     /*
      * 先挂上再推：`playTrack` 内部会判断「是不是已经被接管」来决定
@@ -1109,6 +1146,17 @@ export const usePlayerStore = defineStore('player', () => {
     const status = output.status();
     if (!status) return;
 
+    /*
+     * 推送成功过（`remotePlaybackToken` 变了）就把切歌失败计数清零。
+     *
+     * 少了这一步，计数在耗尽后永远不归零：用户手动切一首成功之后，
+     * 下一次播完又会被那个陈旧计数挡住——等于这台设备再也自动切不了歌。
+     */
+    if (remoteAdvanceToken !== remotePlaybackToken) {
+      remoteAdvanceToken = remotePlaybackToken;
+      remoteAdvanceFailures = 0;
+    }
+
     currentTime.value = status.position;
     duration.value = status.duration;
     playing.value = status.playing;
@@ -1203,9 +1251,9 @@ export const usePlayerStore = defineStore('player', () => {
       output.stopped &&
       !loading.value &&
       !advancing &&
-      remoteEndedToken !== remotePlaybackToken
-    ) {
-      remoteEndedToken = remotePlaybackToken;
+      remoteEndedToken !== remotePlaybackToken &&
+      remoteAdvanceFailures < REMOTE_ADVANCE_RETRIES
+    ) {      remoteEndedToken = remotePlaybackToken;
       advancing = true;
       /*
        * 单曲循环要在设备上重放同一首：`next()` 是「往后走」的语义，
@@ -1220,9 +1268,54 @@ export const usePlayerStore = defineStore('player', () => {
               return start();
             })()
           : next(true);
-      void task.finally(() => {
+      if (advancingWatchdog !== undefined) window.clearTimeout(advancingWatchdog);
+      advancingWatchdog = window.setTimeout(() => {
+        advancingWatchdog = undefined;
         advancing = false;
-      });
+      }, REMOTE_ADVANCE_TIMEOUT_MS);
+      /*
+       * `start()` 内部把「推送失败」catch 掉了，不会往外抛——所以不能靠
+       * reject 分支判断成败。真正可靠的信号是 `remotePlaybackToken`：
+       * 它**只在推送成功时**自增（见 `start()` 的三个远端分支）。
+       *
+       * 推送失败时 token 不变，`remoteEndedToken` 又刚刚被记成当前值，
+       * 两者相等，播完判定就永久锁死了——设备停在最后一帧再也不切歌。
+       * 这就是「有时候播完不会自动播放下一首」的根因之一。
+       */
+      const tokenBefore = remotePlaybackToken;
+      void task
+        .then(
+          () => {
+            if (remotePlaybackToken !== tokenBefore) {
+              // 真的推上去了：token 已自增，下一首播完还能再触发。
+              remoteAdvanceFailures = 0;
+              return;
+            }
+            remoteAdvanceFailures += 1;
+            // 退回凭证，让下一轮轮询重试（最多 REMOTE_ADVANCE_RETRIES 次）。
+            remoteEndedToken = -1;
+            const reason = error.value || '推送失败';
+            if (remoteAdvanceFailures >= REMOTE_ADVANCE_RETRIES) {
+              toast.error(`连续 ${remoteAdvanceFailures} 次切歌失败：${reason}`);
+            } else {
+              console.warn(
+                `[remote] 切歌失败 ${remoteAdvanceFailures}/${REMOTE_ADVANCE_RETRIES}: ${reason}`,
+              );
+            }
+          },
+          (caught: unknown) => {
+            remoteAdvanceFailures += 1;
+            remoteEndedToken = -1;
+            console.warn('[remote] 切歌抛错:', caught);
+          },
+        )
+        .finally(() => {
+          if (advancingWatchdog !== undefined) {
+            window.clearTimeout(advancingWatchdog);
+            advancingWatchdog = undefined;
+          }
+          advancing = false;
+        });
     }
   }
 

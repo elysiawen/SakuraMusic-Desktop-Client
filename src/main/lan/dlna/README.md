@@ -114,6 +114,23 @@ GENA（`SUBSCRIBE` + callback URL）能做到实时，但**回调地址必须能
 网关在 VPS，回调要么绕 NAT 回环 + 证书，要么指向局域网机器（Windows 防火墙默认拦入站）。
 轮询 1–3 秒一次 `GetPositionInfo` 是几十字节的局域网请求，开销可忽略。
 
+### 7. 续播必须带确认，不能投完就 seek 一次
+
+「从当前播放位置接着投」是用户默认的期待，但**投送成功不等于设备能定位**：
+`SetAVTransportURI` 返回 200 只代表设备收下了 URL，此刻它多半还在 `TRANSITIONING`。
+这时候发 `Seek`，电视会回 `701 Transition not available` 或静默丢弃——声音从 0 开始，
+用户听到的就是「投上去从头放」。
+
+所以续播走 `stores/lan/resume.ts` 的 `resumeAt`：
+
+1. **立刻发一次 seek**（不等读进度，把「从头放」的窗口压到最短）；
+2. 每 300ms 读一次设备进度，没到位就补发 seek；
+3. 进度落到目标 ±3 秒就收手，最多 6 轮（约 2 秒）。
+
+目标小于 1 秒时直接返回，一次 seek 都不发——那是「从头放」，而部分设备对
+`Seek(0)` 反而会回 Fault。Cast 侧用同一套（接收器在 `IDLE` → `BUFFERING`
+之间收到的 SEEK 同样会被丢弃）。
+
 ---
 
 ## 已知问题

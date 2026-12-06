@@ -53,7 +53,8 @@ Sakura Music 的桌面客户端 —— Windows / macOS / Linux。
 - 每张设备卡片有自己的音量滑杆 —— 各设备可独立调音量。底栏滑杆把同一个值广播到全部设备。投放中途也能单独退出（卡片电源键），其余设备不受影响继续放。点击顶栏的投送胶囊（搜索框旁边、带呼吸绿点）把声音收回本机。
 - 设备生命周期：`activeIds` 跟踪用户正在投送的设备。某台 Poller 失败到阈值（`maxFailures`，按设备独立计数）后，从 `activeIds` 和 fanout 组里摘掉、弹错误 toast；如果是最后一台，player 自动 detach 收回本机。手动退出（卡片电源键）用 `silent=true` 不弹 toast。`detachRemote()` **先清 `remote` 再发 Stop/Pause**，所以 UI（顶栏胶囊、底栏远端状态）瞬间响应，停止指令 fire-and-forget。
 - 播放器侧远端音量操作由 `remoteVolumeIntentUntil` 窗口（当前 **3 秒**）保护：player 对设备下发 SetVolume 后，窗口内的 poller 读取被分类为「intent 值」「intent 之前的旧值」「有人改过了」—— 这样设备异步生效延迟时滑杆不会弹回去，但遥控器改音量这类真实变更仍能检测并同步回来。
-- 远端播完判定**不依赖「进度 == 时长」**（DLNA 设备播完后经常把两者一起归零）。改用每设备的 `EvidenceBook` 累积证据：进度停住、设备报的 duration 归零、poller 看到 STOPPED —— 连续几个互相印证的样本才触发下一首回调。
+- 远端播完判定**不依赖「进度 == 时长」**（DLNA 设备播完后经常把两者一起归零）。改用每设备的 `EvidenceBook` 累积证据：最远进度、设备报过的最长时长、停滞轮数。「到过尾部」有两条独立来源——进度走到尾部，或墙钟证明整首确实放完了（兜住 `RelTime` 恒为 0 的设备）。尾部判据是所有分支的共同前提，所以暂停在歌中间不会被误判；过了这一关才按状态词细分：`PAUSED_PLAYBACK` 用更紧的尾部容差，`PLAYING` / `TRANSITIONING` 则要求连续停滞若干轮。设备**不会**因为报过一次暂停就被永久取消资格——不少渲染器放完停在 `PAUSED_PLAYBACK` 而不是 `STOPPED`。
+- **续播带确认**：投送成功只代表设备收下了 URL，不代表它已经能定位（`SetAVTransportURI` 之后它多半还在 `TRANSITIONING`）。此时发 Seek 会被回 Fault 或静默丢弃，声音从 0 开始。所以 `resumeAt` 会立刻发一次 seek，然后每 300ms 读一次设备进度、没到位就补发，落到目标 ±3 秒才收手（最多 6 轮）。DLNA 与 Cast 共用这一套。续播基准取 `preciseTime()`（元素精确时钟），不是 `timeupdate` 驱动的 `currentTime`。
 - Poller 按设备独立失败计数。`restartOnStart: true`（Cast）每次投送都清零；`restartOnStart: false`（DLNA）在 `start()` 时清一次，避免新投送被旧失败连累。死掉的设备在 alive 集合里被过滤，不会挡住 EvidenceBook 的播完判定。
 
 **交互约定**

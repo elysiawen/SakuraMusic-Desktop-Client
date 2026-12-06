@@ -1,4 +1,4 @@
-import { computed, ref } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { defineStore } from 'pinia';
 import type {
   DlnaNowPlaying,
@@ -13,6 +13,8 @@ import { EvidenceBook } from './evidence';
 import { createFanoutOutput, isGroupOutput } from './fanout';
 import type { RemoteOutput, RemoteStatus } from './output';
 import { createLanPoller, createScanGate } from './polling';
+import { deviceHost, isFree, setBusy } from './occupancy';
+import { resumeAt } from './resume';
 
 /**
  * 局域网 DLNA 设备的投放状态。
@@ -64,6 +66,20 @@ export function toInput(track: UnifiedTrack): DlnaTrackInput | null {
   };
 }
 
+/**
+ * 秒数转 DLNA 的 `H:MM:SS`。
+ *
+ * 提到模块级是因为续播定位（`resume.ts`）也要用：它按「设备报的进度」
+ * 反复校正，和 `seekOn` 必须拼出同一种格式，否则 IPC 那层的格式校验会拒。
+ */
+export function formatHms(seconds: number): string {
+  const target = Math.max(0, Math.floor(seconds));
+  const h = Math.floor(target / 3600);
+  const m = Math.floor((target % 3600) / 60);
+  const s = target % 60;
+  return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
 export const useDlnaStore = defineStore('dlna', () => {
   const player = usePlayerStore();
   const toast = useToast();
@@ -92,6 +108,21 @@ export const useDlnaStore = defineStore('dlna', () => {
    * 这样老路径（卡片、提示语、`activeRenderer`）不用改写。
    */
   const activeIds = ref<string[]>([]);
+
+  /*
+   * 向跨协议登记表报备：这些设备现在归 DLNA 独占。
+   *
+   * DLNA 的 `activeIds` 是 rendererId（UDN 拼的 key），不是 IP，
+   * 所以要查回 `renderers` 转成 host 再登记——其他协议只认 IP。
+   *
+   * 转不出来（设备已被移出列表）就跳过那一台，不要让登记表里出现空串。
+   */
+  watch(activeIds, (ids) => {
+    const hosts = ids
+      .map((id) => deviceHost(renderers.value.find((r) => r.id === id) ?? {}))
+      .filter((h): h is string => !!h);
+    setBusy('dlna', hosts);
+  });
 
   /** 主设备 id：第一个选中的那台。没在投时为 null。 */
   const activeId = computed<string | null>(() => activeIds.value[0] ?? null);
@@ -380,7 +411,19 @@ export const useDlnaStore = defineStore('dlna', () => {
     // 没有上一轮数据（刚开始轮询）：先按设备说的来。
     if (previous === undefined) return state;
 
-    // 进度推进了 = 真的在播。
+    /*
+     * 进度推进了 = 真的在播。
+     *
+     * 但**曲末不能这么校正**：设备放完一首时也会报 `TRANSITIONING`，
+     * 而这时 `RelTime` 常被它自己归零，看着像「进度在推进」——一校正，
+     * 这一帧就变成 `PLAYING`，播完判定（要求不是 `PLAYING`）当场失效，
+     * 自动切歌永远等不到。表现正是「有时候播完不会播放下一首」。
+     *
+     * 判据：进度**大幅倒退**（回到开头附近）说明是收尾/换曲，不是缓冲。
+     */
+    const rewound = previous > 5 && state.positionSeconds < previous - 5;
+    if (rewound) return state;
+
     if (state.positionSeconds > previous) {
       return { ...state, state: 'PLAYING' };
     }
@@ -406,7 +449,7 @@ export const useDlnaStore = defineStore('dlna', () => {
         ...nowPlaying.value,
         [rendererId]: corrected,
       };
-      if (volume) applyDeviceVolume(rendererId, volume);
+      if (hasVolume(volume)) applyDeviceVolume(rendererId, volume);
       poller.succeed(rendererId);
     } catch {
       poller.fail(rendererId);
@@ -490,6 +533,13 @@ export const useDlnaStore = defineStore('dlna', () => {
    * 的 `refresh` 每轮顺带读了音量（`GetVolume` 和 `GetPositionInfo` 并发），
    * 这里再读一遍等于把同一台设备每秒问两遍，电视的 SOAP 处理很吃力。
    *
+   * **还要排除被其他协议占用的设备。** 一台小米电视同时支持 MiPlay 和
+   * DLNA，用户用 MiPlay 投送时它仍留在 DLNA 的设备列表里（那是之前扫描
+   * 到的），于是这里每秒问它一次音量。两个后果：
+   *   - MiPlay 只接受一个控制连接，SOAP 请求会干扰投送；
+   *   - DLNA 的设备缓存可能在开关切换时被清空过，每次轮询都在主进程抛
+   *     「设备不在列表里，请先扫描」，一秒一条把日志刷满。
+   *
    * 失败也不摘设备——音量读不到不代表掉线，多半只是它这会儿不接受这个 action。
    */
   const volumePoller = createLanPoller({
@@ -497,11 +547,22 @@ export const useDlnaStore = defineStore('dlna', () => {
     maxFailures: Number.POSITIVE_INFINITY,
     restartOnStart: false,
     targets: () =>
-      renderers.value.map((item) => item.id).filter((id) => !activeIds.value.includes(id)),
+      renderers.value
+        .filter((item) => !activeIds.value.includes(item.id))
+        // 被别的协议占着的设备不要碰（见 occupancy.ts）
+        .filter((item) => isFree('dlna', deviceHost(item)))
+        .map((item) => item.id),
     tick: async (rendererId) => {
       try {
         const volume = await api().getVolume(rendererId);
-        applyDeviceVolume(rendererId, volume);
+        /*
+         * 只在真读到音量时才写回。
+         *
+         * `getVolume` 现在对「读不到」返回 `{ volume: null, mute: null }`
+         * 而不是抛错，直接 apply 会把卡片上已有的数字抹成「-」。
+         * 设备暂时不答时保留上一次的有效值，体验更稳。
+         */
+        if (hasVolume(volume)) applyDeviceVolume(rendererId, volume);
       } catch {
         // 音量读不到不是掉线，只是这台设备这会儿没答。静默跳过。
       }
@@ -566,13 +627,8 @@ export const useDlnaStore = defineStore('dlna', () => {
 
   /** 对指定设备 seek，不依赖 `activeId`。远端输出模式下用它。 */
   async function seekOn(rendererId: string, seconds: number): Promise<void> {
-    const target = Math.max(0, Math.floor(seconds));
-    const h = Math.floor(target / 3600);
-    const m = Math.floor((target % 3600) / 60);
-    const s = target % 60;
-    const text = `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
     try {
-      await api().seek(rendererId, text);
+      await api().seek(rendererId, formatHms(seconds));
       await refresh(rendererId);
     } catch (cause) {
       toast.error(describe(cause));
@@ -651,8 +707,41 @@ export const useDlnaStore = defineStore('dlna', () => {
         const ok = await castTrack(rendererId, track);
         if (!ok) return false;
 
-        // 从中间开始：设备起播后再定位，避免部分设备不接受带 offset 的 URI。
-        if (startSeconds > 1) await seekOn(rendererId, startSeconds);
+        /*
+         * 从中间开始：设备起播后再定位，避免部分设备不接受带 offset 的 URI。
+         *
+         * **不能只 seek 一次**。`castTrack` 返回成功只代表设备收下了地址，
+         * 此刻它多半还没准备好定位——发过去的 Seek 会被回 Fault 或静默丢弃，
+         * 声音就从 0 开始，用户听到的是「投上去从头放」。
+         *
+         * `resumeAt` 会反复读进度、补发 seek，直到设备真的停在目标附近；
+         * 目标本来就接近 0 时它直接返回，不做任何多余往返。
+         */
+        if (startSeconds > 1) {
+          const result = await resumeAt(
+            startSeconds,
+            {
+              position: async () => {
+                const state = await api().nowPlaying(rendererId);
+                return state.positionSeconds;
+              },
+              seek: (seconds) => api().seek(rendererId, formatHms(seconds)),
+            },
+            // 设备被摘掉（掉线 / 用户退出）就别再纠缠它。
+            { cancelled: () => !activeIds.value.includes(rendererId) },
+          );
+          if (!result.ok) {
+            /*
+             * 没对上进度不是致命错误：歌已经在放了，只是从头。
+             * 提示一句让用户知道为什么听到的是开头，而不是假装续播成功。
+             */
+            console.warn(
+              `[dlna] 续播定位未确认（${result.tries} 轮，目标 ${Math.floor(startSeconds)}s，实际 ${result.position ?? '未知'}）`,
+            );
+          }
+          // 让卡片和底栏立刻反映定位后的进度，而不是等下一轮轮询。
+          await refresh(rendererId);
+        }
         return true;
       },
 
@@ -786,9 +875,26 @@ export const useDlnaStore = defineStore('dlna', () => {
     volumes.value = { ...volumes.value, [rendererId]: next };
   }
 
+  /**
+   * 这次读数里真的有音量吗？
+   *
+   * `DlnaVolume` 用 `volume: null` 表示「没读到」。主进程的 `dlna:get-volume`
+   * 现在**不抛错**了——设备不在列表里、或者不接受 GetVolume，都会返回
+   * `{ volume: null, mute: null }`。
+   *
+   * 这个判据必须显式写出来，不能用 `if (volume)`：
+   * 那个对象永远是真值，`{ volume: null }` 也会通过检查，把界面上原本
+   * 有效的音量覆盖成空值，卡片从数字变成「-」。
+   */
+  function hasVolume(v: DlnaVolume | null | undefined): v is DlnaVolume {
+    return !!v && v.volume !== null;
+  }
+
   async function readVolume(rendererId: string): Promise<DlnaVolume | null> {
     try {
       const volume = await api().getVolume(rendererId);
+      // 读不到（`volume: null`）就返回 null，让调用方知道「没值」而不是「值是空」
+      if (!hasVolume(volume)) return null;
       applyDeviceVolume(rendererId, volume);
       return volume;
     } catch {
@@ -809,7 +915,14 @@ export const useDlnaStore = defineStore('dlna', () => {
 
     try {
       const volume = await api().setVolume(rendererId, value);
-      applyDeviceVolume(rendererId, volume);
+      /*
+       * 只在真读到回读值时才覆盖乐观更新。
+       *
+       * 设备把音量夹到自己的上限、或者干脆不回 `CurrentVolume` 时，
+       * 回读是 `{ volume: null }`。无条件 apply 会把用户刚拖到的值
+       * 抹成「-」，滑杆当场跳回去——正是这个改动之前的表现。
+       */
+      if (hasVolume(volume)) applyDeviceVolume(rendererId, volume);
 
       /*
        * 拖音量条要顺手解除静音。
@@ -817,6 +930,9 @@ export const useDlnaStore = defineStore('dlna', () => {
        * 静音和音量是两个独立维度：`SetVolume` 不会自动清掉 `CurrentMute`，
        * 所以静音状态下把滑杆拖到 40，设备仍然是静音的、图标也还是静音图标。
        * 用户的意图很明显是「我要听到声音」，这里替他把静音关掉。
+       *
+       * 判据用 `mute === true`：读不到时 `mute` 是 `null`，不能当成「在静音」
+       * 去多发一次 SetMute。
        */
       if (value > 0 && volume.mute === true) {
         await setMute(rendererId, false);
@@ -829,7 +945,8 @@ export const useDlnaStore = defineStore('dlna', () => {
   async function setMute(rendererId: string, mute: boolean): Promise<void> {
     try {
       const volume = await api().setMute(rendererId, mute);
-      applyDeviceVolume(rendererId, volume);
+      // 同上：读不到就保留原值，别把有效音量抹掉
+      if (hasVolume(volume)) applyDeviceVolume(rendererId, volume);
     } catch (cause) {
       toast.error(describe(cause));
     }

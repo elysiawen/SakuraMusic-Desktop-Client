@@ -267,8 +267,16 @@ export function createFanoutOutput(
       const anyEnded = running.some((child) => child.stopped);
       if (!anyEnded) return false;
 
-      // 还有设备在播 / 在缓冲：等它，别抢跑。
+      /*
+       * 还有设备在播 / 在缓冲：等它，别抢跑。
+       *
+       * 但**已经自己判定播完的那台不算「还在放」**。少了这个排除，
+       * 一台设备报完 `stopped`、状态词却还停在 `TRANSITIONING`（曲末收尾
+       * 的常见状态）时，它会被算成「还在缓冲」，整组于是永远等下去——
+       * 表现就是多设备投放时「有时候不切下一首」，而且换一台设备就好。
+       */
       const stillPlaying = running.some((child) => {
+        if (child.stopped) return false;
         const state = child.status()?.state;
         return state !== undefined && RUNNING_STATES.has(state);
       });

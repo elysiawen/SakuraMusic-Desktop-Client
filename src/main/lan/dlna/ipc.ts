@@ -152,10 +152,35 @@ export function registerDlnaIpc(initialEnabled: boolean): void {
     return manager.withRetry(id, (renderer) => readNowPlaying(renderer));
   });
 
+  /**
+   * 读音量。
+   *
+   * **这是只读查询，设备不在列表里不算错误。**
+   *
+   * 之前这里直接 `withRetry`，缓存里没有就抛「设备不在列表里，请先扫描」。
+   * 渲染侧的轮询虽然 `catch` 掉了，但 `ipcMain.handle` 抛出的异常
+   * Electron 会自己打一条 `Error occurred in handler for 'dlna:get-volume'`，
+   * 轮询每秒一次，日志就被刷满了。
+   *
+   * 实际场景：设备同时支持 MiPlay 和 DLNA，用户用 MiPlay 投送时 DLNA 的
+   * 设备列表里还留着它（那是之前扫到的），于是每秒问一次、每秒抛一次。
+   *
+   * 读不到就返回 `{ volume: null, mute: null }`——这正是 `DlnaVolume`
+   * 里「没读到」的语义，界面本来就会正确处理。
+   */
   handle('dlna:get-volume', async (rendererId: unknown): Promise<DlnaVolume> => {
     const id = String(rendererId ?? '');
-    // 只读：不调用任何 SetVolume / SetMute。
-    return manager.withRetry(id, (renderer) => renderer.getVolume());
+    if (!manager.get(id)) return { volume: null, mute: null };
+    try {
+      // 只读：不调用任何 SetVolume / SetMute。
+      return await manager.withRetry(id, (renderer) => renderer.getVolume());
+    } catch {
+      /*
+       * 设备在线但不接受 GetVolume（部分电视就是这样），或者重试后仍失败。
+       * 同样按「没读到」处理，不要把异常抛回渲染侧。
+       */
+      return { volume: null, mute: null };
+    }
   });
 
   handle('dlna:set-volume', async (rendererId: unknown, volume: unknown): Promise<DlnaVolume> => {

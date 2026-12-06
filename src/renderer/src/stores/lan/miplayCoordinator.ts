@@ -26,11 +26,13 @@ export const useMiPlayCoordinator = defineStore('miplay-coordinator', () => {
   /**
    * 把播放器的曲目整理成投送用的元数据。
    *
-   * 电视上那张播放卡片靠这些字段：歌名、歌手、专辑、时长、封面。
-   * 只给 title/artist 的话卡片几乎是空白的——封面尤其明显。
+   * 电视上那张播放卡片靠这些字段：歌名、歌手、专辑、时长、封面、歌词。
+   * 只给 title/artist 的话卡片几乎是空白的——封面和歌词尤其明显。
    *
    * 封面：`album.cover` 是上游给的图片 URL。电视只认 base64，所以要先取回来再编码。
    * 取不到就跳过，不要让整个元数据上报失败。
+   *
+   * 歌词：`player.lyric.lrc` 本身就是标准 LRC 文本，直接 base64 就行。
    */
   async function buildMediaInfo(track: UnifiedTrack): Promise<MiPlayMediaInfo> {
     const info: MiPlayMediaInfo = {
@@ -45,7 +47,94 @@ export const useMiPlayCoordinator = defineStore('miplay-coordinator', () => {
       const b64 = await fetchCoverAsBase64(coverUrl);
       if (b64) info.coverBase64 = b64;
     }
+
+    const lyrics = buildLyricsBase64(track);
+    if (lyrics) info.lyricsBase64 = lyrics;
     return info;
+  }
+
+  /**
+   * 把当前歌词编码成 `mLrc`（base64 of UTF-8 LRC）。
+   *
+   * **格式要求**（来自 Python 参考实现 `miplay_lyrics.py`）：
+   * `mLrc` 是 base64 编码的**标准 LRC 文本**，不是逐行 JSON。
+   * 电视上的音乐 UI 按 `[mm:ss.xx]` 时间戳自己滚动。
+   *
+   * 我们这边 `player.lyric.lrc` 正好就是这种格式（`api/types.ts` 的
+   * `LyricResult.lrc`），所以直接 base64，不需要重新拼。
+   *
+   * 三个细节：
+   *
+   * 1. **没有歌词就完全省略这个 key**，不能传空串。
+   *    Python 那边注释写得很清楚：
+   *    「an empty mLrc makes the TV reserve a lyric area it never fills」
+   *    ——空串会让电视留一块永远不填的歌词区。
+   *
+   * 2. **要带 `[ti:]` / `[ar:]` 头**。电视用它做歌词面板的标题。
+   *    上游歌词有时不带元信息头，这里补上。
+   *
+   * 3. **只用主歌词 `lrc`，不用 `trans` / `roma`**。
+   *    `mLrc` 只有一个字段，塞不下翻译。硬拼会让主歌词和翻译混在一起。
+   */
+  function buildLyricsBase64(track: UnifiedTrack): string | undefined {
+    const raw = player.lyric?.lrc?.trim();
+    if (!raw) return undefined;
+
+    /*
+     * 判断这份歌词是不是「有内容」。
+     *
+     * 上游偶尔会返回只有元信息头、没有任何正文的歌词
+     * （比如只有 `[ti:xxx]`），那种发过去电视上是一片空白。
+     */
+    const hasTimedLine = /\[\d{1,3}:\d{1,2}(?:[.:]\d{1,3})?\]/.test(raw);
+    if (!hasTimedLine) {
+      console.log('[MiPlay] 歌词没有时间标签，跳过');
+      return undefined;
+    }
+
+    const doc = ensureLrcHeader(raw, track);
+    try {
+      // 渲染进程没有 Buffer，手工转 base64（和封面同一套做法）
+      const bytes = new TextEncoder().encode(doc);
+      let bin = '';
+      const CHUNK = 0x8000;
+      for (let i = 0; i < bytes.length; i += CHUNK) {
+        bin += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
+      }
+      const b64 = btoa(bin);
+      console.log(`[MiPlay] 歌词 ${doc.split('\n').length} 行，base64 ${b64.length} 字符`);
+      return b64;
+    } catch (e) {
+      console.warn('[MiPlay] 歌词编码失败:', e);
+      return undefined;
+    }
+  }
+
+  /**
+   * 补上 LRC 元信息头。
+   *
+   * 上游歌词经常直接以 `[00:12.34]第一句` 开头，没有 `[ti:]` / `[ar:]`。
+   * Python 参考实现 `lrc_from_lines()` 会重建一份规范文档，
+   * 头部固定带 `ti` / `ar` / `al` / `by` / `offset` 五行。
+   *
+   * 这里只补缺的，已有就不动——上游给的元信息比我们的准。
+   */
+  function ensureLrcHeader(lrc: string, track: UnifiedTrack): string {
+    const head: string[] = [];
+    if (!/^\[ti:/im.test(lrc)) {
+      const title = (track.title ?? '').trim();
+      if (title) head.push(`[ti:${title}]`);
+    }
+    if (!/^\[ar:/im.test(lrc)) {
+      const artist = (track.artists ?? []).map((a) => a.name).filter(Boolean).join(' / ');
+      if (artist) head.push(`[ar:${artist}]`);
+    }
+    if (!/^\[al:/im.test(lrc)) {
+      const album = (track.album?.name ?? '').trim();
+      if (album) head.push(`[al:${album}]`);
+    }
+    if (head.length === 0) return lrc;
+    return `${head.join('\n')}\n${lrc}`;
   }
 
   /**
@@ -278,6 +367,39 @@ export const useMiPlayCoordinator = defineStore('miplay-coordinator', () => {
         if (!id) return;
         try {
           await pushMediaInfo(id);
+        } catch { /* ignore */ }
+      },
+    );
+
+    /*
+     * 4. 歌词加载完成 → 补推一次元数据。
+     *
+     * **这一步不能省。** `player.loadLyric()` 是异步的（要请求网关），
+     * 而上面两个 watcher 都在它返回之前就跑了：
+     *
+     *   投送瞬间   → activeId 变 → pushMediaInfo（此时 lyric.lrc 是空串）
+     *   切歌瞬间   → current.key 变 → pushMediaInfo（同上）
+     *
+     * 结果就是电视永远收不到歌词——封面能显示（它是独立 fetch 的），
+     * 歌词却是空的。
+     *
+     * 这里监听 `player.lyric.lrc`：歌词到了就补推。因为
+     * `buildMediaInfo` 每次都重新组装完整元数据（含封面），
+     * 重推一次不会丢字段。
+     *
+     * 只比较 `lrc` 而不比较整个 `lyric` 对象：`trans` / `roma` 也会
+     * 一起变，但它们不进 `mLrc`，不必因为它们重推。
+     */
+    watch(
+      () => player.lyric?.lrc,
+      async (lrc) => {
+        const id = miplay.activeId;
+        if (!id) return;
+        // 歌词被清空（切歌瞬间）时不必推——真正的新歌词随后会到
+        if (!lrc) return;
+        try {
+          await pushMediaInfo(id);
+          console.log(`[MiPlay] 歌词已到达，补推元数据（${lrc.length} 字符）`);
         } catch { /* ignore */ }
       },
     );

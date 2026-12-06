@@ -1,10 +1,11 @@
-import { computed, ref } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { defineStore } from 'pinia';
 import type { MiPlayRenderer, MiPlayRuntimeStatus } from '@shared/ipc';
 import { useToast } from '@/composables/useToast';
 import { usePlayerStore } from '@/stores/player';
 import type { RemoteOutput, RemoteStatus } from './output';
 import type { UnifiedTrack } from '@/api/types';
+import { setBusy } from './occupancy';
 
 /**
  * 小米妙播渲染进程 store。
@@ -78,6 +79,18 @@ export const useMiPlayStore = defineStore('miplay', () => {
 
   /** registry 接口：activeIds 数组（单元素或空）。 */
   const activeIds = computed<string[]>(() => (activeId.value ? [activeId.value] : []));
+
+  /*
+   * 向跨协议登记表报备：这台设备现在归 MiPlay 独占。
+   *
+   * MiPlay 的设备同一时间只接受**一个**控制连接（8899）。DLNA / Cast
+   * 的轮询要是同时问它，轻则投送卡顿，重则会话被踢掉。
+   *
+   * MiPlay 的 `activeId` 本身就是 host，不用转换。
+   */
+  watch(activeId, (id) => {
+    setBusy('miplay', id ? [id] : []);
+  });
 
   const activeRenderer = computed(
     () => renderers.value.find((r) => r.id === activeId.value) ?? null,

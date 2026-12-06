@@ -1,4 +1,4 @@
-import { computed, ref } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { defineStore } from 'pinia';
 import type { CastNowPlaying, CastRenderer } from '@shared/ipc';
 import type { UnifiedTrack } from '@/api/types';
@@ -9,6 +9,8 @@ import { EvidenceBook } from './evidence';
 import { createFanoutOutput, isGroupOutput } from './fanout';
 import type { RemoteOutput, RemoteStatus } from './output';
 import { createLanPoller, createScanGate } from './polling';
+import { deviceHost, isFree, setBusy } from './occupancy';
+import { resumeAt } from './resume';
 
 /**
  * 局域网 Cast 设备的状态。
@@ -54,6 +56,19 @@ export const useCastStore = defineStore('cast', () => {
    * 单设备时代的读法（`activeId`）都取它。
    */
   const activeIds = ref<string[]>([]);
+
+  /*
+   * 向跨协议登记表报备：这些设备现在归 Cast 独占。
+   *
+   * Cast 的 `activeIds` 是设备 id（TXT 里的 id 或 `address:port`），
+   * 不是纯 IP，所以要查回 `renderers` 转成 host 再登记。
+   */
+  watch(activeIds, (ids) => {
+    const hosts = ids
+      .map((id) => deviceHost(renderers.value.find((r) => r.id === id) ?? {}))
+      .filter((h): h is string => !!h);
+    setBusy('cast', hosts);
+  });
 
   /** 主设备 id：第一个选中的那台。 */
   const activeId = computed<string | null>(() => activeIds.value[0] ?? null);
@@ -337,7 +352,11 @@ export const useCastStore = defineStore('cast', () => {
     maxFailures: Number.POSITIVE_INFINITY,
     restartOnStart: false,
     targets: () =>
-      renderers.value.map((item) => item.id).filter((id) => !activeIds.value.includes(id)),
+      renderers.value
+        .filter((item) => !activeIds.value.includes(item.id))
+        // 被别的协议占着的设备不要碰（见 occupancy.ts）
+        .filter((item) => isFree('cast', deviceHost(item)))
+        .map((item) => item.id),
     tick: async (deviceId) => {
       try {
         const status = await window.sakura.cast.status(deviceId);
@@ -459,12 +478,33 @@ export const useCastStore = defineStore('cast', () => {
       async playTrack(track: UnifiedTrack, startSeconds: number): Promise<boolean> {
         const ok = await castTrack(deviceId, track);
         if (!ok) return false;
+        /*
+         * 从中间开始：与 DLNA 同一套可靠续播。
+         *
+         * 接收器在 `IDLE` → `BUFFERING` 之间收到的 SEEK 会被直接丢弃，
+         * 所以投完只发一次基本等于没发——声音从 0 开始。`resumeAt` 会读
+         * `currentTime` 反复校正，直到真的到位。
+         */
         if (startSeconds > 1) {
-          try {
-            await window.sakura.cast.seek(deviceId, startSeconds);
-          } catch {
-            // 定位失败不影响「已经在放」这个事实，从 0 开始也能听。
+          const result = await resumeAt(
+            startSeconds,
+            {
+              position: async () => {
+                const status = await window.sakura.cast.status(deviceId);
+                return status?.positionSeconds ?? null;
+              },
+              seek: async (seconds) => {
+                await window.sakura.cast.seek(deviceId, seconds);
+              },
+            },
+            { cancelled: () => !activeIds.value.includes(deviceId) },
+          );
+          if (!result.ok) {
+            console.warn(
+              `[cast] 续播定位未确认（${result.tries} 轮，目标 ${Math.floor(startSeconds)}s，实际 ${result.position ?? '未知'}）`,
+            );
           }
+          await refresh(deviceId);
         }
         return true;
       },
