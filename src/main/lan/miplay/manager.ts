@@ -14,6 +14,7 @@
 
 import { scanMiPlayServices, CONTROL_PORT } from './discovery.js';
 import { MiPlaySession, type MiPlaySessionStatus } from './session.js';
+import { ControlSession } from './control.js';
 import { localIPv4Addresses } from '../localNet';
 import type { MiPlayMediaInfo } from '../../../shared/ipc.js';
 
@@ -21,12 +22,27 @@ import type { MiPlayMediaInfo } from '../../../shared/ipc.js';
 export interface MiPlayRendererInfo {
   /** 唯一 id：host（设备稳定 IP）。 */
   id: string;
+  /**
+   * mDNS 名字（如 `SoundFlow-Pad`）。端口扫描兜底时是 IP。
+   *
+   * 这是**协议层**的名字，不一定是用户认得的。
+   */
   name: string;
+  /** 硬件型号。端口扫描/手动添加时是空串（不知道）。 */
   model: string;
   /** 设备 IP（可直接连 8899）。 */
   host: string;
   controlPort: number;
   source: 'mdns' | 'port-scan';
+  /**
+   * 用户在米家里起的名字（`GET_DEVICE_INFO` 的 `miName`）。
+   *
+   * 发现阶段就会去查（`ControlSession.fetchDeviceInfo`），比 `name` 更贴近
+   * 用户认知——卡片标题优先显示它。查不到就是 `undefined`。
+   */
+  miName?: string;
+  /** 米家房间名（`roomName`）。 */
+  roomName?: string;
 }
 
 export interface MiPlayRuntimeStatus extends MiPlaySessionStatus {
@@ -41,6 +57,14 @@ export class MiPlayManager {
   private sessions = new Map<string, MiPlaySession>();
   /** mDNS 扫描硬错误（EADDRINUSE 等）。 */
   error = '';
+
+  /**
+   * 设备侧状态变化回调（目前只有音量）。
+   *
+   * 由 IPC 层挂上，用来把变化**立刻**推给渲染进程。
+   * 不挂也能用，只是渲染侧要靠 1.5 秒轮询才看到变化。
+   */
+  onDeviceVolumeChanged?: (id: string, volume: number) => void;
 
   /** 一轮扫描（给「点一下」用）。 */
   async discover(timeoutMs = 2500): Promise<MiPlayRendererInfo[]> {
@@ -66,6 +90,53 @@ export class MiPlayManager {
       this.cache.set(s.host, info);
     }
 
+    /*
+     * 补齐设备真名（`miName` / `roomName`）。
+     *
+     * 端口扫描发现的设备没有 mDNS TXT，名字只能是 IP——卡片上显示
+     * `192.168.50.146`，用户认不出是哪台。`GET_DEVICE_INFO(0x001e)`
+     * 在 legacy 明文阶段就能查，不需要投送。
+     *
+     * 三条约束：
+     *   1. **跳过正在投送的设备**——设备同一时间只接受一个控制连接，
+     *      另开一条会把投送会话踢掉。
+     *   2. **并发查**，但限制在设备数量级（局域网里通常个位数）。
+     *   3. **超时短**（1200ms），查不到就用 mDNS 名字兜底，不能拖慢扫描。
+     *
+     * 参考：cozyting `device_catalog.rs:277` 的 `should_query_mi_name`，
+     * 规则一致（跳过 active_cast_ids、只在没缓存名字时查）。
+     */
+    const activeIds = new Set(this.sessions.keys());
+    const targets = [...this.cache.values()].filter(
+      (r) => !activeIds.has(r.id) && !r.miName,
+    );
+    if (targets.length > 0) {
+      await Promise.all(
+        targets.map(async (r) => {
+          const meta = await ControlSession.fetchDeviceInfo(r.host, 1200);
+          if (!meta) return;
+          /*
+           * 只写回缓存，不在这里改 `name` 字段。
+           *
+           * `name` 是 mDNS 名字（如 `SoundFlow-Pad`），是协议层的稳定标识；
+           * `miName` 是用户在米家里起的名字（如「客厅电视」），更贴近用户认知。
+           * 两者都留着，由渲染侧按优先级挑——见 MiPlayDeviceCard 的 displayName。
+           */
+          const cur = this.cache.get(r.host);
+          if (!cur) return;
+          this.cache.set(r.host, {
+            ...cur,
+            miName: meta.miName,
+            roomName: meta.roomName,
+            model: cur.model || meta.model || '',
+          });
+          if (meta.miName) {
+            console.log(`[miplay] ${r.host} 真名: ${meta.miName}${meta.roomName ? ` @ ${meta.roomName}` : ''}`);
+          }
+        }),
+      );
+    }
+
     return [...this.cache.values()];
   }
 
@@ -87,7 +158,15 @@ export class MiPlayManager {
     const info: MiPlayRendererInfo = {
       id: trimmed,
       name: trimmed,
-      model: 'MiPlay',
+      /*
+       * 空串 = **不知道型号**，不要填 'MiPlay'。
+       *
+       * 'MiPlay' 是**协议名**，不是硬件型号。填在这里会让卡片副标题
+       * 显示成「MiPlay · 192.168.50.146」，用户看不出是什么设备。
+       *
+       * 真正的型号要投送后发 `GET_DEVICE_INFO(0x001e)` 才知道。
+       */
+      model: '',
       host: trimmed,
       controlPort: CONTROL_PORT,
       source: 'port-scan',
@@ -136,7 +215,19 @@ export class MiPlayManager {
     const existing = this.sessions.get(id);
     if (existing) existing.stop();
 
-    const session = new MiPlaySession(info.host, { audioSrc, audioHeaders });
+    const session = new MiPlaySession(info.host, {
+      audioSrc,
+      audioHeaders,
+      /*
+       * 设备侧改音量 → 立刻推给渲染进程。
+       *
+       * 不挂这个回调的话，渲染侧只能靠 1.5 秒轮询，用户会觉得
+       * 「设备上调了，客户端半天不动」。
+       */
+      onVolumeChanged: (volume) => {
+        this.onDeviceVolumeChanged?.(id, volume);
+      },
+    });
     this.sessions.set(id, session);
 
     try {

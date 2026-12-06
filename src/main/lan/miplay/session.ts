@@ -19,7 +19,12 @@ import net from 'node:net';
 import dgram from 'node:dgram';
 import crypto from 'node:crypto';
 import { performance } from 'node:perf_hooks';
-import { ControlSession, type MiPlaySourceIdentity, DEFAULT_IDENTITY } from './control.js';
+import {
+  ControlSession,
+  type MiPlaySourceIdentity,
+  type MiPlayDeviceInfo,
+  DEFAULT_IDENTITY,
+} from './control.js';
 import { RtspSource, parseRtspMessage } from './rtsp.js';
 import {
   packetizeAu,
@@ -36,6 +41,24 @@ import type { MiPlayMediaInfo } from '../../../shared/ipc.js';
  */
 function randomHex16(): string {
   return crypto.randomBytes(8).toString('hex');
+}
+
+/**
+ * 从 `MultiPort` 头里取一个端口号。
+ *
+ * 平板发来的格式（sound-share `media.rs:1413-1414`）：
+ *     MultiPort: image_port=51854;multi_port=51855
+ *
+ * 解析要宽松：大小写不敏感、允许空格、允许 `MULTI_PORT` 这种全大写写法
+ * （sound-share 的测试里就有 `MULTI_PORT = 51854` 这种畸形样本）。
+ */
+function parseMultiPortField(header: string, field: string): number | null {
+  const re = new RegExp(`${field}\\s*=\\s*(\\d+)`, 'i');
+  const m = re.exec(header);
+  if (!m) return null;
+  const port = Number.parseInt(m[1], 10);
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) return null;
+  return port;
 }
 
 /** 去掉 `data:image/jpeg;base64,` 前缀——电视要的是裸 base64。 */
@@ -274,6 +297,13 @@ export interface MiPlaySessionConfig {
   gracefulCloseMs?: number;
   /** 外部传入的时钟函数（返回 wall clock µs）。 */
   nowUs?: () => number;
+  /**
+   * 设备侧音量变化回调（`0x0022 NOTIFY` 的 `volume` 通知触发）。
+   *
+   * 由 manager 挂上，用来把新音量立刻推给渲染进程——
+   * 用户在设备上拧旋钮，客户端数字应当立刻跟着动，而不是等 1.5 秒轮询。
+   */
+  onVolumeChanged?: (volume: number) => void;
 }
 
 export type MiPlaySessionPhase =
@@ -315,6 +345,20 @@ export interface MiPlaySessionStatus {
   paused: boolean;
   /** 这首放完了（所有 AU 送完且都播到了）。 */
   finished: boolean;
+  /**
+   * 设备当前音量（0..100）。`undefined` = 还没读到。
+   *
+   * 由握手后的 `GET_VOLUME(0x000e)` 拿一次，之后 `setVolume` 时同步更新。
+   * 设备自己用遥控器改音量不会主动通知我们，需要的话得重新读。
+   */
+  volume?: number;
+  /**
+   * 设备元数据（`GET_DEVICE_INFO` 读到的）。
+   *
+   * `undefined` = 还没读到（或设备不支持这个查询）。
+   * 主要用来在 UI 上显示设备真名，而不是 IP。
+   */
+  deviceInfo?: MiPlayDeviceInfo;
 }
 
 export class MiPlaySession {
@@ -325,16 +369,26 @@ export class MiPlaySession {
   private rtspSocket: net.Socket | null = null;
   private audioSocket: net.Socket | null = null;
   private auxSocket: net.Socket | null = null;
+  /** 手机/平板 MultiPort 的 image 通道（封面/图像）。 */
+  private imageSocket: net.Socket | null = null;
+  /** 手机/平板 MultiPort 的 audio 通道。 */
+  private multiAudioSocket: net.Socket | null = null;
+  /** 本次会话是否走了 MultiPort（决定 TIME_OFFSET 发几次、音频写哪条连接）。 */
+  private multiPortUsed = false;
   private timerServer: TimerServer | null = null;
   private rtsp: RtspSource | null = null;
   private packetizer: PacketizerState | null = null;
   private source = createAuQueue();
 
-  private cfg: Required<Omit<MiPlaySessionConfig, 'nowUs' | 'audioSrc' | 'audioHeaders' | 'volume'>> & {
+  private cfg: Required<Omit<
+    MiPlaySessionConfig,
+    'nowUs' | 'audioSrc' | 'audioHeaders' | 'volume' | 'onVolumeChanged'
+  >> & {
     nowUs: () => number;
     audioSrc?: string;
     audioHeaders?: Record<string, string>;
     volume?: number;
+    onVolumeChanged?: (volume: number) => void;
   };
 
   private phase: MiPlaySessionPhase = 'connecting';
@@ -425,6 +479,18 @@ export class MiPlaySession {
 
       // 1. 8899 连接 + Legacy 引导
       this.ctrl = await ControlSession.connect(this.targetHost);
+      /*
+       * 挂设备侧音量变化回调。
+       *
+       * 设备用遥控器/旋钮改音量时会推 `0x0022 NOTIFY`（`06 'volume' 07 u32be`），
+       * `ControlSession` 的常驻读取泵解出来后就调这里。
+       *
+       * 转发给 manager → IPC → 渲染进程，客户端数字立刻跟着动，
+       * 不用等 1.5 秒轮询。
+       */
+      this.ctrl.onVolumeChanged = (v) => {
+        this.cfg.onVolumeChanged?.(v);
+      };
       // 用系统网卡枚举拿本机 IP——socket.localAddress 在新版 Node 里
       // 可能 undefined（TCP 刚 connect 完还没完全 bind）或 IPv6 映射
       this.localIp = pickLocalIpFor(this.targetHost);
@@ -468,6 +534,29 @@ export class MiPlaySession {
 
       // 4. 发 OPEN
       this.ctrl.sendOpen(this.localIp, port);
+
+      /*
+       * 4.5 异步读设备音量 + 设备信息。
+       *
+       * 放在 OPEN 之后：`bootstrapLegacy` / `preparePlayback` / `sendOpen`
+       * 这三段都不读帧，此时链路空闲，不会和别处抢 `frameQueue`。
+       *
+       * **不 await**：等超时会把握手拖慢，而音量/设备名只是展示信息，
+       * 拿不到不影响投送。
+       *
+       * 两条查询是**串行**的（用 `await` 串起来），不并发：
+       * `waitFor` 现在会把不匹配的帧放回队列（见 control.ts 里的注释），
+       * 并发也不会丢帧，但串行能保证日志顺序可读，且少一轮队列往返。
+       *
+       * 参考实现里 cozyting 是在 safety bootstrap 之后发
+       * `GET_DEVICE_INFO`（`control.rs:431`），我们走的是 Python 的
+       * legacy 路径、没有那套 bootstrap 序列，所以单独读一次。
+       */
+      void (async () => {
+        const v = await this.ctrl?.getVolume();
+        if (v !== undefined) console.log(`[miplay] 设备音量: ${v}`);
+        await this.ctrl?.getDeviceInfo();
+      })();
 
       // 5. 等反向 TCP：先等第一条（必须成功，这是 RTSP 控制通道），
       //    剩下的 Aux/Audio 会在 RTSP 交互过程中陆续到（实测 M3 GET_PARAMETER 之后才齐），
@@ -533,7 +622,14 @@ export class MiPlaySession {
       this.phase = 'streaming';
       this.streamStartedAtUs = this.cfg.nowUs();
       this.timeOffsetUs = this.streamStartedAtUs + this.playbackDelayUs;
-      this.sendTimeOffset(this.timeOffsetUs);
+      /*
+       * 有 MultiPort 的设备（手机/平板）在 SETUP 阶段已经发过 TIME_OFFSET
+       * （CSeq 5，回 200 之前）。这里再发一次会让它收到两个不同 CSeq 的
+       * 时间基准，可能把播放时钟重置到错误的位置。
+       */
+      if (!this.multiPortUsed) {
+        this.sendTimeOffset(this.timeOffsetUs);
+      }
 
       // 7.5 电视已经开始渲染，把元数据推过去
       //
@@ -554,13 +650,24 @@ export class MiPlaySession {
       // 7.6 设音量
       //
       // 参考实现在 accept_rest() 之后立刻 set_volume，和媒体流几乎同时。
-      // 不发这一帧，电视保持它自己的当前值。
-      try {
-        const target = Math.max(0, Math.min(VOLUME_CAP, this.cfg.volume ?? VOLUME_CAP));
-        this.ctrl.setVolume(target);
-        console.log(`[miplay] 音量设为 ${target}`);
-      } catch (e) {
-        console.warn('[miplay] 设置音量失败:', e);
+      //
+      // **只有调用方明确给了音量才发这一帧。**
+      // 原来这里是 `this.cfg.volume ?? VOLUME_CAP`，没传就默认 100——
+      // 等于每次投送都把设备音量强行拉到满，用户原本调到 30 也会被覆盖，
+      // 而且 `setVolume` 会写回 `deviceStatus.volume`，
+      // 把刚读到的真实值冲掉（表现就是「刚连上有值，几秒后变了/没了」）。
+      //
+      // 没指定就保留设备当前音量，这也是用户更期待的默认行为。
+      if (this.cfg.volume !== undefined) {
+        try {
+          const target = Math.max(0, Math.min(VOLUME_CAP, this.cfg.volume));
+          this.ctrl.setVolume(target);
+          console.log(`[miplay] 音量设为 ${target}`);
+        } catch (e) {
+          console.warn('[miplay] 设置音量失败:', e);
+        }
+      } else {
+        console.log('[miplay] 未指定音量，保留设备当前值');
       }
 
       // 8. 起 RTSP 运行期应答
@@ -658,12 +765,35 @@ export class MiPlaySession {
     // M3: GET_PARAMETER 能力协商
     send(this.rtsp.m3GetCapabilities());
     const capsResp = parseRtspMessage((await readRtspMsg(10000)).raw).message;
-    if (!capsResp.body.toString('ascii').includes('wfd_audio_codecs: AAC 00000001 00')) {
-      throw new Error(`speaker does not advertise AAC: ${capsResp.body.toString('ascii').slice(0, 200)}`);
+    const capsText = capsResp.body.toString('latin1');
+    /*
+     * 能力应答只做**记录**，不因为它没写 AAC 就中断。
+     *
+     * 参考实现的态度：
+     *   - Python（`miplay_media_server.py:234`）只警告，接受
+     *     `AAC 00000001` 或 `15 3`，继续 M4
+     *   - sound-share 作为接收端**完全不校验**，只看 v1/v2 字段在不在
+     *   - cozyting 硬校验，但它只对音箱，没考虑手机/平板
+     *
+     * 而 M4 里我们本来就**主动告诉**对端要用 AAC，不依赖它先声明。
+     */
+    const hasV1 = /wfd_audio_codecs\s*:/.test(capsText);
+    const hasV2 = capsText.includes('wfd_audio_codecs_v2');
+    const advertisesAac =
+      capsText.includes('AAC 00000001') || capsText.includes('15 3');
+    console.log(
+      `[miplay] 能力应答: v1=${hasV1} v2=${hasV2} ` +
+        `${capsText.replace(/\r\n/g, ' | ').slice(0, 300)}`,
+    );
+    if (!advertisesAac) {
+      console.warn('[miplay] 对端未声明 AAC 00000001（继续，M4 会主动指定）');
+    }
+    if (hasV2 && !hasV1) {
+      console.log('[miplay] 对端是 audio-display 类设备（只认 v2 能力）');
     }
 
-    // M4: SET_PARAMETER codec + TCP interleaved
-    send(this.rtsp.m4SetParams());
+    // M4: SET_PARAMETER codec + TCP interleaved（按 M3 声明的能力选 body）
+    send(this.rtsp.m4SetParams({ hasV1, hasV2 }));
     let resp = parseRtspMessage((await readRtspMsg(5000)).raw).message;
     if (!resp.startLine.includes(' 200 ')) throw new Error(`M4 failed: ${resp.startLine}`);
 
@@ -675,21 +805,215 @@ export class MiPlaySession {
     // 等音箱 SETUP（扫所有 socks）
     const setupMsg = parseRtspMessage((await readRtspMsg(15000)).raw).message;
     if (!setupMsg.startLine.startsWith('SETUP')) throw new Error(`expected SETUP, got ${setupMsg.startLine}`);
+
+    /*
+     * 处理 MultiPort：手机/平板（audio-display 类）用**独立的音频连接**。
+     *
+     * 音箱/电视的 SETUP 只有 `Transport: RTP/AVP/TCP;interleaved=0-1`，
+     * 音频直接走 RTSP 那条 TCP 的 interleaved 通道。
+     *
+     * 平板（版本串形如 `2.1.5071614`）会多带一个头：
+     *     MultiPort: image_port=<p1>;multi_port=<p2>
+     * 这两个是**设备侧本地端口**，即设备反向连到我们时用的源端口。
+     * 我们已经在 accept 那批反向连接里，只是不知道哪条是音频。
+     * 按 remotePort 认领即可——不要主动外连。
+     *
+     * sound-share 的接收端写法（`wfd_rtsp_server.cpp:454`）：
+     *     claimed_data_sock = claim_pending_port_socket(media_port);
+     *
+     * 没带这个头时保持原行为（单连接 interleaved），不影响音箱。
+     */
+    const multiPort = setupMsg.headers['multiport'] ?? '';
+    if (multiPort) {
+      const imagePort = parseMultiPortField(multiPort, 'image_port');
+      const audioPort = parseMultiPortField(multiPort, 'multi_port');
+      console.log(
+        `[miplay] SETUP 带 MultiPort: image=${imagePort ?? '-'} multi=${audioPort ?? '-'}`,
+      );
+      if (audioPort) {
+        // 设备那两条数据连接可能还没 accept 完，先等音频端口出现
+        await this.waitForPeerPort(audioPort, socks, 3000);
+        this.claimMultiPortSockets(imagePort, audioPort, socks);
+      }
+    }
+
+    /*
+     * 回 SETUP 200。
+     *
+     * 顺序有讲究：`sound-share` 在**回 200 之前**先发 TIME_OFFSET
+     * （`wfd_rtsp_server.cpp:437-447`，注释说官方接收端在 SETUP 响应前
+     * 期望 TIME_OFFSET）。我们原来回完 200 才发，音箱能接受，
+     * 但平板可能不会。这里按参考实现提前。
+     */
+    if (multiPort) {
+      this.sendTimeOffset(this.cfg.nowUs() + this.cfg.playbackDelayUs, 5);
+    }
     send(this.rtsp.setupResponse(setupMsg.headers['transport'] ?? ''));
 
     // 等 PLAY
-    const playMsg = parseRtspMessage((await readRtspMsg(15000)).raw).message;
-    if (!playMsg.startLine.startsWith('PLAY')) throw new Error(`expected PLAY, got ${playMsg.startLine}`);
+    //
+    // 中间会夹着对端对我们 TIME_OFFSET 的 200 OK（CSeq 5）。
+    // 直接断言 PLAY 会撞上它——「expected PLAY, got RTSP/1.0 200 OK」。
+    // 参考实现也是循环跳过（`cozyting/rtsp.rs:220-228`：发完 TIME_OFFSET
+    // 等 CSeq=5 的 200，期间允许夹带 VIDEO_LATENCY 等请求）。
+    const playMsg = await this.waitForPlay(readRtspMsg, send);
+    if (!playMsg) throw new Error('expected PLAY, timeout');
     send(this.rtsp.playResponse());
     // TIME_OFFSET 由 caller 设置后再发
   }
 
-  /** 发 TIME_OFFSET（起播后立即发，恢复播放/切歌时也要发）。 */
-  sendTimeOffset(offsetUs: number): void {
+  /**
+   * 等到 PLAY 请求，跳过途中无关的 RTSP 消息。
+   *
+   * SETUP 之后设备会先回我们 TIME_OFFSET 的 200 OK，然后才发 PLAY。
+   * 也可能夹带 GET_PARAMETER / OPTIONS 等保活请求，都要应答掉，
+   * 否则对端会一直等。
+   */
+  private async waitForPlay(
+    readRtspMsg: (timeoutMs?: number) => Promise<{ raw: Buffer; sockIdx: number }>,
+    send: (buf: Buffer) => void,
+  ): Promise<ReturnType<typeof parseRtspMessage>['message'] | null> {
+    const deadline = Date.now() + 15000;
+    while (Date.now() < deadline) {
+      let raw: Buffer;
+      try {
+        ({ raw } = await readRtspMsg(Math.max(200, deadline - Date.now())));
+      } catch {
+        // readRtspMsg 超时会抛，这里当作「等不到」处理
+        return null;
+      }
+      const msg = parseRtspMessage(raw).message;
+      if (msg.startLine.startsWith('PLAY')) return msg;
+
+      // 对端对我们请求的应答（TIME_OFFSET 的 200）：忽略
+      if (msg.startLine.startsWith('RTSP/1.0 200')) {
+        console.log(
+          `[miplay] 跳过应答: ${msg.startLine} CSeq=${msg.headers['cseq'] ?? '-'}`,
+        );
+        continue;
+      }
+      // 对端的保活请求：回 200
+      if (msg.startLine.startsWith('OPTIONS')) {
+        send(this.rtsp!.optionsResponse(Number.parseInt(msg.headers['cseq'] ?? '1', 10), true));
+        continue;
+      }
+      if (msg.startLine.startsWith('GET_PARAMETER')) {
+        send(this.rtsp!.genericOk(Number.parseInt(msg.headers['cseq'] ?? '1', 10)));
+        continue;
+      }
+      if (msg.startLine.startsWith('VIDEO_LATENCY')) {
+        send(this.rtsp!.genericOk(Number.parseInt(msg.headers['cseq'] ?? '1', 10)));
+        continue;
+      }
+      console.log(`[miplay] 等 PLAY 期间收到未知消息: ${msg.startLine}`);
+    }
+    return null;
+  }
+
+  /**
+   * 认领 MultiPort 声明的数据通道。
+   *
+   * **方向是「设备连我们」，不是「我们连设备」。**
+   *
+   * 平板（audio-display 类）在 SETUP 里告诉我们：
+   *     MultiPort: image_port=P1;multi_port=P2
+   * 这里的 P1/P2 是**设备侧的本地端口**，即设备反向连到我们时用的
+   * 源端口。我们要在已接受的连接里按 `remotePort` 匹配出来，
+   * 而不是主动去连 P1/P2。
+   *
+   * sound-share 的接收端就是这么做的（`wfd_rtsp_server.cpp:454`）：
+   *     claimed_data_sock = claim_pending_port_socket(media_port);
+   * 它从「已 accept 但还没认领」的 socket 里按对端端口挑。
+   *
+   * 之前这里写成 `net.createConnection({ host, port })` 主动外连，
+   * 方向反了：设备并没有在 P1/P2 上监听，连过去必然失败（超时），
+   * 而真正承载音频的那条反向连接一直没被认领。
+   *
+   * 匹配不上时不抛异常：音箱路径根本不会走到这里（SETUP 没有
+   * MultiPort 头），平板上也还有单连接 interleaved 可以退。
+   */
+  private claimMultiPortSockets(
+    imagePort: number | null,
+    audioPort: number,
+    socks: net.Socket[],
+  ): void {
+    const claimed = new Set<net.Socket>();
+    if (this.rtspSocket) claimed.add(this.rtspSocket);
+
+    const take = (port: number, label: string): net.Socket | null => {
+      for (const s of socks) {
+        if (claimed.has(s)) continue;
+        if (s.remotePort === port) {
+          claimed.add(s);
+          console.log(
+            `[miplay] ${label} 通道已认领（对端 ${s.remoteAddress}:${port}）`,
+          );
+          return s;
+        }
+      }
+      console.warn(`[miplay] ${label} 通道未找到对端端口 ${port}`);
+      return null;
+    };
+
+    if (imagePort) {
+      this.imageSocket = take(imagePort, 'image');
+    }
+    this.multiAudioSocket = take(audioPort, 'multi-audio');
+    this.multiPortUsed = this.multiAudioSocket !== null;
+  }
+
+  /**
+   * 等某条反向连接的源端口出现（最多 `timeoutMs`）。
+   *
+   * SETUP 到达时，设备那两条数据连接不一定已经 accept 完——
+   * 后台 accept 只跑 5 秒，晚到的会被丢掉。这里在认领前补一次等待，
+   * 端口一到就返回。
+   */
+  private async waitForPeerPort(
+    port: number,
+    socks: net.Socket[],
+    timeoutMs = 3000,
+  ): Promise<net.Socket | null> {
+    const found = socks.find((s) => s.remotePort === port);
+    if (found) return found;
+
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.listener?.off('connection', onConn);
+        resolve(null);
+      }, timeoutMs);
+
+      const onConn = (s: net.Socket): void => {
+        s.setNoDelay(true);
+        /*
+         * 去重：`acceptRemaining` 也在监听同一个 `connection` 事件，
+         * 同一条 socket 会被两边都收到。不加判断会 push 两次，
+         * 后续按 remotePort 匹配时可能拿到同一条。
+         */
+        if (!socks.includes(s)) socks.push(s);
+        if (s.remotePort === port) {
+          clearTimeout(timer);
+          this.listener?.off('connection', onConn);
+          resolve(s);
+        }
+      };
+      this.listener?.on('connection', onConn);
+    });
+  }
+
+  /**
+   * 发 TIME_OFFSET（起播后立即发，恢复播放/切歌时也要发）。
+   *
+   * `explicitCseq` 用于 SETUP 阶段那次：参考实现固定用 CSeq 5
+   * （`sound-share/wfd_rtsp_server.cpp:439` 的 `build_time_offset_req(.., 5)`，
+   * cozyting 的 `rtsp.rs:168-173` 也是 5）。此时 `rtspCseq` 还没到运行期，
+   * 用自增会得到 7，和平板预期的序号对不上。
+   */
+  sendTimeOffset(offsetUs: number, explicitCseq?: number): void {
     if (!this.rtsp || !this.rtspSocket) return;
-    this.rtspCseq++;
+    const cseq = explicitCseq ?? ++this.rtspCseq;
     try {
-      this.rtspSocket.write(this.rtsp.timeOffset(this.rtspCseq, offsetUs));
+      this.rtspSocket.write(this.rtsp.timeOffset(cseq, offsetUs));
     } catch { /* socket 可能已关 */ }
   }
 
@@ -921,10 +1245,22 @@ export class MiPlaySession {
         const includePcr = true;
         const interleaveFrames = packetizeAu(au.aac, ptsUs, includePcr, this.packetizer!);
 
-        // 写 audio socket
+        /*
+         * 写音频通道。
+         *
+         * 两种设备走不同的连接：
+         *   - 音箱/电视：SETUP 不带 MultiPort，音频走 RTSP 那条 TCP 的
+         *     interleaved 通道（`audioSocket`）
+         *   - 手机/平板：SETUP 带 `MultiPort: ..;multi_port=P`，音频走
+         *     我们主动连到 P 的独立连接（`multiAudioSocket`）
+         *
+         * 之前只写 `audioSocket`，平板上那条 MultiPort 连接建了却从不写，
+         * 于是「握手全过、连接全通、就是没声音」。
+         */
+        const out = this.multiAudioSocket ?? this.audioSocket;
         for (const frame of interleaveFrames) {
           try {
-            this.audioSocket?.write(frame);
+            out?.write(frame);
           } catch (err) {
             throw new Error(`audio write: ${err}`);
           }
@@ -1131,6 +1467,10 @@ export class MiPlaySession {
       paused: this.paused,
       /** 这首放完了（所有 AU 送完且都播到了）。 */
       finished: this.finished,
+      /** 设备音量，握手后读一次；没读到就是 undefined。 */
+      volume: this.ctrl?.status.volume,
+      /** 设备元数据，握手后读一次。 */
+      deviceInfo: this.ctrl?.status.info,
     };
   }
 
@@ -1258,6 +1598,8 @@ export class MiPlaySession {
       this.rtspSocket?.destroy();
       this.audioSocket?.destroy();
       this.auxSocket?.destroy();
+      this.imageSocket?.destroy();
+      this.multiAudioSocket?.destroy();
       this.listener?.close();
       this.timerServer?.stop();
       this.phase = 'stopped';

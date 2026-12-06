@@ -57,6 +57,22 @@ export const useMiPlayStore = defineStore('miplay', () => {
   /** 各设备的运行期状态（兜底轮询缓存）。 */
   const statuses = ref<Record<string, MiPlayRuntimeStatus>>({});
 
+  /*
+   * 订阅设备侧音量变化。
+   *
+   * 设备用遥控器/旋钮改音量时会推 `0x0022 NOTIFY`，主进程解出来立刻
+   * 发这个事件。收到就合并进 `statuses`——卡片和底栏滑杆都由
+   * `statuses[id].volume` 驱动，所以数字会即时跟着动，
+   * 不用等 1.5 秒轮询。
+   *
+   * store 是单例（pinia setup store 只跑一次），不需要取消订阅。
+   */
+  window.sakura.miplay.onVolumeChanged((id, volume) => {
+    const prev = statuses.value[id];
+    if (!prev) return; // 还没开始投送，忽略
+    statuses.value[id] = { ...prev, volume };
+  });
+
   /** 有没有一台正在投送（按钮禁用）。 */
   const casting = computed(() => activeId.value !== null);
 
@@ -383,6 +399,19 @@ export const useMiPlayStore = defineStore('miplay', () => {
 
       async setVolume(level: number): Promise<void> {
         await window.sakura.miplay.setVolume(deviceId, level);
+        /*
+         * 立刻回读 status，把新音量写进 `statuses`。
+         *
+         * 不回读的话，`get volume()` 要等 1.5 秒的轮询才看到新值；
+         * 而卡片滑杆的草稿只按住 1.2 秒（`deviceCard.ts` 的 `holdMs`），
+         * 草稿先过期 → 回落到还停在旧值的 `adapter().volume` →
+         * 滑杆弹回旧音量，等轮询追上来再弹回去。
+         * 用户看到的就是「调到 56 又跳回 7」。
+         */
+        try {
+          const next = await window.sakura.miplay.status(deviceId);
+          if (next) statuses.value[deviceId] = next;
+        } catch { /* 会话可能刚好断了 */ }
       },
 
       async setMuted(muted: boolean): Promise<void> {
@@ -390,8 +419,19 @@ export const useMiPlayStore = defineStore('miplay', () => {
       },
 
       get volume(): number | null {
-        // MiPlay 协议不回报音量，读不到就交 null（界面显示「未知」而不是 0）
-        return null;
+        /*
+         * 设备音量（0..100）。`null` = 还没读到，界面显示「未知」而不是 0。
+         *
+         * 之前这里硬编码 `return null`，注释写「MiPlay 协议不回报音量」——
+         * 那是加 `GET_VOLUME` 之前的状态。现在主进程：
+         *   - 握手后发 `GET_VOLUME(0x000e)` 读一次
+         *   - 每次 `setVolume` 立刻写回 `deviceStatus.volume`
+         *   - 收到 `0x0022 NOTIFY` 的 `volume` 通知时更新（设备侧改音量）
+         * 所以 `status.volume` 一直是有效的。
+         */
+        const state = statuses.value[deviceId];
+        if (state?.volume === undefined) return null;
+        return Math.round(state.volume);
       },
 
       get muted(): boolean {
@@ -463,7 +503,19 @@ export const useMiPlayStore = defineStore('miplay', () => {
   }
   async function setVolume(level: number): Promise<void> {
     if (!activeId.value) return;
-    await window.sakura.miplay.setVolume(activeId.value, level);
+    const id = activeId.value;
+    await window.sakura.miplay.setVolume(id, level);
+    /*
+     * 立刻回读一次，不要等 1.5 秒的轮询。
+     *
+     * 主进程 `setVolume` 已经把新值写进 `deviceStatus.volume` 了，
+     * 这次 `status` 读到的就是刚设的值——滑杆松手后数字立刻跟上，
+     * 不会出现「拖到 60，数字还是 -」的中间态。
+     */
+    try {
+      const next = await window.sakura.miplay.status(id);
+      if (next) statuses.value[id] = next;
+    } catch { /* 会话可能刚好断了 */ }
   }
   async function setMuted(muted: boolean): Promise<void> {
     if (!activeId.value) return;

@@ -651,12 +651,27 @@ export interface DesktopApi {
 export interface MiPlayRenderer {
   /** 设备稳定 IP。 */
   id: string;
+  /**
+   * mDNS 名字（如 `SoundFlow-Pad`）。端口扫描兜底时是 IP。
+   *
+   * 协议层的名字，不一定是用户认得的。
+   */
   name: string;
+  /** 硬件型号。端口扫描/手动添加时是空串。 */
   model: string;
   host: string;
   controlPort: number;
   /** 设备来源：mDNS 扫到的还是 8899 端口扫描兜底的。 */
   source: 'mdns' | 'port-scan';
+  /**
+   * 用户在米家里起的名字（`GET_DEVICE_INFO` 的 `miName`）。
+   *
+   * 发现阶段就会查（`ControlSession.fetchDeviceInfo`），比 `name` 更贴近
+   * 用户认知——卡片标题优先显示它。查不到就是 `undefined`。
+   */
+  miName?: string;
+  /** 米家房间名（`roomName`）。 */
+  roomName?: string;
 }
 
 /** 活跃会话的运行期状态（renderer 轮询用）。 */
@@ -696,6 +711,58 @@ export interface MiPlayRuntimeStatus {
   paused?: boolean;
   /** 这首放完了（AU 全部送完且都播到了）。自动切歌靠它。 */
   finished?: boolean;
+  /**
+   * 设备当前音量（0..100）。`undefined` = 还没读到。
+   *
+   * 握手后发一次 `GET_VOLUME(0x000e)` 读回来；之后每次 `setVolume`
+   * 都会把新值写进主进程状态，所以调完不会「几秒后又变回 -」。
+   *
+   * 设备自己用遥控器改音量不会主动通知，那种情况下需要重新读。
+   */
+  volume?: number;
+  /**
+   * 设备元数据（`GET_DEVICE_INFO(0x001e)` 读到的）。
+   *
+   * `undefined` = 还没读到，或设备不支持这个查询。
+   *
+   * 用来显示设备真名而不是 IP：`miName` 是用户在米家里起的名字
+   * （如「客厅电视」），`model` 是硬件型号（如 "Android TV"）。
+   */
+  deviceInfo?: MiPlayDeviceInfo;
+}
+
+/**
+ * MiPlay 设备元数据。
+ *
+ * 全部来自 `GET_DEVICE_INFO(0x001e)` 的 KV TLV 应答，
+ * 设备回什么就有什么，缺失的字段是 `undefined`。
+ *
+ * 字段来源（三家参考实现一致）：
+ *   - cozyting `frame.rs` `DeviceInfoMeta`：`miName` / `roomName`
+ *   - MiPlayForWindows `MiPlayFreshLegacyReceiverBootstrapPlan.cs`：20 个字段
+ *   - sound-share `protocol.rs:2115`：`model`（实测电视回 "Android TV"）
+ */
+export interface MiPlayDeviceInfo {
+  /** 用户在米家里给设备起的名字。最贴近用户认知，优先显示这个。 */
+  miName?: string;
+  /** 米家房间名，如「客厅」。 */
+  roomName?: string;
+  /** 硬件型号，如 "Android TV"。 */
+  model?: string;
+  /** 设备类型标识。 */
+  deviceType?: string;
+  /** 米家设备 ID，全局唯一，可用于识别同一台设备。 */
+  miotDid?: string;
+  /** 序列号。 */
+  serialNumber?: string;
+  /** ROM 版本。排查兼容性问题时有用。 */
+  romVersion?: string;
+  /** 声道（center / left / right），多房间音频用。 */
+  channel?: string;
+  /** 分组名，多房间场景。 */
+  groupName?: string;
+  /** 原始 KV，未识别的字段也留着。 */
+  raw: Record<string, string>;
 }
 
 /**
@@ -768,4 +835,11 @@ export interface MiPlayApi {
    * 主进程据此判断播完并触发自动切歌。
    */
   sourceEnded: (id: string) => void;
+  /**
+   * 订阅设备侧音量变化（设备上拧旋钮/遥控器改音量）。
+   *
+   * 设备通过 `0x0022 NOTIFY` 推送，主进程解出来后立刻转发。
+   * 返回取消订阅函数。
+   */
+  onVolumeChanged: (callback: (id: string, volume: number) => void) => () => void;
 }

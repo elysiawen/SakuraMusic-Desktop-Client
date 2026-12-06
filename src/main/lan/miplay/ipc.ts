@@ -5,7 +5,7 @@
  * 开关由主进程配置 `miplayEnabled` 驱动——关掉时所有通道返回空值/直接拒绝。
  */
 
-import { ipcMain } from 'electron';
+import { BrowserWindow, ipcMain } from 'electron';
 import { MiPlayManager, type MiPlayRendererInfo, type MiPlayRuntimeStatus } from './manager.js';
 import { createIpcGate } from '../ipcGate';
 
@@ -26,6 +26,26 @@ export function setMiPlayEnabled(next: boolean): void {
 
 export function registerMiPlayIpc(initialEnabled = true): void {
   enabled = initialEnabled;
+
+  /*
+   * 设备侧改音量 → 主动推给所有窗口。
+   *
+   * 这是「设备上调了音量，客户端不实时」的根治点。
+   *
+   * 链路：设备发 `0x0022 NOTIFY`（`06 'volume' 07 u32be`）
+   *   → ControlSession 常驻读取泵解出
+   *   → handleNotify → onVolumeChanged
+   *   → session → manager.onDeviceVolumeChanged
+   *   → 这里 → webContents.send('miplay:volume-changed')
+   *   → 渲染进程立刻更新，不等 1.5 秒轮询
+   *
+   * 用广播而不是只发给某一个窗口：歌词窗/任务栏预览窗也可能要显示音量。
+   */
+  manager.onDeviceVolumeChanged = (id: string, volume: number): void => {
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed()) win.webContents.send('miplay:volume-changed', id, volume);
+    }
+  };
 
   handle('miplay:discover', async (timeoutMs?: unknown): Promise<MiPlayRendererInfo[]> => {
     const timeout = typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) ? timeoutMs : 5000;

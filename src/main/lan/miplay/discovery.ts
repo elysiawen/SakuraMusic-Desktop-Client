@@ -109,7 +109,16 @@ export async function scanMiPlayServices(timeoutMs = 2500): Promise<MiPlayScanRe
     byHost.set(host, {
       instance: host,
       name: host, // 没有 mDNS TXT 就只能显示 IP
-      model: 'MiPlay',
+      /*
+       * 空串 = **不知道型号**，不要填 'MiPlay'。
+       *
+       * 'MiPlay' 是**协议名**，不是硬件型号。填在这里会让卡片副标题
+       * 显示成「MiPlay · 192.168.50.146」，用户看不出是什么设备。
+       *
+       * 真正的型号要投送后发 `GET_DEVICE_INFO(0x001e)` 才知道
+       * （`model` 字段，电视实测回 "Android TV"）。
+       */
+      model: '',
       host,
       srvPort: CONTROL_PORT,
       serviceType: 'mi-connect',

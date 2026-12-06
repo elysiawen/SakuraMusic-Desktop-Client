@@ -65,8 +65,16 @@ const adapter = computed<LanCardAdapter>(() => {
         }
       : null,
     castingTrack: miplay.castingTrack,
-    // MiPlay 主进程目前没把音量暴露到 status 里；null = 没读到
-    volume: null,
+    /*
+     * 音量从 status 里读，单位换算到 0..100（`LanDeviceControls` 用整数百分比）。
+     *
+     * 之前这里硬编码 `null`，注释说「主进程没把音量暴露到 status 里」——
+     * 那是旧状态，现在主进程握手后会 `GET_VOLUME(0x000e)` 读一次，
+     * 之后每次 `setVolume` 都会把新值写回，`status.volume` 一直有值。
+     *
+     * `undefined`（还没读到）和 `0`（真的静音）必须分开，所以用 `??` 而不是 `||`。
+     */
+    volume: st?.volume === undefined ? null : Math.round(st.volume),
     muted: false,
     casting: miplay.activeId === id,
     // 推流模式下没有直连/代理的概念
@@ -82,12 +90,74 @@ const adapter = computed<LanCardAdapter>(() => {
     release: () => miplay.release(id),
   };
 });
+
+/*
+ * 卡片标题和副标题。
+ *
+ * 名字有两个来源，优先级不同：
+ *   1. `renderer.miName` —— 发现阶段就查到的米家名字（「客厅电视」），
+ *      不投送也能显示。这是用户最认得的。
+ *   2. `status.deviceInfo.miName` —— 投送后又查了一次，可能有更新。
+ *   3. `renderer.name` —— mDNS 名字（`SoundFlow-Pad`），协议层标识。
+ *   4. 型号 / IP 兜底。
+ *
+ * 之前只看 `status.deviceInfo`，所以**投送前显示 IP**——那正是用户截图上
+ * `192.168.50.146` 的原因。
+ *
+ * 用 computed 而不是直接算，是因为 `miplay.statuses[id]` 会随轮询更新，
+ * 设备信息读回来之后标题要自动刷新。
+ */
+const displayName = computed(() => {
+  const st = miplay.statuses[props.renderer.id];
+  const info = st?.deviceInfo;
+  const r = props.renderer;
+  // 端口扫描兜底的名字就是 IP，没意义，别当名字用
+  const isIpLike = /^\d{1,3}(\.\d{1,3}){3}$/.test(r.name);
+  const model = (info?.model || r.model || '').trim();
+  return (
+    info?.miName ||          // 投送后查到的（最新）
+    r.miName ||              // 发现阶段查到的
+    (isIpLike ? undefined : r.name) ||  // mDNS 名字，仅当不是 IP
+    model ||
+    r.name                   // IP 兜底
+  );
+});
+
+const displayMeta = computed(() => {
+  const st = miplay.statuses[props.renderer.id];
+  const info = st?.deviceInfo;
+  const r = props.renderer;
+  const name = displayName.value;
+  const parts: string[] = [];
+  /*
+   * 型号。两个坑：
+   *
+   * 1. `model` 可能是空串——端口扫描/手动添加的设备不知道型号，
+   *    主进程填的是 `''` 而不是 `'MiPlay'`（那是协议名，不是型号）。
+   *
+   * 2. mDNS 兜底的型号是**主机名前缀**（`LX06` / `L17A-1915`），
+   *    那是小米内部的机型代码，对用户毫无意义，显示出来只是噪音。
+   *    只有 `GET_DEVICE_INFO` 报的型号（如 "Android TV"）才是人话。
+   *    所以优先用 `info.model`，它没有就不显示，不拿主机名前缀凑数。
+   */
+  const model = (info?.model || '').trim();
+  if (model && model !== name) parts.push(model);
+  /*
+   * 房间名优先，没有就退到地址。
+   *
+   * 这里**不能**写成 `else if (!info) parts.push(host)`——
+   * 那样只要读到设备信息（哪怕只有一个 miName、没有 roomName），
+   * 副标题就只剩型号，地址彻底丢了。排查问题时反而更麻烦。
+   */
+  parts.push(info?.roomName || r.roomName || r.host);
+  return parts.join(' · ');
+});
 </script>
 
 <template>
   <LanDeviceControls
-    :name="renderer.name"
-    :meta="`${renderer.model} · ${renderer.host}`"
+    :name="displayName"
+    :meta="displayMeta"
     icon="cast"
     :adapter="adapter"
     stall-hint="主进程推流已停止。如果这台设备之前能正常投送，重新扫描后再试一次。"

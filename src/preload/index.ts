@@ -156,6 +156,22 @@ const api: DesktopApi = {
     sourceEnded: (id: string): void => {
       ipcRenderer.send('miplay:source-ended', id);
     },
+    /**
+     * 订阅设备侧音量变化。
+     *
+     * 用户在设备上用遥控器/旋钮改音量时，设备推 `0x0022 NOTIFY`，
+     * 主进程解出来后立刻发这个事件——客户端数字即时跟着动，
+     * 不用等 1.5 秒轮询。
+     *
+     * 返回取消订阅函数。
+     */
+    onVolumeChanged: (
+      callback: (id: string, volume: number) => void,
+    ): (() => void) => {
+      const listener = (_e: unknown, id: string, volume: number): void => callback(id, volume);
+      ipcRenderer.on('miplay:volume-changed', listener);
+      return () => ipcRenderer.removeListener('miplay:volume-changed', listener);
+    },
   },
 
   lyric: {

@@ -118,12 +118,40 @@ export class RtspSource {
     return encodeRtsp('RTSP/1.0 200 OK', headers, Buffer.alloc(0));
   }
 
-  /** GET_PARAMETER — 要求音箱报告音频编码能力。 */
+  /**
+   * GET_PARAMETER — 要求对端报告音频编码能力。
+   *
+   * 查询体必须**同时**包含 v1 和 v2 两个字段。
+   *
+   * 这是设备兼容的关键：音箱/电视走 `wfd_audio_codecs`（v1），
+   * 手机/平板（audio-display 类，版本串形如 `2.1.5071614`）只认
+   * `wfd_audio_codecs_v2`，应答里只有 `wfd_audio_codecs_v2: 15 3 3`，
+   * 没有 v1 那一行。
+   *
+   * sound-share 的注释说得很明确（`wfd_rtsp_server.cpp:60-61`）：
+   * 必须同时查 v1+v2，否则官方接收端不会走独立的 MultiPort 通道，
+   * 而是回退到单连接 interleaved。
+   *
+   * 之前这里只查 v1，平板就只回 v2 的能力体，我们却按 v1 去匹配，
+   * 于是判定「没声明 AAC」直接失败。
+   */
   m3GetCapabilities(): Buffer {
     const body = Buffer.from(
-      'wfd_video_formats\r\nwfd_audio_codecs\r\nwfd_client_rtp_ports\r\nwfd_tcp_enable\r\n' +
-        'wfd_tcp_multi_session_enable\r\nwfd_image_enable\r\nwfd_dynamic_video_enable\r\n' +
-        'wfd_standby_resume_capability\r\nwfd_video_bitrate\r\nwfd_current_video_info\r\n',
+      'wfd_content_SP_protection\r\n' +
+        'wfd_video_formats\r\n' +
+        'wfd_audio_codecs\r\n' +
+        'wfd_audio_codecs_v2\r\n' +
+        'wfd_client_rtp_ports\r\n' +
+        'wfd_tcp_enable\r\n' +
+        'wfd_tcp_multi_session_enable\r\n' +
+        'wfd_image_enable\r\n' +
+        'wfd_image_enable_v2\r\n' +
+        'wfd_dynamic_video_enable\r\n' +
+        'wfd_standby_resume_capability\r\n' +
+        'wfd_video_bitrate\r\n' +
+        'wfd_current_video_info\r\n' +
+        'wfd_support_secure_win\r\n' +
+        'wfd_mirror_control_enable\r\n',
       'ascii',
     );
     return encodeRtsp(
@@ -139,14 +167,35 @@ export class RtspSource {
     );
   }
 
-  /** SET_PARAMETER — 告诉音箱用 AAC + TCP interleaved。 */
-  m4SetParams(): Buffer {
-    const body = Buffer.from(
-      `wfd_audio_codecs: AAC 00000001 00\r\n` +
-        `wfd_client_rtp_ports: RTP/AVP/TCP;interleaved mode=play\r\n` +
-        `wfd_presentation_URL: rtsp://${this.cfg.localIp}/wfd1.0/streamid=0 none\r\n`,
-      'ascii',
-    );
+  /**
+   * SET_PARAMETER — 告诉对端用 AAC + TCP interleaved。
+   *
+   * 按对端在 M3 里声明的能力选 body：
+   *
+   *   - 只声明 v1（音箱/电视）→ 只发 `wfd_audio_codecs`
+   *   - 声明了 v2（手机/平板）→ 额外发 `wfd_type_encryp` + `wfd_audio_codecs_v2`
+   *   - 一条都没声明 → 按 v2 兜底（sound-share 的 `has_v2 || !has_v1` 策略）
+   *
+   * `wfd_type_encryp: 0 1 1 0 0` 首字段 `0` = 音频明文，
+   * 和我们实际推流方式一致（参考实现也不加密媒体）。
+   */
+  m4SetParams(caps?: { hasV1: boolean; hasV2: boolean }): Buffer {
+    const hasV1 = caps?.hasV1 ?? true;
+    const hasV2 = caps?.hasV2 ?? false;
+    const useV2 = hasV2 || !hasV1;
+
+    let bodyText = '';
+    if (useV2) {
+      bodyText += `wfd_type_encryp: 0 1 1 0 0\r\n`;
+      bodyText += `wfd_audio_codecs_v2: 1 1\r\n`;
+    }
+    if (hasV1) {
+      bodyText += `wfd_audio_codecs: AAC 00000001 00\r\n`;
+    }
+    bodyText += `wfd_client_rtp_ports: RTP/AVP/TCP;interleaved mode=play\r\n`;
+    bodyText += `wfd_presentation_URL: rtsp://${this.cfg.localIp}/wfd1.0/streamid=0 none\r\n`;
+
+    const body = Buffer.from(bodyText, 'ascii');
     return encodeRtsp(
       'SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0',
       [

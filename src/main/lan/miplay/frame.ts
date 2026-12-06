@@ -132,15 +132,31 @@ export function decodeVolumeAck(payload: Buffer): number | undefined {
   return Math.min(v, 255);
 }
 
-/** NOTIFY 载荷：`len | label | type(0x03) | u8 value`，例 `state=2`、`first-audiopcm=1`。 */
+/**
+ * NOTIFY 载荷：`len:u8 | label | type:u8 | value`。
+ *
+ * 支持的 type：
+ *   - `0x03` = 1 字节整数，例 `state=2`、`first-audiopcm=1`
+ *   - `0x07` = u32be，例 `volume=55` → `06 'volume' 07 00 00 00 37`
+ *
+ * `0x07` 是音量通知的格式，来自 sound-share 的实测断言
+ * （`protocol.rs` 的 `volume_notification_matches_reference_receiver_wire_format`：
+ * `volume_notification(55) == 06766f6c756d650700000037`）。
+ *
+ * 原来只认 `0x03`，音量通知 `0x07` 会被解成 `value: undefined`。
+ */
 export function decodeNotify(payload: Buffer): { label: string; value: number | undefined } | undefined {
   if (payload.length === 0) return undefined;
   const labelLen = payload[0];
   if (labelLen === 0 || payload.length < labelLen + 1) return undefined;
   const label = payload.subarray(1, 1 + labelLen).toString('utf8');
+  const typeIdx = 1 + labelLen;
+  const type = payload[typeIdx];
   let value: number | undefined;
-  if (payload[1 + labelLen] === 0x03 && payload.length > 1 + labelLen + 1) {
-    value = payload[2 + labelLen];
+  if (type === 0x03 && payload.length > typeIdx + 1) {
+    value = payload[typeIdx + 1];
+  } else if (type === 0x07 && payload.length >= typeIdx + 5) {
+    value = payload.readUInt32BE(typeIdx + 1);
   }
   return { label, value };
 }
