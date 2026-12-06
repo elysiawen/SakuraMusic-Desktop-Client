@@ -14,7 +14,7 @@
 
 import { scanMiPlayServices, CONTROL_PORT } from './discovery.js';
 import { MiPlaySession, type MiPlaySessionStatus } from './session.js';
-import { ControlSession } from './control.js';
+import { ControlSession, DEFAULT_IDENTITY } from './control.js';
 import { localIPv4Addresses } from '../localNet';
 import type { MiPlayMediaInfo } from '../../../shared/ipc.js';
 
@@ -78,6 +78,19 @@ export class MiPlayManager {
    * @param reason 给用户看的原因（「设备已断开」/「连接被重置」）
    */
   onSessionEnded?: (id: string, reason: string) => void;
+
+  /**
+   * 取当前设备名（`设置 → 设备名` 那一栏）。
+   *
+   * 电视/音箱的投送卡片上显示的就是这个名字。之前写死成
+   * `'Sakura Desktop'`，用户在设置里改了名字对局域网投送不起作用，
+   * 两个名字是两套东西。
+   *
+   * 用回调而不是构造时传值：`MiPlayManager` 是模块级单例，
+   * 构造发生在配置加载之前，而且用户随时可能在设置里改名。
+   * 每次建会话时现取，才能拿到最新值。
+   */
+  deviceName?: () => string;
 
   /** 一轮扫描（给「点一下」用）。 */
   async discover(timeoutMs = 2500): Promise<MiPlayRendererInfo[]> {
@@ -243,6 +256,19 @@ export class MiPlayManager {
     const session = new MiPlaySession(info.host, {
       audioSrc,
       audioHeaders,
+      /*
+       * 源端身份：把设置里的设备名带上。
+       *
+       * `sourceName` 会出现在两处——握手后的
+       * `SET_LOCAL_DEVICE_INFO(0x0058)`，以及 `SET_MEDIA_INFO` 的
+       * `mSourceName`。电视的投送卡片显示的就是它。
+       *
+       * 取不到（或为空）就退回默认值，不要让投送因为一个名字失败。
+       */
+      identity: {
+        ...DEFAULT_IDENTITY,
+        sourceName: this.deviceName?.()?.trim() || DEFAULT_IDENTITY.sourceName,
+      },
       /*
        * 设备侧改音量 → 立刻推给渲染进程。
        *

@@ -8,6 +8,7 @@
 import { BrowserWindow, ipcMain } from 'electron';
 import { MiPlayManager, type MiPlayRendererInfo, type MiPlayRuntimeStatus } from './manager.js';
 import { createIpcGate } from '../ipcGate';
+import { getConfig } from '../../config/store.js';
 
 const manager = new MiPlayManager();
 
@@ -26,6 +27,23 @@ export function setMiPlayEnabled(next: boolean): void {
 
 export function registerMiPlayIpc(initialEnabled = true): void {
   enabled = initialEnabled;
+
+  /*
+   * 投送时显示的名字用 `设置 → 设备名` 里那个。
+   *
+   * 每次建会话现取 `getConfig()`，不是启动时缓存一份：
+   * 用户改完名字立刻生效，不用重启。
+   *
+   * 取不到就让 manager 退回 `DEFAULT_IDENTITY`，投送不会因为
+   * 一个名字失败。
+   */
+  manager.deviceName = (): string => {
+    try {
+      return getConfig().deviceName ?? '';
+    } catch {
+      return '';
+    }
+  };
 
   /*
    * 设备侧改音量 → 主动推给所有窗口。

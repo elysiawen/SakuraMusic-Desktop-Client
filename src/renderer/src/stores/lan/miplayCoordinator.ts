@@ -35,11 +35,32 @@ export const useMiPlayCoordinator = defineStore('miplay-coordinator', () => {
    * 歌词：`player.lyric.lrc` 本身就是标准 LRC 文本，直接 base64 就行。
    */
   async function buildMediaInfo(track: UnifiedTrack): Promise<MiPlayMediaInfo> {
+    /*
+     * 时长优先取**音频元素实测值**，元数据只是兜底。
+     *
+     * 参考实现 `web_cast.py` 的 `mDuration` 来自
+     * `miplay_meta.read_metadata()` 里的 `mf.info.length` / ffprobe，
+     * 也就是**音频文件本身的真实时长**，不是平台标称值。
+     *
+     * 平台元数据经常和实际文件差几百毫秒到几秒（尤其是本地导入的
+     * FLAC/APE，平台那边根本没有准确值，只能拿个近似数）。电视用
+     * `mDuration` 算歌词的总跨度，时长偏了歌词就整体错位——偏小会
+     * 越走越慢，偏大越走越快。
+     *
+     * `player.duration` 是 `<audio>` 元素解析出来的真实时长
+     * （`player.ts:594/598`），比元数据可靠得多。
+     */
+    const realSeconds = player.duration;
+    const durationMs =
+      Number.isFinite(realSeconds) && realSeconds > 0
+        ? Math.round(realSeconds * 1000)
+        : (track.durationMs ?? 0);
+
     const info: MiPlayMediaInfo = {
       title: track.title ?? '',
       artist: track.artists?.map((a) => a.name).filter(Boolean).join(' / ') ?? '',
       album: track.album?.name ?? '',
-      durationMs: track.durationMs ?? 0,
+      durationMs,
     };
 
     const coverUrl = track.album?.cover;
@@ -92,7 +113,7 @@ export const useMiPlayCoordinator = defineStore('miplay-coordinator', () => {
       return undefined;
     }
 
-    const doc = ensureLrcHeader(raw, track);
+    const doc = ensureLrcHeader(canonicalizeLrc(raw), track);
     try {
       // 渲染进程没有 Buffer，手工转 base64（和封面同一套做法）
       const bytes = new TextEncoder().encode(doc);
@@ -108,6 +129,110 @@ export const useMiPlayCoordinator = defineStore('miplay-coordinator', () => {
       console.warn('[MiPlay] 歌词编码失败:', e);
       return undefined;
     }
+  }
+
+  /**
+   * 把上游歌词规范化成参考实现那样的标准 LRC。
+   *
+   * 对齐 Python `miplay_lyrics.py` 的 `parse_lrc()` + `lrc_from_lines()`：
+   *
+   * 1. **展开多时间戳**。`[00:10.00][01:20.00]副歌` 在 LRC 里是
+   *    「同一句在两个时间点各唱一次」。电视如果按顺序扫描、只认第一个
+   *    标签，后面的重复段就永远不显示；反过来如果它逐个标签走，
+   *    又会被后面的乱序时间戳带偏。展开成两行最稳妥。
+   *
+   * 2. **按时间排序**。上游绝大多数是排好序的，但多时间戳展开之后
+   *    必然乱序（`[00:10][01:20]` 展开出的 1:20 那条会排在
+   *    后面的 0:30 之前）。不排序，电视的歌词指针会来回跳。
+   *
+   * 3. **统一成 `[mm:ss.xx]`**。上游有 `[mm:ss]`、`[mm:ss.x]`、
+   *    `[mm:ss.xxx]` 几种写法，参考实现一律输出两位小数。
+   *    格式不统一时，电视的解析器可能整行忽略——那一段就永远不显示。
+   *
+   * 4. **应用 `[offset:]`**。参考实现把 offset 加到每个时间戳上，
+   *    然后把头部改写成 `[offset:0]`。不这么做的话，电视会自己再
+   *    应用一次 offset，整体偏移翻倍。
+   *
+   * 无时间标签的行（纯文本）原样保留在末尾，参考实现也是这么处理的。
+   */
+  function canonicalizeLrc(text: string): string {
+    const TIME = /\[(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?\]/g;
+    /** 元信息行（`[ti:]` / `[ar:]` / `[offset:]` 等），原样留在头部。 */
+    const metaLines: string[] = [];
+    /** 展开后的定时行。 */
+    const timed: Array<{ t: number; body: string }> = [];
+    /** 没有时间标签的纯文本行。 */
+    const untimed: string[] = [];
+    /** `[offset:]` 的值（毫秒）。 */
+    let offsetMs = 0;
+
+    for (const rawLine of text.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line) continue;
+
+      const tags = [...line.matchAll(TIME)];
+      if (tags.length === 0) {
+        /*
+         * 没有时间标签。可能是 `[ti:xxx]` 这类元信息，也可能是纯文本。
+         *
+         * 判据：以 `[` 开头且 `]` 里含 `:`，但不是时间标签。
+         */
+        const meta = /^\[([a-zA-Z]+):(.*)\]$/.exec(line);
+        if (meta) {
+          const key = (meta[1] ?? '').toLowerCase();
+          if (key === 'offset') {
+            const n = Number((meta[2] ?? '').trim());
+            offsetMs = Number.isFinite(n) ? n : 0;
+            // offset 由我们自己应用到时间戳上，头部稍后重写成 0。
+            continue;
+          }
+          metaLines.push(line);
+          continue;
+        }
+        untimed.push(line);
+        continue;
+      }
+
+      // 同一行可能带多个时间戳：每个都要展开成独立一行。
+      const body = line.replace(TIME, '').trim();
+      for (const tag of tags) {
+        const minutes = Number(tag[1]);
+        const seconds = Number(tag[2]);
+        const fraction = tag[3] ? Number(tag[3].padEnd(3, '0')) / 1000 : 0;
+        const t = minutes * 60 + seconds + fraction;
+        if (Number.isFinite(t)) timed.push({ t, body });
+      }
+    }
+
+    if (timed.length === 0) return text; // 解析不出任何定时行，原样返回
+
+    // 应用 offset（LRC 约定：正值表示歌词整体提前，所以是加）
+    if (offsetMs !== 0) {
+      const delta = offsetMs / 1000;
+      for (const item of timed) item.t = Math.max(0, item.t + delta);
+    }
+
+    timed.sort((a, b) => a.t - b.t);
+
+    const out: string[] = [...metaLines];
+    /*
+     * 头部补 `[offset:0]`。
+     *
+     * 已经应用过了，这里必须写 0——写原值的话电视会再应用一次。
+     * 参考实现 `lrc_from_lines()` 有个小问题正是这个（它把
+     * `meta.get("offset")` 原样写回），我们不复刻。
+     */
+    if (!/^\[offset:/im.test(out.join('\n'))) out.push('[offset:0]');
+
+    for (const item of timed) {
+      const mm = Math.floor(item.t / 60);
+      const ss = item.t - mm * 60;
+      // 和参考实现同款：`[%02d:%05.2f]` → 秒补零、两位小数
+      out.push(`[${String(mm).padStart(2, '0')}:${ss.toFixed(2).padStart(5, '0')}]${item.body}`);
+    }
+    out.push(...untimed);
+
+    return out.join('\n');
   }
 
   /**
