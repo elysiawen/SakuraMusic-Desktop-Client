@@ -36,7 +36,14 @@ const adapter = computed<LanCardAdapter>(() => {
     castingTrack: dlna.castingTrack,
     volume: dlna.volumes[id]?.volume ?? null,
     muted: dlna.volumes[id]?.mute === true,
-    casting: dlna.castingIds.has(id),
+    /*
+     * 「投送中」读 `pendingIds`，不是 `castingIds`。
+     *
+     * `castingIds` 是 `castTrack` 的并发锁（它一看到 id 在里面就判定
+     * 「这台已经在投」直接返回 false），拿它当界面状态会让投放被自己
+     * 挡掉。`pendingIds` 只覆盖「点了投放、还在连」的那段时间。
+     */
+    casting: dlna.pendingIds.has(id),
     lastRoute: dlna.lastRoute,
     stateCover: null,
     /*

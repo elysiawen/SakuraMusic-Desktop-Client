@@ -3,7 +3,7 @@
  *
  * ## 要解决的问题
  *
- * 一台小米电视同时支持 MiPlay、DLNA、Cast。用户用 MiPlay 投送它的时候，
+ * 一台小米电视同时支持 MiPlay、DLNA。用户用 MiPlay 投送它的时候，
  * DLNA 那边**不知道**它正被占用，音量轮询照样每秒问一次。后果不是
  * 「多一次无效请求」这么轻：
  *
@@ -38,7 +38,7 @@
  * ## 为什么按 host 而不是设备 id
  *
  * 三个协议的设备 id 语义完全不同：MiPlay 用 host，DLNA 用 UDN 拼的 key，
- * Cast 用 TXT 里的 id。host（IP）是它们唯一共有的标识。
+ * DLNA 用 UDN。host（IP）是它们唯一共有的标识。
  */
 
 /** 一个协议当前的占用：正在投送哪些 host。 */
@@ -50,7 +50,7 @@ const busy = new Map<string, Set<string>>();
  * 每个协议在自己的 store 里 watch 投送列表，变化时调这个。
  * 传空数组就是「我不占任何设备了」。
  *
- * @param protocol 协议标识，和 registry 里的 `key` 一致（`miplay` / `dlna` / `cast`）
+ * @param protocol 协议标识，和 registry 里的 `key` 一致（`miplay` / `dlna`）
  * @param hosts    正在投送的设备 IP
  */
 export function setBusy(protocol: string, hosts: readonly string[]): void {
@@ -98,7 +98,7 @@ export function clearBusy(protocol?: string): void {
  * 从任意设备描述里取出 host。
  *
  * 三个协议的字段名不一样，这里都认：
- *   MiPlay / Cast → `host`
+ *   MiPlay → `host`
  *   DLNA          → `address`
  *   DLNA（手动添加）→ `location`（`http://192.168.50.218:49152/desc.xml`）
  */
@@ -131,7 +131,6 @@ export function deviceHost(device: {
 const PROTOCOL_LABELS: Record<string, string> = {
   miplay: '小米妙播',
   dlna: 'DLNA',
-  cast: 'Cast',
 };
 
 /** 把协议 key 翻成人话。没登记的原样返回。 */
@@ -181,7 +180,7 @@ export function setTakeoverAsker(fn: Ask | null): () => void {
 /**
  * 投送前的接管检查：这台设备是不是被别的协议占着？
  *
- * @param protocol   发起方协议 key（`miplay` / `dlna` / `cast`）
+ * @param protocol   发起方协议 key（`miplay` / `dlna`）
  * @param host       目标设备的 host
  * @param deviceName 目标设备名，用于文案
  * @returns `true` = 可以继续投送；`false` = 用户取消，调用方应直接返回
@@ -243,7 +242,7 @@ export async function confirmTakeover(
  * 各协议 store 自己注册一个「按 host 退出」的实现。
  *
  * 为什么按 host 而不是设备 id：三个协议的 id 语义完全不同
- * （MiPlay 用 host、DLNA 用 UDN、Cast 用 TXT id），host 是唯一共有的。
+ * （MiPlay 用 host、DLNA 用 UDN），host 是唯一共有的。
  *
  * 为什么让各协议自己注册：`occupancy` 不能 import 它们（会成环），
  * 而「怎么退出一台设备」本来就是各协议自己的知识。

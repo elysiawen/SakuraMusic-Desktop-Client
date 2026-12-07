@@ -184,8 +184,20 @@ export const useDlnaStore = defineStore('dlna', () => {
    */
   const castingIds = ref(new Set<string>());
 
+  /**
+   * 正在「投送中」的设备 id —— 用户点了投放、还在连的那段时间。
+   *
+   * **和 `castingIds` 必须分开，不能合并。** 那个是 `castTrack` 的并发锁：
+   * 它一看到 id 在里面就判定「这台已经在投」，直接返回 false。如果在
+   * `castCurrent` 入口就往里加，`castTrack` 会被自己挡掉，投放必然失败。
+   *
+   * 这里只服务于界面：按钮立刻变「投送中」并禁用，防止用户以为没反应
+   * 反复点（每点一次就多发一轮 `SetAVTransportURI`）。
+   */
+  const pendingIds = ref(new Set<string>());
+
   /** 有没有任何一台正在投送中（界面按钮的禁用状态用）。 */
-  const casting = computed(() => castingIds.value.size > 0);
+  const casting = computed(() => castingIds.value.size > 0 || pendingIds.value.size > 0);
   /** 正在投送到的设备上，上一次投送是否走了代理（FLAC 的已知问题）。 */
   const lastRoute = ref<'direct' | 'proxy' | null>(null);
 
@@ -325,52 +337,84 @@ export const useDlnaStore = defineStore('dlna', () => {
     if (ids.length === 0) return false;
 
     /*
-     * 先问一句：这些设备里有没有正被别的协议占着的？
+     * **入口就置「投送中」，别等 `castTrack`。**
      *
-     * 一台小米电视同时支持三个协议，用户可能在妙播上放着，又想用
-     * DLNA 推。直接抢会让老会话断得莫名其妙，所以问清楚再动手。
-     */
-    if (!(await confirmTakeovers('dlna', ids))) return false;
-
-    /*
-     * 重新投这些设备时清掉「断开」标记。
+     * 从点击到设备真的连上要好几步：可能弹「接管确认」、冷启动要先解析
+     * 音频地址、还要等设备的 SOAP 往返。这期间界面如果什么都不显示，
+     * 用户会以为没反应，反复点投放——每点一次就多发一轮
+     * `SetAVTransportURI`，设备端反而更容易乱。
      *
-     * 标记是给播放器看的「别切歌，退出投放」信号。不清的话，
-     * 用户重连成功之后 `lost` 仍然是 true，播放器会立刻又退出。
+     * `castTrack` 内部也会往 `castingIds` 里加，但那是后面的事；
+     * 这里先占上 `pendingIds`，按钮立刻变成「投送中」并禁用。
+     *
+     * **不能往 `castingIds` 里加**：那是 `castTrack` 的并发锁，
+     * 它看到 id 在里面就判定「这台已经在投」直接返回 false，
+     * 投放会被自己挡掉。
+     *
+     * `finally` 里统一清：中途任何一步失败（用户取消、设备拒绝）都要
+     * 把按钮恢复，否则会永远停在「投送中」。
      */
-    if (ids.some((id) => lostIds.value.has(id))) {
-      const next = new Set(lostIds.value);
-      for (const id of ids) next.delete(id);
-      lostIds.value = next;
-    }
-
-    /*
-     * 走 attachRemote 而不是直接 castTrack：这样设备会**接管**本机播放器，
-     * 之后控制条的播放/暂停/进度/切歌都会转给它，而不是各放各的。
-     */
-    const attached = await player.attachRemote(outputFor(ids));
-    if (!attached) {
+    for (const id of ids) pendingIds.value.add(id);
+    try {
       /*
-       * **把刚投出去的设备停掉。**
+       * 先问一句：这些设备里有没有正被别的协议占着的？
        *
-       * `attachRemote` 内部已经逐台 `playTrack` → `castTrack` 发了
-       * `SetAVTransportURI` + `Play`（设备真的开始放了）。直接返回的话
-       * `activeIds` 没设、卡片显示「未投放」，设备却还在响——用户看到的
-       * 和实际状态不一致，而且再点一次投放会重复下发一遍。
+       * 一台小米电视同时支持三个协议，用户可能在妙播上放着，又想用
+       * DLNA 推。直接抢会让老会话断得莫名其妙，所以问清楚再动手。
        */
-      await Promise.all(
-        ids.map(async (item) => {
-          try {
-            await api().stop(item);
-          } catch { /* 设备可能本来就没起来 */ }
-          book.forget(item);
-          lastPosition.delete(item);
-          delete nowPlaying.value[item];
-        }),
-      );
-      return false;
+      if (!(await confirmTakeovers('dlna', ids))) return false;
+
+      /*
+       * 重新投这些设备时清掉「断开」标记。
+       *
+       * 标记是给播放器看的「别切歌，退出投放」信号。不清的话，
+       * 用户重连成功之后 `lost` 仍然是 true，播放器会立刻又退出。
+       */
+      if (ids.some((id) => lostIds.value.has(id))) {
+        const next = new Set(lostIds.value);
+        for (const id of ids) next.delete(id);
+        lostIds.value = next;
+      }
+
+      /*
+       * 走 attachRemote 而不是直接 castTrack：这样设备会**接管**本机播放器，
+       * 之后控制条的播放/暂停/进度/切歌都会转给它，而不是各放各的。
+       */
+      const attached = await player.attachRemote(outputFor(ids));
+      if (!attached) {
+        /*
+         * **把刚投出去的设备停掉。**
+         *
+         * `attachRemote` 内部已经逐台 `playTrack` → `castTrack` 发了
+         * `SetAVTransportURI` + `Play`（设备真的开始放了）。直接返回的话
+         * `activeIds` 没设、卡片显示「未投放」，设备却还在响——用户看到的
+         * 和实际状态不一致，而且再点一次投放会重复下发一遍。
+         */
+        await Promise.all(
+          ids.map(async (item) => {
+            try {
+              await api().stop(item);
+            } catch { /* 设备可能本来就没起来 */ }
+            book.forget(item);
+            lastPosition.delete(item);
+            delete nowPlaying.value[item];
+          }),
+        );
+        return false;
+      }
+      return true;
+    } finally {
+      /*
+       * 无论成败都清「投送中」。
+       *
+       * 不清的话，用户取消接管、设备拒绝、网络超时这些路径会把按钮
+       * 永远停在「投送中」并禁用——比原来「没反应」更糟。
+       *
+       * 成功后 `castTrack` 已经把 id 放进 `activeIds`，卡片走的是
+       * 「投放中」那套渲染，不再看 `pendingIds`，所以这里清掉不会闪。
+       */
+      for (const id of ids) pendingIds.value.delete(id);
     }
-    return true;
   }
 
   /**
@@ -912,8 +956,22 @@ export const useDlnaStore = defineStore('dlna', () => {
               },
               seek: (seconds) => api().seek(rendererId, formatHms(seconds)),
             },
-            // 设备被摘掉（掉线 / 用户退出）就别再纠缠它。
-            { cancelled: () => !activeIds.value.includes(rendererId) },
+            /*
+             * 取消条件。
+             *
+             * 只认「这台设备真的被摘掉了」，不能只看 `activeIds`——
+             * 从妙播切过来时，`miplay.release()` 会先清自己的 `activeIds`，
+             * 而 DLNA 的 `activeIds` 在 `castTrack` 里才刚加进去，
+             * 这个时序窗口里如果 `castTrack` 还没写回，判断会误报
+             * 「已摘掉」，`resumeAt` 第一轮就放弃定位 → 从头播。
+             *
+             * 加 `player.remote` 一起看：只要这台还在接管里就不算取消。
+             */
+            {
+              cancelled: () =>
+                !activeIds.value.includes(rendererId) &&
+                !(player.remote?.targets.includes(rendererId) ?? false),
+            },
           );
           if (!result.ok) {
             /*
@@ -931,9 +989,35 @@ export const useDlnaStore = defineStore('dlna', () => {
       },
 
       async pause(): Promise<void> {
+        /*
+         * **先看设备当前是什么状态，别盲发 `Pause`。**
+         *
+         * AVTransport 只在 `PLAYING` / `PAUSED_PLAYBACK` / `TRANSITIONING`
+         * 这些状态上允许 `Pause`。冷启动直接投送时，设备刚收下 URI、
+         * 还在起播过程中，很可能已经走到 `STOPPED`（或者某些机型在
+         * `TRANSITIONING` 上也不接受），这时发 `Pause` 会回 501：
+         *
+         *   UPnP 错误 501（Transition to PAUSE not allowed;
+         *   allowed=Play,Pause,Stop,Seek,Next,Previous）
+         *
+         * 用户看到的是一串红色报错，而他要的「暂停」这个结果其实早就
+         * 成立了——设备本来就没在放。
+         *
+         * 所以先读一次状态：已经停了就什么都不做，直接算成功。
+         */
+        const state = nowPlaying.value[rendererId]?.state;
+        if (state === 'STOPPED' || state === 'NO_MEDIA_PRESENT') return;
+
         try {
           await api().pause(rendererId);
         } catch (cause) {
+          /*
+           * 竞态兜底：读状态到发 Pause 之间设备可能刚好停了，
+           * 那也会回 501。这种情况下错误对用户没有意义——他要的
+           * 结果（不在放）已经达成，不该弹提示。
+           */
+          const message = cause instanceof Error ? cause.message : String(cause);
+          if (message.includes('501')) return;
           toast.error(describe(cause));
         }
       },
@@ -1264,6 +1348,13 @@ export const useDlnaStore = defineStore('dlna', () => {
     activeState,
     castingTrack,
     castingIds,
+    /**
+     * 正在投送中的设备 id（点了投放、还在连）。
+     *
+     * 卡片用它显示「投送中」并禁用按钮。和 `castingIds` 分开：
+     * 那个是 `castTrack` 的并发锁，混用会让投放被自己挡掉。
+     */
+    pendingIds,
     casting,
     isCasting,
     lastRoute,

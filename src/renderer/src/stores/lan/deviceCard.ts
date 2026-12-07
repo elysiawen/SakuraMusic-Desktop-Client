@@ -52,7 +52,15 @@ export interface LanCardAdapter {
   /** 音量 0–100；null = 没读到（不能当成 0）。 */
   volume: number | null;
   muted: boolean;
-  /** 正在投送（请求还没回来）。 */
+  /**
+   * 这台设备正在投送中（请求还没回来）。
+   *
+   * 和 `isActive` 不是一回事：`isActive` 是「会话已建立、正在放」，
+   * 这个只覆盖「点了投放、还在连」的那几秒。界面靠它把按钮切成
+   * 「投送中」并禁用，防止用户以为没反应反复点。
+   *
+   * 按设备判断而不是全局：多设备投放时点了 A 不该让 B 的按钮也禁用。
+   */
   casting: boolean;
   /** 上一次投送走的是直连还是代理。 */
   lastRoute: 'direct' | 'proxy' | null;

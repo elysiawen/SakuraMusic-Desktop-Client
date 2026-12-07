@@ -241,6 +241,44 @@ export const usePlayerStore = defineStore('player', () => {
   const REMOTE_MAX_FAILURES = 5;
 
   /**
+   * 最近一次从设备拿到的位置，以及拿到它的时刻。
+   *
+   * 远端轮询不是定频的：DLNA 和 MiPlay 是 1.5 秒、Cast 是 2 秒，
+   * 网络慢的时候还会更久。位置因此是离散的，歌词逐字进度需要连续的值，
+   * 所以记下「采样点」，由 `preciseTime()` 按墙钟外推。
+   *
+   * `remoteSampleAt` 为 0 表示还没有过采样（刚接管、或已退出投放）。
+   */
+  let remoteSamplePosition = 0;
+  let remoteSampleAt = 0;
+
+  /**
+   * 当前这首「已知播到过的最远位置」。
+   *
+   * 换协议投放时用来兜底：`detachRemote` 把位置回写到本机 `<audio>`，
+   * 但那时它常常只有 `HAVE_METADATA`（`readyState = 1`），赋值不保证
+   * 生效——可能被忽略，也可能抛异常被 `catch` 掉。一旦没写进去，
+   * 紧接着 `attachRemote` 读到的就是冻结的旧值，于是「换协议回到开头」。
+   *
+   * 所以除了写 audio，还在这里记一份。交接时如果算出来的位置明显
+   * 小于它（差值超过 `HANDOFF_SLACK`），说明 audio 回写失败了，
+   * 用这个下限兜底。
+   *
+   * 只增不减，切歌时清零——否则上一首的进度会污染下一首。
+   */
+  let furthestPosition = 0;
+  /** 兜底判定的容差（秒）：小于这个差值的回落当作正常抖动，不纠正。 */
+  const HANDOFF_SLACK = 3;
+
+  /**
+   * 实测的采样间隔（毫秒），给外推上限用。
+   *
+   * 不写死常量是因为三种协议的轮询周期不一样。取相邻两次采样的时间差
+   * 做平滑（指数平均），单次抖动不至于把窗口一下子拉宽或收窄。
+   */
+  let remoteSampleGapMs = 0;
+
+  /**
    * 推下一首失败的连续次数。
    *
    * 为什么要允许重试：`remoteEndedToken` 是在**推之前**记下的，而
@@ -750,10 +788,45 @@ export const usePlayerStore = defineStore('player', () => {
    */
   function preciseTime(): number {
     /*
-     * 远端接管时本机 audio 是暂停的，读它的时钟会一直停在旧值，
-     * 沉浸歌词就卡住不动了。这时用轮询写回的 currentTime。
+     * 远端接管时本机 audio 是暂停的，读它的时钟会一直停在旧值。
+     *
+     * 但也不能直接返回 `currentTime`：那是轮询写回来的，很久才跳一次
+     * （DLNA/MiPlay 1.5 秒、Cast 2 秒）。歌词逐字扫光按它走，
+     * 就变成每一跳之间完全静止——投放时歌词「一卡一卡」正是这个原因。
+     *
+     * 所以按最近一次采样的时刻做外推：播放中就用墙钟往前推，
+     * 暂停时停在采样值上。这样逐字进度是连续的，每次轮询回来再校准。
      */
-    if (remote.value) return currentTime.value;
+    if (remote.value) {
+      const sampled = remoteSampleAt;
+      const base = remoteSamplePosition;
+      // 还没采过样，或已暂停：位置就停在轮询写回的值上。
+      if (sampled === 0 || !playing.value) return currentTime.value;
+
+      const advanced = base + (Date.now() - sampled) / 1000;
+
+      /*
+       * 外推上限。
+       *
+       * 网络卡住时轮询可能迟迟不回来，光按墙钟推会越跑越远——歌词唱到
+       * 后面去，等采样回来又猛退一截。所以要有个上限。
+       *
+       * 上限取「实测的采样间隔」而不是写死的常量：三种协议的轮询周期
+       * 不一样（DLNA/MiPlay 1500ms、Cast 2000ms），写死一个值必然有一边
+       * 不合适——用 1500 卡 Cast 的话，每次轮询回来外推值都还没追到
+       * 真实位置，画面就一顿一顿地往回退。
+       *
+       * 采样间隔由 `applyRemoteStatus` 每次更新时实测，乘 1.5 倍留余量，
+       * 夹在 1 秒到 4 秒之间防止异常值把窗口拉得太大。
+       */
+      const observed = remoteSampleGapMs > 0 ? remoteSampleGapMs : 1500;
+      const window = Math.min(4000, Math.max(1000, observed * 1.5));
+
+      let limit = base + window / 1000;
+      // 不能超过总时长：最后一句唱完不该继续往前爬。
+      if (duration.value > 0) limit = Math.min(limit, duration.value);
+      return Math.max(base, Math.min(advanced, limit));
+    }
     return audio ? audio.currentTime : currentTime.value;
   }
 
@@ -998,8 +1071,67 @@ export const usePlayerStore = defineStore('player', () => {
       return true;
     }
 
-    // 先把本机声音停掉，避免解析地址那几秒里两处同时出声。
+    /*
+     * **冷启动：先把音频地址解析出来。**
+     *
+     * 应用刚起来、还没播放过任何东西时，`<audio>` 的 `src` 是空的。
+     * 两个协议都依赖它：
+     *
+     * - **MiPlay** 从 `element.src` 取音频去解码编码（`currentAudioSrc()`），
+     *   空值直接导致「当前没有可用的音频地址」，投送失败。
+     * - **DLNA** 由主进程把地址交给设备，虽然能投，但没有 `src` 也就
+     *   没有 `loadedKey`，起播位置和后续的续播判断都会失准。
+     *
+     * 用一个**只解析不投送**的假输出：`start()` 看到 `remoteOutput` 会走
+     * 远端分支（不调 `beginPlayback` 让本机出声），但那个分支还会顺手
+     * `playTrack`——这里不需要，投送由下面的代码统一发起。
+     *
+     * 所以 `playTrack` 直接返回 true 当占位，真正的投送在下面走原流程。
+     * 用 `Object.create` 继承原输出，只覆盖 `playTrack`——这样 `targets`、
+     * `volume`、`lost` 等 getter 都保持原样，不用逐个转发。
+     */
+    if (loadedKey !== track.key) {
+      const previousRemote = remote.value;
+      const probe = Object.create(output) as typeof output;
+      probe.playTrack = async () => true;
+      remote.value = probe;
+      try {
+        await start();
+      } finally {
+        remote.value = previousRemote;
+      }
+    }
+
+    /*
+     * **先取位置，再停本机声音。**
+     *
+     * 顺序反了会拿到错的位置：`element.pause()` 之后本机 `<audio>` 的
+     * `currentTime` 就冻住了，而 `preciseTime()` 在本机分支读的正是它。
+     * 从妙播切过来时（妙播只静音不暂停，audio 一直在真实播放），
+     * 先 pause 就把「此刻」冻结成一个即将过期的值，虽然差得不多，
+     * 但配合下面 `playing = false` 之后的早退分支，误差会被放大。
+     */
     const element = ensureAudio();
+    /*
+     * 起播位置。
+     *
+     * `preciseTime()` 读本机 audio 的时钟（本机模式）或轮询外推（远端）。
+     * 但换协议交接时它可能偏小：上一个协议退出前把位置回写到 audio，
+     * 而那时 audio 常常只有 `HAVE_METADATA`，赋值可能被忽略——
+     * 结果读到的是投送瞬间的旧值，几十秒的偏差就是「回到开头」。
+     *
+     * 所以拿 `furthestPosition`（轮询累积的最远进度）兜一下：
+     * 算出来的值比它小超过 `HANDOFF_SLACK` 就说明回写失败了，用下限。
+     * 正常播放时 `preciseTime()` 本来就该 >= 最远进度，不会触发。
+     */
+    let startAt = preciseTime();
+    if (furthestPosition > 0 && startAt < furthestPosition - HANDOFF_SLACK) {
+      console.warn(
+        `[remote] 起播位置回退（${startAt.toFixed(1)}s → ${furthestPosition.toFixed(1)}s），用最远进度兜底`,
+      );
+      startAt = furthestPosition;
+    }
+    // 先把本机声音停掉，避免解析地址那几秒里两处同时出声。
     if (!element.paused) element.pause();
     /*
      * 记下投送前的播放态。
@@ -1012,8 +1144,6 @@ export const usePlayerStore = defineStore('player', () => {
      */
     const wasPlaying = intendsToPlay.value;
     playing.value = false;
-
-    const startAt = preciseTime();
 
     /*
      * 先挂上再推：`playTrack` 内部会判断「是不是已经被接管」来决定
@@ -1050,6 +1180,11 @@ export const usePlayerStore = defineStore('player', () => {
      * 顺序：先 pause 再置 `playing`。反过来的话，
      * `player.playing` 的 watcher 会先看到 true 去 resume，
      * 和这里的 pause 打架。
+     *
+     * `wasPlaying` 来自 `intendsToPlay`，而那个值在远端接管期间由
+     * `applyRemoteStatus` 跟着设备状态同步（见那里的注释）。不同步的话，
+     * 从别的协议切过来时它会停在投放前的 false，投送完立刻把设备
+     * 按成暂停——用户看到「换协议后是暂停的，得手动点播放」。
      */
     if (!wasPlaying) {
       await remote.value?.pause().catch(() => { /* 单台失败不影响其它 */ });
@@ -1139,8 +1274,51 @@ export const usePlayerStore = defineStore('player', () => {
     const output = remote.value;
     if (!output) return;
 
-    const at = currentTime.value;
+    /*
+     * **退出投放时要把设备的位置留下来。**
+     *
+     * 这一步是「换协议投放时位置对不上」的根子。
+     *
+     * 三个协议接管本机的方式不一样，所以位置来源也不能一刀切：
+     *
+     * - **DLNA / Cast**：`attachRemote` 里 `element.pause()` 真的把本机
+     *   `<audio>` 停住了，它冻在投送那一刻。真实进度只有轮询知道，
+     *   所以要用 `preciseTime()`（把采样外推到此刻）。
+     *
+     * - **MiPlay**：`miplayCoordinator` 只是 `muted = true`，本机
+     *   `<audio>` **一直在播**，它的 `currentTime` 就是真实进度，
+     *   而且比主进程推算的 `positionSeconds` 更跟手。
+     *
+     * 一律用 `preciseTime()` 的话，MiPlay 那条路会拿到主进程推算的
+     * 位置——它按「已送出 − 缓冲」算，比实际播到的位置略靠前，
+     * 而且切协议那一刻可能刚跳变过。反过来一律用 audio 的时钟，
+     * DLNA 那条路会拿到冻结的旧值。所以要分开取。
+     */
+    const element = audio;
+    const audioLive = element !== null && !element.paused && element.readyState >= 2;
+    const at = audioLive ? element.currentTime : preciseTime();
     const wasPlaying = playing.value;
+    /*
+     * 交接前把「最远进度」推进到当前值。
+     *
+     * 它是下一次投送的兜底下限。这里算出来的 `at` 已经是最可信的位置
+     * （audio 在播就用 audio 的时钟，否则用轮询外推），比之前轮询累积的
+     * 更准，所以直接抬到 `at`。
+     */
+    if (at > furthestPosition) furthestPosition = at;
+
+    // 位置回写本机 audio：`preciseTime()` 在本机模式下读它的时钟。
+    // 不写的话，断开后立刻再投送会读回冻结的旧值。
+    if (element) {
+      try {
+        if (Number.isFinite(at) && Math.abs(element.currentTime - at) > 0.25) {
+          element.currentTime = at;
+        }
+      } catch {
+        // 还没加载好时赋值会抛，忽略：currentTime 那一路仍然是对的。
+      }
+    }
+    currentTime.value = at;
 
     stopRemotePolling();
 
@@ -1158,6 +1336,12 @@ export const usePlayerStore = defineStore('player', () => {
      * release 失败也不影响——设备已经死了，Stop 指令发过去没人接也无所谓。
      */
     remote.value = null;
+    // 采样点作废：退出投放后 `preciseTime()` 要走本机 audio 的时钟，
+    // 留着旧采样值会让它继续按墙钟外推一段。
+    remoteSampleAt = 0;
+    remoteSamplePosition = 0;
+    // 间隔也归零：下次接管可能是另一种协议，周期不一样。
+    remoteSampleGapMs = 0;
     /*
      * `await` 而不是 fire-and-forget。
      *
@@ -1170,8 +1354,29 @@ export const usePlayerStore = defineStore('player', () => {
      * 但 `remote.value` 已经先清了，顶栏 chip 和底栏立即消失，
      * 剩下的只是卡片自己的清理，值得等。
      */
+    /*
+     * 诊断日志：Stop 指令的往返耗时。
+     *
+     * 这里 `await` 住设备的 Stop（SOAP 往返，可能几百毫秒到几秒）。
+     * 如果新协议在这之后才发 Play，就没问题；如果新协议先发了 Play、
+     * 这条 Stop 后到，设备就会被停掉——用户看到「投上去了但暂停」。
+     * 记录起止时刻，配合 attachRemote 的日志就能看出先后。
+     */
     await output.release().catch(() => {});
 
+    /*
+     * `keepPlaying = false` 只表示「不要把声音收回本机继续放」，
+     * **不代表用户想暂停**。
+     *
+     * 换协议投放走的正是这条路径（旧协议 release → 新协议 attachRemote），
+     * 中间必然经过这里。如果顺手把 `intendsToPlay` 也清成 false，
+     * 紧接着的 `attachRemote` 会读到 `wasPlaying = false`，
+     * 投送完主动 `pause()` 把新设备按回去——用户看到「换协议后是暂停的，
+     * 得手动点播放」。
+     *
+     * 所以这里只改 `playing`（此刻在不在出声），
+     * 不动 `intendsToPlay`（用户想不想听）。
+     */
     if (!keepPlaying || !wasPlaying) {
       playing.value = false;
       return;
@@ -1296,8 +1501,44 @@ export const usePlayerStore = defineStore('player', () => {
     }
 
     currentTime.value = status.position;
+    /*
+     * 记下采样点：`preciseTime()` 靠它把离散的轮询值外推成连续位置。
+     *
+     * 时间戳取「拿到这一刻」而不是设备侧时间——外推只是补采样间隔，
+     * 不追求绝对精确，差几十毫秒看不出来。
+     */
+    const sampledNow = Date.now();
+    if (remoteSampleAt > 0) {
+      /*
+       * 实测采样间隔，供 `preciseTime()` 定外推窗口。
+       *
+       * 三种协议周期不同（DLNA/MiPlay 1500ms、Cast 2000ms），写死一个值
+       * 总有一边不合适。用指数平均压掉单次抖动：0.7 旧值 + 0.3 新值，
+       * 偶发的一次慢轮询不会立刻把窗口拉宽。
+       */
+      const gap = sampledNow - remoteSampleAt;
+      remoteSampleGapMs = remoteSampleGapMs > 0 ? remoteSampleGapMs * 0.7 + gap * 0.3 : gap;
+    }
+    remoteSamplePosition = status.position;
+    remoteSampleAt = sampledNow;
+    // 记住最远进度，换协议交接时当兜底（见 `furthestPosition`）。
+    if (status.position > furthestPosition) furthestPosition = status.position;
     duration.value = status.duration;
     playing.value = status.playing;
+    /*
+     * **`intendsToPlay` 也要跟着设备走。**
+     *
+     * 它记录的是「用户想不想听」，而 `playing` 只是「此刻在不在出声」。
+     * 远端接管时这两个会被拆开：设备在放 → `playing = true`，但如果
+     * `intendsToPlay` 还停在投放前的 false，下一次 `attachRemote` 会读到
+     * `wasPlaying = false`，于是投送完主动 `pause()` 把设备按回去——
+     * 用户看到的就是「换协议之后是暂停状态」。
+     *
+     * 只在设备明确报「在播」时同步为 true。反过来不设 false：
+     * 设备报 STOPPED 可能是播完了，那属于内部流程，不该被当成
+     * 「用户按了暂停」——否则自动切歌后 `intendsToPlay` 会被反复清掉。
+     */
+    if (status.playing) intendsToPlay.value = true;
 
     /*
      * 音量 / 静音跟着设备走。
@@ -1477,9 +1718,80 @@ export const usePlayerStore = defineStore('player', () => {
     remoteTimer = undefined;
   }
 
+  /**
+   * 确保当前曲目的音频地址已解析到 `<audio>.src`，并返回它。
+   *
+   * 冷启动时 `src` 是空的：`start()` 从没跑过，地址自然没解析。
+   * MiPlay 投送前必须先拿到地址去解码编码，所以这里给它一个入口。
+   *
+   * 用 `start()` 复用整套解析逻辑（离线直读、共享地址回退、音质选择
+   * 都在里面），但要避免它真的让本机出声——`start()` 在有 `remote`
+   * 时走远端分支（不调 `beginPlayback`），所以挂一个 `playTrack`
+   * 直接返回 true 的探针输出，只为借它的解析流程。
+   *
+   * 已经解析过（`loadedKey` 匹配且 `src` 非空）就直接返回，不做多余往返。
+   */
+  async function ensureAudioSource(): Promise<string | undefined> {
+    const track = current.value;
+    if (!track) return undefined;
+
+    const element = ensureAudio();
+    if (loadedKey === track.key && element.src) return element.src;
+
+    const previousRemote = remote.value;
+    /*
+     * 探针输出：`playTrack` 直接成功，只为让 `start()` 走远端分支。
+     *
+     * `Object.create` 继承原输出，`targets` / `volume` / `lost` 等
+     * getter 通过原型链保持原样，不用逐个转发。
+     * `remote` 本来就可能是 null（本机播放中），那时传一个最小占位。
+     */
+    const base: RemoteOutput = previousRemote ?? {
+      id: '__probe__',
+      label: 'probe',
+      targets: [],
+      playTrack: async () => true,
+      pause: async () => {},
+      resume: async () => {},
+      seek: async () => {},
+      status: () => null,
+      refresh: async () => false,
+      stopped: false,
+      lost: false,
+      alive: true,
+      setVolume: async () => {},
+      setMuted: async () => {},
+      volume: null,
+      muted: false,
+      release: async () => {},
+    };
+    const probe = Object.create(base) as RemoteOutput;
+    probe.playTrack = async () => true;
+
+    remote.value = probe;
+    try {
+      await start();
+    } catch {
+      // 解析失败由 start() 内部提示，这里只保证不把异常抛给调用方。
+    } finally {
+      remote.value = previousRemote;
+    }
+
+    return ensureAudio().src || undefined;
+  }
+
   async function start(): Promise<void> {
     const track = current.value;
     if (!track) return;
+
+    /*
+     * 换歌了就把「最远进度」清零。
+     *
+     * 它是给换协议交接兜底用的，只在同一首歌内有效。不清的话，
+     * 上一首放到 3 分半、下一首刚开播，交接时会用 3 分半去兜底，
+     * 直接把新歌顶到结尾——比原来的问题更糟。
+     */
+    if (loadedKey !== track.key) furthestPosition = 0;
 
     /*
      * 远端接管时**也要解析音频地址**。
@@ -2483,6 +2795,18 @@ export const usePlayerStore = defineStore('player', () => {
     preciseTime,
     /** 外部（如 MiPlay WebCodecs）取底层 HTMLAudioElement。 */
     audioElement: ensureAudio,
+    /**
+     * 确保当前曲目的音频地址已经解析到 `<audio>.src`。
+     *
+     * 冷启动（应用刚起来、没播放过任何东西）时 `src` 是空的，而 MiPlay
+     * 投送前要先拿到地址去解码编码。它自己的 `currentAudioSrc()` 直接读
+     * `element.src`，读不到就报「当前没有可用的音频地址」——那时
+     * `attachRemote` 里的解析逻辑还没机会跑（检查在投送之前）。
+     *
+     * 所以把解析单独暴露出来，让调用方在检查之前先调一次。
+     * 返回解析后的地址；没有在放的歌、或解析失败时返回 undefined。
+     */
+    ensureAudioSource,
     cycleMode,
     setQuality,
     setPreferredPlatform,

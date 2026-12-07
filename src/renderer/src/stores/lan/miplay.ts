@@ -154,8 +154,20 @@ export const useMiPlayStore = defineStore('miplay', () => {
     delete statuses.value[id];
   });
 
-  /** 有没有设备正在投送（按钮禁用）。 */
-  const casting = computed(() => activeIds.value.length > 0);
+  /**
+   * 正在「投送中」的设备 id。
+   *
+   * 和 `activeIds` 不是一回事：`activeIds` 是**会话已经建立、正在推流**，
+   * 而这个只覆盖「用户点了投放、还在连」的那段时间。
+   *
+   * 妙播握手要两三秒（RTSP + 反向连接 + 管线启动），冷启动还要先解析
+   * 音频地址。这期间界面如果什么都不显示，用户会以为没反应反复点——
+   * 每点一次就多发一轮握手，设备端更容易乱。
+   */
+  const pendingIds = ref(new Set<string>());
+
+  /** 有没有设备正在投送（按钮禁用）。会话已建立或还在连，都算。 */
+  const casting = computed(() => activeIds.value.length > 0 || pendingIds.value.size > 0);
 
   /*
    * 向跨协议登记表报备：这些设备现在归 MiPlay 独占。
@@ -421,7 +433,8 @@ export const useMiPlayStore = defineStore('miplay', () => {
   async function addTarget(id: string): Promise<boolean> {
     if (activeIds.value.includes(id)) return true;
 
-    const src = currentAudioSrc();
+    // 冷启动时地址还没解析，先补一次（见 `castCurrent` 里的说明）。
+    const src = currentAudioSrc() ?? (await player.ensureAudioSource());
     if (!src) {
       toast.error('当前没有可用的音频地址');
       return false;
@@ -437,6 +450,12 @@ export const useMiPlayStore = defineStore('miplay', () => {
     if (!(await confirmTakeovers('miplay', [id]))) return false;
 
     addingTarget = true;
+    /*
+     * 追加设备也要置「投送中」：卡片点的是同一颗按钮，用户看不出
+     * 这次走的是 `addTarget` 还是 `castCurrent`。握手同样是两三秒，
+     * 没反馈就会被反复点。
+     */
+    pendingIds.value.add(id);
     try {
       try {
         await cast(id);
@@ -546,6 +565,7 @@ export const useMiPlayStore = defineStore('miplay', () => {
       }
     } finally {
       addingTarget = false;
+      pendingIds.value.delete(id);
     }
 
     const name = renderers.value.find((r) => r.id === id)?.name ?? id;
@@ -605,25 +625,48 @@ export const useMiPlayStore = defineStore('miplay', () => {
     const ids = (Array.isArray(idOrIds) ? idOrIds : [idOrIds]).filter(Boolean);
     if (ids.length === 0) return;
 
-    const src = currentAudioSrc();
-    if (!src) {
-      toast.error('当前没有可用的音频地址');
-      return;
-    }
-
     /*
-     * 先问一句：这些设备里有没有正被别的协议占着的？
+     * **入口就置「投送中」。**
      *
-     * 一台小米电视同时支持 MiPlay / DLNA / Cast。用户在 DLNA 上放着歌，
-     * 又想用妙播推——直接抢会让 DLNA 的会话莫名其妙断掉
-     * （设备的 8899 只接受一个控制连接），所以先问清楚。
+     * 从点击到设备真的连上要好几步：冷启动先解析音频地址、可能弹
+     * 「接管确认」、然后每台握手要两三秒。这期间界面没反馈的话，
+     * 用户会以为没反应反复点，每点一次就多发一轮握手。
      *
-     * 用户同意就把占用的那边停掉，再继续投。
+     * `finally` 里统一清：任何一步失败（没地址、用户取消、设备拒绝）
+     * 都要把按钮恢复，否则会永远停在「投送中」。
      */
-    const ready = await confirmTakeovers('miplay', ids);
-    if (!ready) return;
+    for (const id of ids) pendingIds.value.add(id);
+    try {
+      /*
+       * **先确保音频地址解析出来了。**
+       *
+       * 冷启动（应用刚起来、没播放过任何东西）时 `<audio>.src` 是空的，
+       * `currentAudioSrc()` 直接读它就会拿到 undefined，于是报
+       * 「当前没有可用的音频地址」——而地址其实只是还没解析。
+       *
+       * `ensureAudioSource()` 会走一遍 `start()` 的解析流程（离线直读、
+       * 共享地址回退、音质选择都在里面），但不会让本机出声。
+       * 解析过就直接返回，不产生额外往返。
+       */
+      const src = currentAudioSrc() ?? (await player.ensureAudioSource());
+      if (!src) {
+        toast.error('当前没有可用的音频地址');
+        return;
+      }
 
-    console.log('[MiPlay] casting to', ids.join(', '), 'audioSrc =', src);
+      /*
+       * 先问一句：这些设备里有没有正被别的协议占着的？
+       *
+       * 一台小米电视同时支持 MiPlay / DLNA / Cast。用户在 DLNA 上放着歌，
+       * 又想用妙播推——直接抢会让 DLNA 的会话莫名其妙断掉
+       * （设备的 8899 只接受一个控制连接），所以先问清楚。
+       *
+       * 用户同意就把占用的那边停掉，再继续投。
+       */
+      const ready = await confirmTakeovers('miplay', ids);
+      if (!ready) return;
+
+      console.log('[MiPlay] casting to', ids.join(', '), 'audioSrc =', src);
 
     const outputs = ids.map((id) => outputFor(id));
     const output = outputs.length === 1
@@ -720,6 +763,18 @@ export const useMiPlayStore = defineStore('miplay', () => {
       .map((id) => renderers.value.find((r) => r.id === id)?.name ?? id)
       .join('、');
     toast.success(`正在投送到 ${names}`);
+    } finally {
+      /*
+       * 无论成败都清「投送中」。
+       *
+       * 不清的话，没地址、用户取消接管、握手失败这些路径会把按钮
+       * 永远停在「投送中」并禁用——比原来「没反应」更糟。
+       *
+       * 成功后 `activeIds` 已经设了，卡片走「投放中」那套渲染，
+       * 不再看 `pendingIds`，所以这里清掉不会闪。
+       */
+      for (const id of ids) pendingIds.value.delete(id);
+    }
   }
 
   /**
@@ -1407,6 +1462,13 @@ export const useMiPlayStore = defineStore('miplay', () => {
     castingTrack,
     // computed
     casting,
+    /**
+     * 正在投送中的设备 id（点了投放、还在握手）。
+     *
+     * 卡片用它显示「投送中」并禁用按钮。和 `activeIds` 分开：
+     * 那个是会话已建立，这个只覆盖连接中的那几秒。
+     */
+    pendingIds,
     activeRenderer,
     // actions
     scan,

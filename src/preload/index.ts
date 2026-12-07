@@ -2,9 +2,6 @@ import { contextBridge, ipcRenderer } from 'electron';
 import type { CacheKind, CacheStats } from '@shared/cache';
 import type {
   AppInfo,
-  CastCastResult,
-  CastNowPlaying,
-  CastRenderer,
   DesktopApi,
   DesktopConfig,
   DesktopConfigPatch,
@@ -91,44 +88,6 @@ const api: DesktopApi = {
     stop: (rendererId: string): Promise<void> => ipcRenderer.invoke('dlna:stop', rendererId),
     seek: (rendererId: string, target: string): Promise<void> =>
       ipcRenderer.invoke('dlna:seek', rendererId, target),
-  },
-
-  cast: {
-    discover: (timeoutMs?: number): Promise<CastRenderer[]> =>
-      ipcRenderer.invoke('cast:discover', timeoutMs),
-    known: (): Promise<CastRenderer[]> => ipcRenderer.invoke('cast:known'),
-    addByAddress: (address: string): Promise<CastRenderer> =>
-      ipcRenderer.invoke('cast:add-by-address', address),
-    localAddresses: (): Promise<Array<{ address: string; iface: string }>> =>
-      ipcRenderer.invoke('cast:local-addresses'),
-    listenError: (): Promise<string> => ipcRenderer.invoke('cast:listen-error'),
-    cast: (id: string, track: DlnaTrackInput, quality?: string): Promise<CastCastResult> =>
-      ipcRenderer.invoke('cast:cast', id, track, quality),
-    status: (id: string): Promise<CastNowPlaying | null> =>
-      ipcRenderer.invoke('cast:status', id),
-    play: (id: string): Promise<void> => ipcRenderer.invoke('cast:play', id),
-    pause: (id: string): Promise<void> => ipcRenderer.invoke('cast:pause', id),
-    seek: (id: string, seconds: number): Promise<void> =>
-      ipcRenderer.invoke('cast:seek', id, seconds),
-    setVolume: (id: string, level: number): Promise<void> =>
-      ipcRenderer.invoke('cast:set-volume', id, level),
-    setMuted: (id: string, muted: boolean): Promise<void> =>
-      ipcRenderer.invoke('cast:set-muted', id, muted),
-    release: (id: string): Promise<void> => ipcRenderer.invoke('cast:release', id),
-
-    /**
-     * 订阅「会话异常结束」。
-     *
-     * 设备意外退出（断电、切 App、Wi-Fi 断）时 TLS socket 会断开。
-     * 主进程捕获后推这个事件，渲染侧据此弹 toast 并收尾投放状态。
-     *
-     * 返回取消订阅函数。
-     */
-    onSessionEnded: (callback: (id: string, reason: string) => void): (() => void) => {
-      const listener = (_e: unknown, id: string, reason: string): void => callback(id, reason);
-      ipcRenderer.on('cast:session-ended', listener);
-      return () => ipcRenderer.removeListener('cast:session-ended', listener);
-    },
   },
 
   miplay: {

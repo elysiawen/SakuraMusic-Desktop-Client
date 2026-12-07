@@ -44,6 +44,19 @@ export interface ResumeOptions {
    * 也不会去数是不是差了两秒。要求太严会让本来已经成功的续播一直重试。
    */
   tolerance?: number;
+  /**
+   * 需要连续几轮读到目标附近才算成功。
+   *
+   * **这是防「乐观回报」的关键。** 不少电视收到 `Seek` 之后立刻就在
+   * `GetPositionInfo` 里返回目标值，但那只是它记下了请求，解码器还没
+   * 真的跳过去；紧接着它自己把进度重置成 0，从头开始放。
+   *
+   * 只确认一轮（原来的行为）会被这种设备骗过去：日志里 `tries=1`、
+   * `actual` 和目标几乎相同，看着完全正常，用户听到的却是从头播放。
+   *
+   * 连续两轮都读到目标附近，说明进度真的稳在那里了，才算数。
+   */
+  confirmations?: number;
   /** 中途是否已放弃（用户退出投放 / 换了设备）。返回 true 就立刻停手。 */
   cancelled?: () => boolean;
 }
@@ -61,6 +74,7 @@ const DEFAULTS = {
   intervalMs: 300,
   attempts: 6,
   tolerance: 3,
+  confirmations: 2,
 };
 
 function wait(ms: number): Promise<void> {
@@ -83,6 +97,7 @@ export async function resumeAt(
   const intervalMs = options.intervalMs ?? DEFAULTS.intervalMs;
   const maxAttempts = options.attempts ?? DEFAULTS.attempts;
   const tolerance = options.tolerance ?? DEFAULTS.tolerance;
+  const needConfirm = Math.max(1, options.confirmations ?? DEFAULTS.confirmations);
 
   // 从头放不需要定位：既省一次往返，也避开部分设备对 Seek(0) 的 Fault。
   if (!(targetSeconds > 1)) {
@@ -91,6 +106,8 @@ export async function resumeAt(
 
   let position: number | null = null;
   let tries = 0;
+  /** 连续读到目标附近的轮数。中间一旦掉出去就清零。 */
+  let confirmed = 0;
 
   /*
    * **第一件事就是发 seek**，不做「先读再发」。
@@ -111,8 +128,24 @@ export async function resumeAt(
 
     tries += 1;
     position = await attempt.position().catch(() => null);
-    if (position !== null && Math.abs(position - targetSeconds) <= tolerance) {
-      return { ok: true, tries, position };
+    const near = position !== null && Math.abs(position - targetSeconds) <= tolerance;
+    if (near) {
+      /*
+       * 读到目标附近了，但**不能立刻收手**。
+       *
+       * 有些电视收到 Seek 后立刻在 `GetPositionInfo` 里返回目标值，
+       * 那只是它记下了请求；解码器还没跳过去，随后它把进度重置成 0
+       * 从头播。只确认一轮就会被骗过去（日志里 `tries=1` 就是这种）。
+       *
+       * 要求连续 `needConfirm` 轮都读到目标附近，说明进度真的稳住了。
+       */
+      confirmed += 1;
+      if (confirmed >= needConfirm) {
+        return { ok: true, tries, position };
+      }
+    } else {
+      // 掉出去了：之前的确认作废，重新数。
+      confirmed = 0;
     }
 
     // 还没到位：补发一次定位。失败不中断，下一轮继续——设备常常前几次拒收。

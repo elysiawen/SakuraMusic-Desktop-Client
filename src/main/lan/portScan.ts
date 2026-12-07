@@ -1,5 +1,5 @@
 import net from 'node:net';
-import { localIPv4Addresses } from '../localNet';
+import { localIPv4Addresses } from './localNet';
 
 /**
  * 端口扫描发现：给不广播 mDNS 的 Cast 设备兜底。

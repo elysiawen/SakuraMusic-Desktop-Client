@@ -40,7 +40,6 @@ function defaultConfig(): DesktopConfig {
      */
     lanEnabled: false,
     dlnaEnabled: false,
-    castEnabled: false,
     miplayEnabled: false,
     audioCacheMb: 1024,
     coverCacheMb: 128,
@@ -156,9 +155,8 @@ function sanitize(input: Partial<DesktopConfig> | null | undefined): DesktopConf
     // 每个协议各自独立；`lanEnabled` 只是「有没有任何一个协议开着」的聚合，
     // 用来给主进程一个统一的总闸判断，不写进配置文件。
     dlnaEnabled: raw.dlnaEnabled === true,
-    castEnabled: raw.castEnabled === true,
     miplayEnabled: raw.miplayEnabled === true,
-    lanEnabled: raw.dlnaEnabled === true || raw.castEnabled === true || raw.miplayEnabled === true,
+    lanEnabled: raw.dlnaEnabled === true || raw.miplayEnabled === true,
     audioCacheMb: cacheMb(audioCacheMb, fallback.audioCacheMb),
     coverCacheMb: cacheMb(coverCacheMb, fallback.coverCacheMb),
     lyricCacheDays: retentionDays(lyricCacheDays, fallback.lyricCacheDays),

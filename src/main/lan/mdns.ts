@@ -624,4 +624,4 @@ export function scanMdnsServices(
  * 实现在 `../localNet.ts`：DLNA 侧原本也有一份逐字相同的代码，
  * 合并到一处避免两边显示的网段不一致。
  */
-export { localIPv4Addresses } from '../localNet';
+export { localIPv4Addresses } from './localNet';

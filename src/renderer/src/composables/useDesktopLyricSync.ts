@@ -27,6 +27,19 @@ export function useDesktopLyricSync(): void {
       title: track?.title ?? '',
       artist: track?.artists.map((artist) => artist.name).join(' / ') ?? '',
       playing: player.playing,
+      /*
+       * 这里用 `currentTime` 而不是 `preciseTime()`。
+       *
+       * 歌词窗口拿到 `position + sentAt` 后自己按本地时钟外推，所以
+       * 只要「position 是 sentAt 那一刻的位置」成立就够了。
+       *
+       * `currentTime` 在投放时来自 1.5 秒一次的设备轮询，但推送本身就是
+       * 由它变化触发的——推的瞬间它就是当前采样值，窗口从这一点往后走，
+       * 观感是连贯的（实测桌面歌词在投放时没有卡顿）。
+       *
+       * 换成外推过的 `preciseTime()` 反而会和窗口自己的外推叠一层，
+       * 多推几次就可能来回微调。
+       */
       position: player.currentTime,
       sentAt: Date.now(),
       // 歌词窗口是独立渲染进程，拿不到主题 store，只能把主色一起推过去。

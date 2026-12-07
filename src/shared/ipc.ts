@@ -46,13 +46,6 @@ export interface DesktopConfig {
    */
   dlnaEnabled: boolean;
   /**
-   * Google Cast 子协议开关。
-   *
-   * 与 DLNA 并列：可以只开 DLNA、只开 Cast，或都开——
-   * 两者各自维护自己的发现与控制通道。
-   */
-  castEnabled: boolean;
-  /**
    * 小米妙播子协议开关。
    *
    * 本机 WebCodecs 编码 AAC-LC 主动推流到设备。
@@ -199,7 +192,6 @@ export interface DesktopConfigPatch {
   deviceName?: string;
   closeToTray?: boolean;
   dlnaEnabled?: boolean;
-  castEnabled?: boolean;
   miplayEnabled?: boolean;
   audioCacheMb?: number;
   coverCacheMb?: number;
@@ -462,73 +454,6 @@ export interface DlnaApi {
   seek: (rendererId: string, target: string) => Promise<void>;
 }
 
-/** 一台局域网里的 Google Cast 设备。 */
-export interface CastRenderer {
-  id: string;
-  name: string;
-  model: string;
-  host: string;
-  port: number;
-}
-
-/** Cast 设备状态。字段名与 DLNA 的 `DlnaNowPlaying` 对齐，界面可共用一套渲染。 */
-export interface CastNowPlaying {
-  state: 'PLAYING' | 'PAUSED_PLAYBACK' | 'STOPPED' | 'NO_MEDIA_PRESENT';
-  positionSeconds: number;
-  durationSeconds: number;
-  title: string;
-  artist: string;
-  album: string;
-  coverUrl: string | null;
-  hasMedia: boolean;
-  /** 0..1。Cast 的音量本来就是浮点比例。 */
-  volume: number;
-  muted: boolean;
-}
-
-export interface CastCastResult {
-  /** 实际使用的地址来源：直连 CDN 或网关代理。 */
-  route: 'direct' | 'proxy';
-}
-
-export interface CastApi {
-  /** 扫描局域网里的 Cast 设备。`timeoutMs` 缺省 2500。 */
-  discover: (timeoutMs?: number) => Promise<CastRenderer[]>;
-  /** 取最近一次扫描的结果，不重新发 mDNS 查询。 */
-  known: () => Promise<CastRenderer[]>;
-  /** 手填地址接入（mDNS 被交换机过滤时的兜底）。端口缺省 8009。 */
-  addByAddress: (address: string) => Promise<CastRenderer>;
-  /** 本机局域网地址，用于提示当前在哪个网段。 */
-  localAddresses: () => Promise<Array<{ address: string; iface: string }>>;
-  /**
-   * 监听失败的原因；正常时为空串。
-   *
-   * 用来区分「局域网里没有设备」和「mDNS 端口被占用」——
-   * 后者是协议层失败，用户需要知道该去关哪个服务。
-   */
-  listenError: () => Promise<string>;
-  /** 投一首歌过去。地址由主进程解析，设备自己直连 CDN 取流。 */
-  cast: (id: string, track: DlnaTrackInput, quality?: string) => Promise<CastCastResult>;
-  /** 读当前状态；没在投放就是 null。 */
-  status: (id: string) => Promise<CastNowPlaying | null>;
-  play: (id: string) => Promise<void>;
-  pause: (id: string) => Promise<void>;
-  /** 单位秒。 */
-  seek: (id: string, seconds: number) => Promise<void>;
-  /** 0..1。 */
-  setVolume: (id: string, level: number) => Promise<void>;
-  setMuted: (id: string, muted: boolean) => Promise<void>;
-  /** 退出投放：停掉设备上的接收器。 */
-  release: (id: string) => Promise<void>;
-  /**
-   * 订阅「会话异常结束」。
-   *
-   * 设备意外退出（断电、切 App、Wi-Fi 断）时 TLS socket 断开。
-   * 主进程捕获后推这个事件，渲染侧据此弹 toast 并收尾投放状态。
-   */
-  onSessionEnded: (callback: (id: string, reason: string) => void) => () => void;
-}
-
 export interface CacheApi {
   /** 读取四类缓存的占用与条目数。 */
   stats: () => Promise<CacheStats>;
@@ -692,9 +617,7 @@ export interface DesktopApi {
   cache: CacheApi;
   /** DLNA 投放（局域网设备发现与控制）。 */
   dlna: DlnaApi;
-  /** 局域网里的 Google Cast 设备。与 `dlna` 各自独立开关。 */
-  cast: CastApi;
-  /** 小米妙播投送（主进程推 AAC，与 DLNA/Cast 设备拉 URL 的模式不同）。 */
+  /** 小米妙播投送（主进程推 AAC，与 DLNA 设备拉 URL 的模式不同）。 */
   miplay: MiPlayApi;
   lyric: LyricApi;
   /** 弹出式播放窗口（独立播放窗口）的窗口间通道。 */
@@ -707,8 +630,8 @@ export interface DesktopApi {
 /* =============================================================
  * 小米妙播（MiPlay）
  *
- * 与 Cast/Dlna 的根本区别：
- * - Cast/Dlna：renderer 给设备 URL，设备自己从 CDN 拉
+ * 与 DLNA 的根本区别：
+ * - DLNA：renderer 给设备 URL，设备自己从 CDN 拉
  * - MiPlay：renderer 侧 WebCodecs 编码 AAC-LC 48kHz → 主进程
  *          → 本地 TCP listener → 音箱反向连入 → 推流
  *

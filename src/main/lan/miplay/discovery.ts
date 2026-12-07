@@ -18,8 +18,8 @@ import {
   watchMdnsService,
   type MdnsService,
   type MdnsWatcher,
-} from '../cast/mdns.js';
-import { scanCastPorts } from '../cast/portScan.js';
+} from '../mdns.js';
+import { scanCastPorts } from '../portScan.js';
 
 const SERVICE_MI_CONNECT = '_mi-connect._udp.local';
 const SERVICE_LYRA = '_lyra-mdns._udp.local';

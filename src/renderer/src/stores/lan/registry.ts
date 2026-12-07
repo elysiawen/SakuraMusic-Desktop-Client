@@ -1,18 +1,16 @@
 import type { Component } from 'vue';
 import { computed, ref, type ComputedRef } from 'vue';
-import CastDeviceCard from '@/components/lan/CastDeviceCard.vue';
 import DlnaDeviceCard from '@/components/lan/DlnaDeviceCard.vue';
 import MiPlayDeviceCard from '@/components/lan/MiPlayDeviceCard.vue';
-import { useCastStore } from '@/stores/lan/cast';
 import { useDlnaStore } from '@/stores/lan/dlna';
 import { useMiPlayStore } from '@/stores/lan/miplay';
 
 /**
  * 局域网投放的协议注册表。
  *
- * 为什么要有这一层：设备页原先到处是 `dlna.xxx || cast.xxx` 这种手写合并，
+ * 为什么要有这一层：设备页原先到处是 `dlna.xxx || miplay.xxx` 这种手写合并，
  * 加第三个协议时必然漏掉某一处（实际就漏了「局域网栏可见性」，
- * 导致只开 Cast 时整栏不出现）。这里把「一个协议要提供什么」定成契约，
+ * 导致只开某一个协议时整栏不出现）。这里把「一个协议要提供什么」定成契约，
  * 视图只遍历列表，不再认识任何具体协议。
  *
  * 加新协议（比如 AirPlay）只需要三步：
@@ -22,7 +20,7 @@ import { useMiPlayStore } from '@/stores/lan/miplay';
  * 视图、设置页的聚合逻辑都不用动。
  */
 
-/** 播放状态的最小公共形状。DLNA 的 TransportState 和 Cast 的 playerState 都已归一到这套词汇。 */
+/** 播放状态的最小公共形状。DLNA 的 TransportState 与 MiPlay 的 phase 都已归一到这套词汇。 */
 export interface LanPlaybackState {
   state: string;
   positionSeconds: number;
@@ -89,14 +87,11 @@ export interface LanProtocol<TDevice extends LanDevice = LanDevice> {
    * 这段输入是否该交给本协议处理。
    *
    * 注册表按顺序问，第一个返回 true 的接手。
-   * 所以**规则更严格的协议要排在前面**——Cast 只认纯 IP，
-   * DLNA 认带协议头或路径的地址，顺序反了会把 IP 抢走。
+   * 所以**规则更严格的协议要排在前面**——MiPlay 只认 8899 端口，
+   * DLNA 认协议头或路径的地址，顺序反了就 IP 走错。
    */
   match: (text: string) => boolean;
 }
-
-/** Cast 的地址形态：纯 IP，可带端口。 */
-const CAST_ADDRESS = /^\d{1,3}(\.\d{1,3}){3}(:\d+)?$/;
 
 export interface LanProtocolsOptions {
   /**
@@ -162,7 +157,6 @@ export function useLanProtocols(options: LanProtocolsOptions = {}): {
   >;
 } {
   const dlna = useDlnaStore();
-  const cast = useCastStore();
   const miplay = useMiPlayStore();
 
   /** 最近一次手动添加用的协议，用于提示语。 */
@@ -215,7 +209,7 @@ export function useLanProtocols(options: LanProtocolsOptions = {}): {
       manualHint: '设备 IP，例如 192.168.50.218（端口 8899）',
       /*
        * MiPlay 的 match 只认显式带 8899 的。
-       * 纯 IP 不带端口优先给 Cast（它能扫所有设备），Cast 关了会 fallback 到这里。
+       * MiPlay 只认带 8899 端口的地址，其余 IP 形式都归 DLNA。
        */
       match: (text) => /^\d{1,3}(\.\d{1,3}){3}:8899$/.test(text),
     },
@@ -257,53 +251,9 @@ export function useLanProtocols(options: LanProtocolsOptions = {}): {
       manualHint: '设备描述地址，例如 192.168.50.218:49152 或 http://…/description.xml',
       /*
        * DLNA 认两种：带协议头的完整地址，或「IP:端口」。
-       * 但 `:8009` 要排除——那是 Cast 的默认端口，交给 Cast 更准。
        */
       match: (text) =>
-        /^https?:\/\//i.test(text) || (/^\d{1,3}(\.\d{1,3}){3}:\d+/i.test(text) && !text.endsWith(':8009')),
-    },
-    {
-      key: 'cast',
-      label: 'Google Cast',
-      desc: 'Chromecast、Android TV、带 Cast 的音箱。走 TLS 长连接控制，音频同样由设备自己直连 CDN 取，不占服务器带宽。',
-      get enabled() {
-        return cast.enabled;
-      },
-      get devices() {
-        return cast.renderers;
-      },
-      get localAddresses() {
-        return cast.localAddresses;
-      },
-      get scanning() {
-        return cast.scanning;
-      },
-      get scanned() {
-        return cast.scanned;
-      },
-      get error() {
-        return cast.error;
-      },
-      get activeId() {
-        return cast.activeId;
-      },
-      get activeState() {
-        const id = cast.activeId;
-        return id ? (cast.statuses[id] ?? null) : null;
-      },
-      card: CastDeviceCard,
-      setEnabled: (next) => cast.setEnabled(next),
-      scan: () => cast.scan(),
-      ensureScanned: () => cast.ensureScanned(),
-      addManually: (text) => cast.addByAddress(text),
-      dispose: () => cast.dispose(),
-      manualHint: '设备地址，例如 192.168.50.218（端口缺省 8009）',
-      /*
-       * Cast 的地址是纯 IP，可选带端口；但 `:8009` 是它的默认端口，
-       * 而 DLNA 的描述地址端口通常不固定（49152 之类）。
-       * 所以带 8009 的归 Cast，其余带端口的归 DLNA。
-       */
-      match: (text) => CAST_ADDRESS.test(text) && (!text.includes(':') || text.endsWith(':8009')),
+        /^https?:\/\//i.test(text) || /^\d{1,3}(\.\d{1,3}){3}:\d+/i.test(text),
     },
   ];
 
@@ -370,9 +320,9 @@ export function useLanProtocols(options: LanProtocolsOptions = {}): {
   /**
    * 手动添加：找第一个匹配的已启用协议。
    *
-   * 顺序**不影响正确性**，因为各协议的 `match` 规则互相排斥：
-   * `:8009` 被 Cast 认领、DLNA 的规则里显式排除了它。但加新协议时
-   * 要注意别让两条规则重叠——一旦重叠，就会由数组顺序决定，
+   * 顺序**会影响正确性**：各协议的 match 互斥，先匹配到的先认领。
+   * 加新协议时要确认它的规则不会和已有的重叠，否则顺序反了就走错协议。
+   * 规则越严格的越该排在前面，模糊的放后面兜底。
    * 那种隐式行为很难排查。写 `match` 时尽量带上互斥的排除条件。
    *
    * 都不匹配时交给第一个已启用的协议——用户可能填了非常规地址，

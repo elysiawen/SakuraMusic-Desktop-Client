@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import AppIcon from '@/components/common/AppIcon.vue';
 import RelayTag from '../shared/RelayTag.vue';
 import TrackCover from '../shared/TrackCover.vue';
@@ -42,8 +42,19 @@ const {
   toggleMaximize,
 } = useTrack();
 
-/** 经典版按 timeupdate 的 currentTime 跟行（沉浸/雾笺/绘光用逐帧时钟）。 */
-const activeIndex = computed(() => activeLineIndex(lines.value, player.currentTime));
+/**
+ * 当前行下标。
+ *
+ * **不能用 `currentTime` 的 computed。** 本机播放时它靠 `timeupdate`
+ * 刷新（约 4Hz），投放时更是 1.5 秒才变一次（`REMOTE_POLL_MS`）——
+ * 换行会晚最多 1.5 秒，而且 `setWordRef` 里那句
+ * `lineIndex !== activeIndex.value` 会一直判等失败，逐字元素收集不到，
+ * 整行扫光就停住不动。
+ *
+ * 改成在 rAF 里按 `preciseTime()` 推：它和字内进度用的是同一个时钟，
+ * 换行与扫光天然同步。只在行号真的变化时才写 ref，模板不会逐帧重渲染。
+ */
+const activeIndex = ref(-1);
 
 const containerRef = ref<HTMLElement | null>(null);
 const lineRefs = ref<HTMLElement[]>([]);
@@ -75,14 +86,34 @@ function setWordRef(lineIndex: number, wordIndex: number, element: Element | nul
   wordEls[wordIndex] = element instanceof HTMLElement ? element : null;
 }
 
-/* 逐字擦除主循环：activeIndex 本身走 timeupdate（约 4Hz）够用，字内进度必须逐帧。 */
+/* 逐字擦除主循环：行号与字内进度都在这里按逐帧时钟推（见上方 activeIndex 注释）。 */
 let rafId = 0;
 
 function tick(): void {
   rafId = requestAnimationFrame(tick);
   if (!ui.lyricsOpen) return;
   const seconds = player.preciseTime();
+  /*
+   * 行号在这里推，不在 computed 里。
+   *
+   * 换行和字内进度必须来自同一个时钟（`preciseTime()`），否则投放时
+   * 前者按 1.5 秒的轮询走、后者按帧走，两边错开——表现为「字已经唱到
+   * 后半句，高亮还停在前半句」，或者整行扫光干脆不动。
+   *
+   * 只在变化时赋值，避免每帧都触发模板重渲染。
+   */
   const index = activeLineIndex(lines.value, seconds);
+  if (index !== activeIndex.value) {
+    /*
+     * 换行了，上一行的元素作废。
+     *
+     * `wordEls` 是按位置存的数组，不清空的话新行第 0 个字会先写到旧行
+     * 第 0 个 span 上——那一帧看起来像「上一句的某个字突然亮了」。
+     * 清空后等下一次渲染重新收集，中间最多空一帧。
+     */
+    wordEls.length = 0;
+    activeIndex.value = index;
+  }
   applyWordProgress(index >= 0 ? lines.value[index] : undefined, seconds, wordEls);
 }
 

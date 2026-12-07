@@ -90,13 +90,16 @@ const adapter = computed<LanCardAdapter>(() => {
      */
     muted: st?.volume === 0,
     /*
-     * 这台设备是否在投放集合里。
+     * 这台设备是否**正在投送中**（点了投放、还在握手）。
      *
-     * 多设备时可能同时投好几台，每张卡片各自判断。
-     * 之前是 `miplay.activeId === id`——那只认主设备，第二台开始
-     * 卡片不会显示「投放中」。
+     * 之前这里写的是 `activeIds.includes(id)`——那是「会话已建立」，
+     * 不是「连接中」。妙播握手要两三秒，那段时间卡片什么变化都没有，
+     * 用户会以为没反应反复点，每点一次就多发一轮握手。
+     *
+     * 现在读 `pendingIds`：`castCurrent` / `addTarget` 入口就把它加进去，
+     * `finally` 里清掉。按钮因此会立刻变「投送中」并禁用。
      */
-    casting: miplay.activeIds.includes(id),
+    casting: miplay.pendingIds.has(id),
     // 推流模式下没有直连/代理的概念
     lastRoute: null,
     stateCover: null,
