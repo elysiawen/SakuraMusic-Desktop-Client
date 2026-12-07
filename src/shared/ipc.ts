@@ -485,6 +485,20 @@ export type NowPlayingCommand =
   | { type: 'clearQueue' }
   /** 「缩回播放器」：弹出模式结束，播放页回到主程序的覆盖层里。 */
   | { type: 'popIn' }
+  /**
+   * 断开投送 / 跟随。
+   *
+   * 弹出窗口是独立渲染进程，`player.remote` 和 `devices` store 都在主窗口，
+   * 自己断不了，只能把意图发回去。`target` 为空表示全部断开。
+   */
+  | { type: 'detachOutput'; target?: { kind: 'cast' | 'follower' | 'following'; id: string } }
+  /**
+   * 回应会员借用请求。
+   *
+   * 弹窗里点「同意 / 拒绝」时发回主窗口——房间的接口调用必须在主窗口做，
+   * 那里才有完整的 room store 和连接。
+   */
+  | { type: 'ackShare'; platform: 'netease' | 'qq'; accept: boolean }
   /** 弹出窗口里点歌手/专辑链接：页面回主窗口开（弹出窗口随之收起）。 */
   | { type: 'navigate'; path: string };
 

@@ -614,7 +614,17 @@ export const useDevicesStore = defineStore('devices', () => {
         player.seek(Number(payload.position ?? 0));
         break;
       case 'volume':
-        player.setVolume(Number(payload.volume ?? 1));
+        /*
+         * 只改本机音量，别下发。
+         *
+         * 这条命令说的是「把**这一台**的音量设成 X」（用户在设备卡片上拖的
+         * 那一张）。用 `player.setVolume` 会走投送分支，本机若正在投送到
+         * 别的设备，那些设备的声音也会跟着变——用户只动了一张卡片。
+         *
+         * 播放条上的音量是另一回事，那个确实要统一调整所有投送设备，
+         * 走的是 `player.setVolume`，和这里不冲突。
+         */
+        player.setLocalVolumeOnly(Number(payload.volume ?? 1));
         break;
       case 'mode':
         if (isPlayMode(payload.mode)) player.setMode(payload.mode);

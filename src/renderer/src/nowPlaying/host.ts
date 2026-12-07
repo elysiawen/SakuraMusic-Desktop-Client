@@ -2,10 +2,12 @@ import type { Quality } from '@/api/types';
 import { nowPlayingModeDef } from '@/components/nowPlaying/nowPlayingModes';
 import { useTransport } from '@/composables/useTransport';
 import { router } from '@/router';
+import { useDevicesStore } from '@/stores/devices';
 import { usePlayerStore } from '@/stores/player';
 import { useRoomStore } from '@/stores/room';
 import { useUiStore } from '@/stores/ui';
-import type { NowPlayingSnapshot } from './types';
+import { isGroupOutput } from '@/stores/lan/fanout';
+import type { NowPlayingOutputSnapshot, NowPlayingSnapshot } from './types';
 
 /**
  * 弹出式播放窗口的「宿主桥」（主窗口侧）。
@@ -18,12 +20,64 @@ import type { NowPlayingSnapshot } from './types';
 export function initNowPlayingHost(): void {
   const player = usePlayerStore();
   const room = useRoomStore();
+  const devices = useDevicesStore();
   const transport = useTransport();
   const ui = useUiStore();
 
   /** 独立播放窗口是否开着：决定快照要不要持续推、封面点击往哪走。 */
   let attached = false;
   let beat: number | undefined;
+
+  /**
+   * 投送 / 跟随的镜像。
+   *
+   * 弹出窗口是独立渲染进程，`player.remote` 和 `devices` store 都过不去
+   * （前者是带方法的输出对象，不可序列化）。所以在这里算成纯数据推过去，
+   * 那边只管显示。
+   */
+  function outputSnapshot(): NowPlayingOutputSnapshot {
+    const output = player.remote;
+    let cast: { id: string; label: string }[] = [];
+    if (output) {
+      cast = isGroupOutput(output)
+        ? output.children
+            .filter((child) => child.alive !== false)
+            .map((child) => ({ id: child.id, label: child.label }))
+        : output.targets.map((id) => ({ id, label: output.label }));
+    }
+
+    const followingId = devices.following;
+    const following = followingId
+      ? {
+          id: followingId,
+          label:
+            devices.devices.find((item) => item.deviceId === followingId)?.name ?? '另一台设备',
+        }
+      : null;
+
+    // 没连上时 selfId 是空串，`following === ''` 会误匹配，先挡掉。
+    const followers = devices.selfId
+      ? devices.others
+          .filter((item) => item.online && item.state?.following === devices.selfId)
+          .map((item) => ({ id: item.deviceId, label: item.name }))
+      : [];
+
+    /*
+     * 会员借用请求。
+     *
+     * 必须在这里算：`room.entitlementRequestsForMe` 依赖 `myUserId`，而它是从
+     * `members` 里 `mine` / `me` 推出来的——那两个标记由服务端**按收件方**填，
+     * 只有主窗口这份准确。弹窗里没有这个上下文，只能吃算好的结果。
+     */
+    const shareRequests = room.entitlementRequestsForMe.map((item) => ({
+      platform: item.platform,
+      targetUserId: item.targetUserId,
+      requestedBy: item.requestedBy,
+      at: item.at,
+    }));
+
+    return { cast, following, followers, shareRequests };
+  }
 
   function snapshot(): unknown {
     const state: NowPlayingSnapshot = {
@@ -63,9 +117,17 @@ export function initNowPlayingHost(): void {
         code: room.code,
         members: room.members,
         spectating: room.spectating,
+        /*
+         * 座位上的播放页把「是否在播」和「循环模式」指向房间而不是本地播放器
+         * （见 `useTrack`），所以这两项必须跟着推，否则弹窗里的播放/暂停图标
+         * 和模式图标会停在默认值上。
+         */
+        playing: room.playing,
+        mode: room.playback?.mode ?? 'order',
         togetherSeconds: Math.floor(room.togetherLive()),
         togetherSessionSeconds: Math.floor(room.togetherSessionLive()),
       },
+      output: outputSnapshot(),
     };
     // 过一道 JSON：顺手把响应式代理摊平，跨进程序列化万无一失。
     return JSON.parse(JSON.stringify(state));
@@ -160,6 +222,33 @@ export function initNowPlayingHost(): void {
       case 'clearQueue':
         // 房间队列由服务端权威维护，没有「清空」这个操作。
         if (!room.seatActive) player.clearQueue();
+        break;
+      case 'ackShare':
+        // 弹窗里点了「同意 / 拒绝」：房间接口只能在主窗口调。
+        room.ackEntitlement(command.platform, command.accept);
+        break;
+      case 'detachOutput':
+        /*
+         * 弹窗里点了胶囊的断开。真实输出都在本进程，替它执行。
+         * 执行完下面统一 `push()`，弹窗那边下一拍就看不到这台了。
+         */
+        if (!command.target) {
+          if (player.remote) void player.detachRemote(true);
+          for (const follower of outputSnapshot().followers) {
+            const device = devices.others.find((item) => item.deviceId === follower.id);
+            if (device) void devices.cancelFollow(device);
+          }
+          if (devices.following) devices.stopFollowing();
+          break;
+        }
+        if (command.target.kind === 'cast') {
+          void player.removeRemoteTarget(command.target.id);
+        } else if (command.target.kind === 'follower') {
+          const device = devices.others.find((item) => item.deviceId === command.target?.id);
+          if (device) void devices.cancelFollow(device);
+        } else {
+          devices.stopFollowing();
+        }
         break;
       case 'popIn':
         // 缩回播放器：弹出模式结束，播放页回到主程序的覆盖层里。

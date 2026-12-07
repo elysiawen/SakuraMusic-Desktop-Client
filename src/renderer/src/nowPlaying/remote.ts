@@ -1,9 +1,27 @@
+import { ref, type Ref } from 'vue';
 import type { Quality } from '@/api/types';
 import { usePlayerStore } from '@/stores/player';
 import { useRoomStore } from '@/stores/room';
 import { useUiStore } from '@/stores/ui';
 import type { NowPlayingCommand } from '@shared/ipc';
-import type { NowPlayingSnapshot } from './types';
+import type { NowPlayingOutputSnapshot, NowPlayingSnapshot } from './types';
+
+/**
+ * 投送 / 跟随的输出镜像。
+ *
+ * 弹出窗口是独立渲染进程，`player.remote`（带方法的输出对象）和 `devices`
+ * store 都过不来。主窗口把结果算成纯数据随快照推过来，存在这里供
+ * `OutputHub` 读取。
+ *
+ * 放模块级而不是 store 里：它只属于这个窗口，主窗口有自己的一份真实数据，
+ * 塞进 pinia 反而会让人以为两个窗口共享同一份状态。
+ */
+const outputMirror = ref<NowPlayingOutputSnapshot | null>(null);
+
+/** 给 `OutputHub` 的 `mirror` prop 用。 */
+export function useNowPlayingOutputMirror(): Ref<NowPlayingOutputSnapshot | null> {
+  return outputMirror;
+}
 
 /**
  * 弹出式播放窗口的「镜像桥」（弹出窗口侧）。
@@ -100,6 +118,97 @@ export function initNowPlayingRemote(): void {
     }
     room.togetherSeconds = snap.room.togetherSeconds;
     room.togetherSessionSeconds = snap.room.togetherSessionSeconds;
+
+    /*
+     * 会员借用请求。
+     *
+     * 数据来自 `snap.output.shareRequests`（主窗口算好的），不是自己从
+     * `members` 推——`entitlementRequestsForMe` 依赖 `myUserId`，而那是从
+     * `mine` / `me` 标记来的，那些标记服务端只按收件方填，本窗口算不出来。
+     *
+     * 写回 `room.entitlement.pending` 是为了让一起听页面的那套派生值
+     * 在弹窗里也能用（`room.partner` 之类的文案要从这里取）。
+     */
+    const prevPending = room.entitlement.pending;
+    const nextPending = {
+      netease: snap.output.shareRequests.find((item) => item.platform === 'netease') ?? null,
+      qq: snap.output.shareRequests.find((item) => item.platform === 'qq') ?? null,
+    };
+    const changed =
+      prevPending.netease?.requestedBy !== nextPending.netease?.requestedBy ||
+      prevPending.qq?.requestedBy !== nextPending.qq?.requestedBy;
+    if (changed) {
+      room.entitlement = { active: room.entitlement.active, pending: nextPending };
+    }
+
+    /*
+     * 播放状态与循环模式。
+     *
+     * 座位上的播放页把它们指向房间而不是本地播放器（见 `useTrack` 的
+     * `shownPlaying` / `currentMode`），所以这两个字段必须跟着快照走，
+     * 否则弹窗里的播放/暂停图标和模式图标会停在默认值上。
+     *
+     * `room.playing` 是从 `playback` 派生的 computed，只能通过给 `playback`
+     * 赋值来更新。这里造一个最小对象：播放页只用 `playing` 和 `mode`，
+     * 房间的曲目信息走 `player` 那条线，不需要在这里重复一份。
+     */
+    const prevPlayback = room.playback;
+    if (
+      !prevPlayback ||
+      prevPlayback.playing !== snap.room.playing ||
+      prevPlayback.mode !== snap.room.mode
+    ) {
+      room.playback = {
+        index: prevPlayback?.index ?? 0,
+        playing: snap.room.playing,
+        position: prevPlayback?.position ?? 0,
+        positionAt: prevPlayback?.positionAt ?? 0,
+        duration: prevPlayback?.duration ?? 0,
+        track: prevPlayback?.track ?? null,
+        mode: snap.room.mode,
+      };
+    }
+
+    /*
+     * 输出镜像。
+     *
+     * 内容没变就不换引用：每 250ms 一拍都是新对象，直接赋值会让
+     * `OutputHub` 的 computed 每拍失效一次。
+     */
+    const next = snap.output;
+    if (next) {
+      const prev = outputMirror.value;
+      /*
+       * 比对要覆盖**所有**字段。漏掉哪一个，那个字段就永远停在首次快照的
+       * 值上——会员请求就是这么漏掉的：它后来才有值，但比较里没它，
+       * 引用一直不换，`shareRequests` 就永远是那个空数组。
+       */
+      const sameRequests =
+        prev !== null &&
+        prev.shareRequests?.length === next.shareRequests?.length &&
+        (next.shareRequests ?? []).every((item, i) => {
+          const before = prev.shareRequests?.[i];
+          return (
+            before?.platform === item.platform && before?.requestedBy === item.requestedBy
+          );
+        });
+
+      if (
+        !prev ||
+        !sameRequests ||
+        prev.cast.length !== next.cast.length ||
+        prev.followers.length !== next.followers.length ||
+        prev.following?.id !== next.following?.id ||
+        prev.cast.some(
+          (item, i) => item.id !== next.cast[i]?.id || item.label !== next.cast[i]?.label,
+        ) ||
+        prev.followers.some(
+          (item, i) => item.id !== next.followers[i]?.id || item.label !== next.followers[i]?.label,
+        )
+      ) {
+        outputMirror.value = next;
+      }
+    }
 
     /*
      * 锚点更新：播放中不让位置回退。
@@ -214,6 +323,57 @@ export function initNowPlayingRemote(): void {
   };
 
   player.attachAnalyser = (): AnalyserNode | null => null;
+
+  /* ---- 一起听的播放动作同样「出嘴不出手」 ----
+   *
+   * 座位在本窗口时，`useTransport` 走的是 `room.*` 而不是 `player.*`：
+   * 房间的播放由服务端权威维护，得发回主窗口让它去调接口。
+   *
+   * 这几个方法原先没被覆写，于是弹窗里点切歌 / 暂停会去调这个进程里那份
+   * 没建立连接的 room store——请求发不出去，按钮就成了死键。
+   */
+
+  room.toggle = (): void => {
+    anchorPlaying = !anchorPlaying;
+    anchorAt = performance.now();
+    player.playing = anchorPlaying;
+    send({ type: 'toggle' });
+  };
+
+  room.next = (): void => {
+    anchorTime = 0;
+    anchorAt = performance.now();
+    send({ type: 'next' });
+  };
+
+  room.prev = (): void => {
+    anchorTime = 0;
+    anchorAt = performance.now();
+    send({ type: 'prev' });
+  };
+
+  room.seek = (seconds: number): void => {
+    anchorTime = seconds;
+    anchorAt = performance.now();
+    player.currentTime = seconds;
+    send({ type: 'seek', seconds });
+  };
+
+  room.cycleMode = (): void => {
+    send({ type: 'cycleMode' });
+  };
+
+  room.playAt = (at: number): void => {
+    player.index = at;
+    anchorTime = 0;
+    anchorPlaying = true;
+    anchorAt = performance.now();
+    send({ type: 'playAt', index: at });
+  };
+
+  room.removeAt = (at: number): void => {
+    send({ type: 'removeFromQueueAt', index: at });
+  };
 
   /* ---- 壳层 UI：换样式同步回主窗口；「收起」（封面点击 / Esc）就是关掉自己 ----
    * 左上角的「缩回播放器」按钮不走这里：它发 popIn 命令（见 NowPlayingTopActions）。 */

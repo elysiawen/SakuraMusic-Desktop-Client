@@ -2287,6 +2287,27 @@ export const usePlayerStore = defineStore('player', () => {
   }
 
   /**
+   * 只改本机音量，**不**下发给投送设备。
+   *
+   * 给「另一台设备在设备卡片上单独调我这台的音量」用（见 devices store 的
+   * `case 'volume'`）。那条命令的意思是「把**这一台**的音量设成 X」，
+   * 用 `setVolume` 会连投送目标一起调——本机若正在投送到别的设备，
+   * 用户只动了一张卡片，其它设备的声音也跟着变了。
+   *
+   * 所以这里绕开 `remote` 分支，只写本地元素和状态。
+   */
+  function setLocalVolumeOnly(value: number): void {
+    const next = Math.min(1, Math.max(0, value));
+    volume.value = next;
+
+    const element = ensureAudio();
+    element.volume = next;
+    if (next > 0 && element.muted) element.muted = false;
+    muted.value = element.muted;
+    persistSoon();
+  }
+
+  /**
    * 微调播放速率（跟随同步用）。
    *
    * 小偏差靠 1±0.05 追比 seek 便宜得多：seek 要重新缓冲、会卡一下，而 ±5% 在
@@ -2767,6 +2788,7 @@ export const usePlayerStore = defineStore('player', () => {
     toggle,
     seek,
     setVolume,
+    setLocalVolumeOnly,
     setPlaybackRate,
     toggleMute,
     setMode,

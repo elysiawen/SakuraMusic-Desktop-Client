@@ -214,6 +214,16 @@ html.has-popover .drag {
   color: var(--text);
 }
 
+/*
+ * 这里不定义 `.btn-icon.is-active`。
+ *
+ * 播放条和队列按钮各有自己的选中态（PlayerBar / QueueButton 里各自写着，
+ * 配色和语义都不一样）。在全局加一条会把它们一起改掉——播放模式、音量
+ * 那些按钮本来不表示「选中」，却会跟着亮起来。
+ *
+ * 顶栏需要的那套写在 TitleBar.vue 自己的 scoped 里。
+ */
+
 .btn-icon:active:not(:disabled) {
   transform: scale(0.94);
 }

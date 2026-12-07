@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import type { EntitlementPlatform } from '@/api/rooms';
 import AppIcon from '@/components/common/AppIcon.vue';
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue';
+import ShareConfirmModal from '@/components/room/ShareConfirmModal.vue';
 import { useToast } from '@/composables/useToast';
 import { useAuthStore } from '@/stores/auth';
 import { usePlayerStore } from '@/stores/player';
@@ -222,7 +223,6 @@ const shareStatus = computed(() => {
 
 /** 等待我确认的平台（弹窗展示风险告知）。 */
 const shareConfirm = ref<EntitlementPlatform | null>(null);
-const confirmLabel = computed(() => (shareConfirm.value ? PLATFORM_LABEL[shareConfirm.value] : ''));
 
 /**
  * 切换某平台的权益归属。
@@ -565,31 +565,11 @@ onBeforeUnmount(() => {
     </template>
 
     <!-- 借用会员的风险由被借用的一方承担：确认前把后果逐条说清。 -->
-    <Teleport to="body">
-      <div v-if="shareConfirm" class="share-mask" @click.self="shareConfirm = null">
-        <div class="share-modal" role="dialog" aria-modal="true">
-          <header class="share-modal-head">
-            <p class="eyebrow">会员共享</p>
-            <h2>把{{ confirmLabel }}的会员借给 TA？</h2>
-          </header>
-
-          <p class="share-modal-desc">同意后，TA 会用你的会员权益播放这一平台的歌。</p>
-
-          <ul class="share-points">
-            <li class="danger">可能违反平台协议，账号被限制或封禁</li>
-            <li>TA 的播放会记在你账号的播放记录里</li>
-            <li>会占用你账号的并发设备数</li>
-          </ul>
-
-          <p class="share-modal-note">随时可以切回「各自」，或退出房间来终止。</p>
-
-          <footer class="share-modal-foot">
-            <button type="button" class="mini" @click="shareConfirm = null">取消</button>
-            <button type="button" class="mini primary" @click="confirmShare">同意共享</button>
-          </footer>
-        </div>
-      </div>
-    </Teleport>
+    <ShareConfirmModal
+      :platform="shareConfirm"
+      @cancel="shareConfirm = null"
+      @confirm="confirmShare"
+    />
 
     <!-- 解散房间：双方都会退出，用统一的确认弹窗而不是就地二次点击。 -->
     <ConfirmDialog
@@ -1485,94 +1465,6 @@ onBeforeUnmount(() => {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-/* ---------------- 风险告知弹窗 ---------------- */
-
-.share-mask {
-  position: fixed;
-  z-index: var(--z-overlay);
-  display: grid;
-  inset: 0;
-  place-items: center;
-  padding: 24px;
-  background: color-mix(in srgb, var(--bg) 62%, transparent);
-  backdrop-filter: blur(6px);
-}
-
-.share-modal {
-  display: flex;
-  width: min(420px, 100%);
-  flex-direction: column;
-  gap: 12px;
-  padding: 20px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-xl);
-  background: var(--surface-strong);
-  box-shadow: var(--shadow-lg);
-  animation: fade-up var(--dur) var(--ease);
-}
-
-.share-modal h2 {
-  margin-top: 3px;
-  font-size: 16px;
-  font-weight: 750;
-}
-
-.share-modal-desc {
-  margin: 0;
-  color: var(--text-muted);
-  font-size: 12px;
-  line-height: 1.7;
-}
-
-.share-points {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-
-.share-points li {
-  position: relative;
-  padding-left: 14px;
-  color: var(--text-muted);
-  font-size: 11.5px;
-  line-height: 1.6;
-}
-
-.share-points li::before {
-  position: absolute;
-  top: 6px;
-  left: 2px;
-  width: 4px;
-  height: 4px;
-  border-radius: 50%;
-  background: var(--border-strong);
-  content: '';
-}
-
-.share-points li.danger {
-  color: #e0453a;
-}
-
-.share-points li.danger::before {
-  background: #e0453a;
-}
-
-.share-modal-note {
-  margin: 0;
-  color: var(--text-faint);
-  font-size: 10.5px;
-  line-height: 1.6;
-}
-
-.share-modal-foot {
-  display: flex;
-  justify-content: flex-end;
-  gap: 8px;
 }
 
 /* ---------------- 响应式 ---------------- */

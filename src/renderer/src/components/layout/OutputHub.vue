@@ -1,271 +1,189 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue';
-import { useRouter } from 'vue-router';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import AppIcon from '@/components/common/AppIcon.vue';
-import type { RemoteDevice } from '@/api/connect';
-import { useDevicesStore } from '@/stores/devices';
-import { usePlayerStore } from '@/stores/player';
-import { useRoomStore } from '@/stores/room';
-import { isGroupOutput } from '@/stores/lan/fanout';
+import ShareConfirmModal from '@/components/room/ShareConfirmModal.vue';
+import { useOutputHub } from '@/composables/useOutputHub';
+import type { NowPlayingOutputSnapshot } from '@/nowPlaying/types';
 import { cachedImage } from '@/utils/cacheImage';
 
 /**
- * 顶栏中部的「正在发生的事」。
+ * 顶栏那颗「正在发生的事」胶囊。
  *
- * 四类状态收在这里，因为它们回答的是同一个问题——「声音现在还在别处吗」：
+ * 纯展示组件：状态与动作全在 `useOutputHub` 里，这里只负责画。
+ * 两个宿主共用它——主窗口顶栏，以及全屏播放页左上角。
  *
- * - **投送**：本机的声音送去了局域网设备（DLNA / MiPlay，对端不需要装客户端）
- * - **我在跟随**：本机在镜像同账号另一台设备的播放
- * - **跟随我**：同账号的另一台设备在镜像本机的播放
- * - **一起听**：和另一个人在同一个房间里同步播放
- *
- * 前两类是 `devices` store 的「同账号设备同步」；最后一个是 `room` store
- * 的房间，是两个人各自坐在自己机器上听，和账号内多设备是两套东西。
- *
- * 可以同时存在，所以不是互斥开关，而是一组条目。
- *
- * ## 交互
+ * 四类状态（投送 / 我在跟随 / 跟随我 / 一起听）可以同时存在，
+ * 所以是一组条目而不是互斥开关：
  *
  * - 点胶囊：全部断开
  * - 悬停：展开下拉，逐条列出设备，每条右侧有单独断开
- * - 一起听另有自己的徽标（两个头像 + 回形针），悬停展开两人对置的悬浮窗，
- *   那套直接沿用全屏播放页 `TopActions.vue` 的样式与信息口径
+ * - 一起听另有自己的徽标（两个头像 + 回形针），悬停展开两人对置的悬浮窗
  */
-
-const devices = useDevicesStore();
-const player = usePlayerStore();
-const room = useRoomStore();
-const router = useRouter();
-
-/** 下拉展开状态：悬停或键盘聚焦时开。 */
-const open = ref(false);
-
 /**
- * 正在投送的设备。
+ * `tone` 只影响下拉与悬浮窗的配色：全屏播放页的深色舞台样式（沉浸/雾笺/
+ * 绘光/町景）上要盖深色浮层，否则半透明的玻璃底会透出背后的封面。
  *
- * 单设备时 `remote` 就是普通输出，只有 `label`；多设备时是 `GroupOutput`，
- * 才有 `children` 可以逐台取名字。
+ * `inline` 决定根元素怎么定位：
+ * - `false`（主窗口顶栏）：绝对定位居中在标题栏中部，和搜索框、账户区分开
+ * - `true`（播放页左上角）：跟着父级 flex 流走，因为那边本来就是一条按钮队列
+ *
+ * `mirror` 是弹出式播放窗口专用的输出镜像。那个窗口是独立渲染进程，
+ * 拿不到 `player.remote` 和 `devices` store，由主窗口算好推过来。
+ *
+ * `remote` 显式说明「我是弹窗那一侧」，不要靠 `mirror` 有没有值去猜：
+ * 快照到达前它是 `null`，那时仍然是弹窗，断开动作照样要转发回主窗口。
+ *
+ * `autoSuppressed` 为真时不自动弹出会员请求的悬浮窗。顶栏和全屏播放页
+ * 各挂一个，两边读同一份请求，不压就会同时弹两个框。
  */
-const castTargets = computed<{ id: string; label: string }[]>(() => {
-  const output = player.remote;
-  if (!output) return [];
-  if (isGroupOutput(output)) {
-    return output.children
-      .filter((child) => child.alive !== false)
-      .map((child) => ({ id: child.id, label: child.label }));
-  }
-  return output.targets.map((id) => ({ id, label: output.label }));
-});
-
-/** 本机正在跟随的那台设备。 */
-const followingDevice = computed(() => {
-  const id = devices.following;
-  if (!id) return null;
-  const device = devices.devices.find((item) => item.deviceId === id);
-  return { id, label: device?.name ?? '另一台设备' };
-});
-
-/* ---------------- 一起听 ---------------- */
-
-/**
- * 一起听徽标的显示条件：**占着席位**才算。
- *
- * 和全屏播放页 `TopActions.vue` 同一口径（`room.seatActive`）：旁观设备上
- * 播放归自己，房间只是「显示出来」，不该在顶栏冒充「本机在和大家一起听」。
- */
-const inRoom = computed(() => room.seatActive);
-
-/** 头像取昵称首字兜底（对方没设置头像时）。 */
-function initial(nickname: string): string {
-  return nickname.trim().slice(0, 1) || '友';
-}
-
-const partnerOnline = computed(() => room.partner?.online === true);
-
-/**
- * 秒 → 「30 分钟」/「7 小时 11 分钟」。
- *
- * 这是悬浮窗里的时长口径，不是播放进度那种 0:30，所以单独一个函数。
- */
-function formatSpan(seconds: number): string {
-  const total = Math.max(0, Math.floor(seconds));
-  if (total < 60) return '不到 1 分钟';
-  const hours = Math.floor(total / 3600);
-  const minutes = Math.floor((total % 3600) / 60);
-  if (hours === 0) return `${minutes} 分钟`;
-  return minutes > 0 ? `${hours} 小时 ${minutes} 分钟` : `${hours} 小时`;
-}
-
-/** 悬浮窗里的两段时长：本次 / 累计，悬停期间每秒跟一下。 */
-const roomTick = ref(0);
-const tipSession = computed(() => {
-  void roomTick.value;
-  return formatSpan(room.togetherSessionLive());
-});
-const tipTotal = computed(() => {
-  void roomTick.value;
-  return formatSpan(room.togetherLive());
-});
-
-const tipOpen = ref(false);
-let tipTimer: number | undefined;
-
-function showTip(): void {
-  tipOpen.value = true;
-  if (tipTimer !== undefined) return;
-  // 时长是按秒走的，悬停期间自己跟一下，别等下一次房间快照。
-  tipTimer = window.setInterval(() => {
-    roomTick.value += 1;
-  }, 1000);
-}
-
-function hideTip(): void {
-  tipOpen.value = false;
-  if (tipTimer === undefined) return;
-  window.clearInterval(tipTimer);
-  tipTimer = undefined;
-}
-
-/** 点徽标去一起听页面：和全屏播放页那个徽标同一个去处。 */
-function openTogether(): void {
-  void router.push('/together');
-}
-
-/**
- * 正在跟随本机的设备。
- *
- * 判据是对端上报的状态里 `following === 本机 id`——每台设备都会把
- * 「我在跟着谁」写进自己的广播（见 `devices.ts` 的 snapshot），所以
- * 这里读到的就是对方亲口说的。
- *
- * 离线的不列：它连不上，写在这里只会让人以为还在同步。
- */
-const followers = computed(() => {
-  // 没连上时 selfId 是空串，`following === ''` 会误匹配，先挡掉。
-  if (!devices.selfId) return [];
-  return devices.others.filter(
-    (device) => device.online && device.state?.following === devices.selfId,
-  );
-});
-
-/** 胶囊上的一句话：数量多于一个时只说「几台」。 */
-const summary = computed(() => {
-  const parts: string[] = [];
-  if (castTargets.value.length === 1) parts.push(`投送到 ${castTargets.value[0].label}`);
-  else if (castTargets.value.length > 1) parts.push(`${castTargets.value.length} 台设备投送中`);
-  if (followers.value.length === 1) parts.push(`${followers.value[0].name} 正在跟随`);
-  else if (followers.value.length > 1) parts.push(`${followers.value.length} 台设备正在跟随我`);
-  if (followingDevice.value) parts.push(`正在跟随 ${followingDevice.value.label}`);
-  return parts.join(' · ');
-});
-
-/**
- * 有没有东西要显示。
- *
- * 一起听也算——它虽然是独立徽标，但同样挂在这个容器里，容器不显示它就没了。
- */
-const visible = computed(
-  () =>
-    castTargets.value.length > 0 ||
-    followers.value.length > 0 ||
-    followingDevice.value !== null ||
-    inRoom.value,
+const props = withDefaults(
+  defineProps<{
+    tone?: 'auto' | 'dark';
+    inline?: boolean;
+    /** 自己是弹出窗口：一切真实输出都在主窗口，只读 `mirror`、断开走命令。 */
+    remote?: boolean;
+    mirror?: NowPlayingOutputSnapshot | null;
+    /** 自己被盖住了（全屏播放页打开时的顶栏）：不自动弹会员请求。 */
+    autoSuppressed?: boolean;
+  }>(),
+  { tone: 'auto', inline: false, remote: false, mirror: null, autoSuppressed: false },
 );
 
-/**
- * 下拉里的条目总数：投送、跟随本机、自己跟随。
- *
- * **不算一起听**：它在下拉里没有行（单独一个徽标，悬浮窗也是自己的），
- * 算进来会让「只有一起听 + 一台投送」时莫名其妙地展开下拉。
- */
-const totalCount = computed(
-  () => castTargets.value.length + followers.value.length + (followingDevice.value ? 1 : 0),
-);
+const mirrorRef = computed<NowPlayingOutputSnapshot | null>(() => props.mirror);
+const suppressedRef = computed(() => props.autoSuppressed);
+const hub = useOutputHub(props.remote ? mirrorRef : undefined, suppressedRef);
+
+const {
+  room,
+  castTargets,
+  followingDevice,
+  followers,
+  inRoom,
+  partnerOnline,
+  shareRequests,
+  PLATFORM_LABEL,
+  askShare,
+  confirmShare,
+  cancelShare,
+  shareConfirm,
+  rejectShare,
+  initial,
+  tipSession,
+  tipTotal,
+  tipOpen,
+  showTip,
+  hideTip,
+  openTogether,
+  summary,
+  showChip,
+  expandable,
+  visible,
+  detachAll,
+  detachCast,
+  stopFollower,
+  stopFollowing,
+  open,
+  show,
+  hide,
+} = hub;
+
+/** 深色浮层：`tone="dark"` 固定深色，`auto` 跟随全局主题。 */
+const popDark = props.tone === 'dark';
+
+/* ---------------- 浮层定位 ---------------- */
+
+const castRef = ref<HTMLElement | null>(null);
+const popRef = ref<HTMLElement | null>(null);
+const togetherRef = ref<HTMLElement | null>(null);
+const tipRef = ref<HTMLElement | null>(null);
+
+const popStyle = ref<Record<string, string>>({});
+const tipStyle = ref<Record<string, string>>({});
 
 /**
- * 只有一个设备时不展开下拉。
+ * 把一个浮层摆到锚点正下方，并夹进视口。
  *
- * 只有一条时下拉里就一行，和胶囊上写的是同一句话，展开纯属多余；
- * 而且那一行唯一的操作（断开）点胶囊本身也能做。两个以上才需要「看是哪几台」。
- */
-const expandable = computed(() => totalCount.value > 1);
-
-/** 胶囊本体有没有内容：只有一起听时它不出现（那件事由徽标表达）。 */
-const showChip = computed(() => totalCount.value > 0);
-
-/*
- * 不需要「能不能断开」的判断：胶囊显示出来就意味着至少有一类状态，
- * 而三类都有自己的断开方式（见 `detachAll`）。所以它永远可点。
- */
-
-/**
- * 点胶囊：全部断开。
+ * 为什么不用纯 CSS 的 `left: 50%` + `translateX(-50%)`：
+ * 悬浮窗宽 272px，居中要求锚点左右各留 136px。播放页的徽标贴在左上角、
+ * 主窗口的胶囊也可能被挤到边上，这时它有一半会跑到窗口外被裁掉。
  *
- * 三类状态各自有断开方式，都算「全部」：
- * - 投送 → `detachRemote`（本机接着放）
- * - 跟随本机 → 逐台发 `unfollow`
- * - 本机跟随别人 → 自己停止跟随
- *
- * 一起听不在内：那是房间，断它等于退房，语义完全不同，走悬浮窗那边的入口。
+ * 所以按锚点实际位置算一次，优先居中对齐，碰到哪边就越界改贴边，
+ * 至少保证整块可见。`fixed` 定位顺带避开祖先的 `overflow` 裁剪。
  */
-function detachAll(): void {
-  if (castTargets.value.length > 0) void player.detachRemote(true);
-  for (const follower of followers.value) void devices.cancelFollow(follower);
-  if (followingDevice.value) devices.stopFollowing();
+function placeBelow(
+  anchor: HTMLElement | null,
+  panel: HTMLElement | null,
+  fallbackWidth: number,
+): Record<string, string> {
+  if (!anchor) return {};
+  const rect = anchor.getBoundingClientRect();
+  /*
+   * 全 0 说明锚点还没完成布局（`display: none` 期间、或组件刚挂载）。
+   * 这时算出来会是负坐标，浮层直接飞到窗口外，不如先不动——
+   * 下一帧的 `resize` 或下一次打开会补上。
+   */
+  if (rect.width === 0 && rect.height === 0) return {};
+
+  // 首帧（Transition 刚插入）可能还没量到宽度，退回调用方给的默认值。
+  const width = panel?.offsetWidth || fallbackWidth;
+  const margin = 8;
+  const viewport = document.documentElement.clientWidth;
+
+  let left = rect.left + rect.width / 2 - width / 2;
+  const maxLeft = viewport - width - margin;
+  if (left > maxLeft) left = maxLeft;
+  if (left < margin) left = margin;
+
+  return { position: 'fixed', top: `${rect.bottom + 8}px`, left: `${left}px` };
 }
 
-/** 断开单台投送设备：还有别的设备时只停这一台。 */
-function detachCast(id: string): void {
-  void player.removeRemoteTarget(id);
+function placePop(): void {
+  popStyle.value = placeBelow(castRef.value, popRef.value, 220);
 }
 
-/** 请某台设备停止跟随本机。 */
-function stopFollower(device: RemoteDevice): void {
-  void devices.cancelFollow(device);
-}
-
-/** 本机停止跟随别人。 */
-function stopFollowing(): void {
-  devices.stopFollowing();
+function placeTip(): void {
+  tipStyle.value = placeBelow(togetherRef.value, tipRef.value, 272);
 }
 
 /*
- * 悬停展开的宽限期。
+ * 定位必须和「打开」在同一次渲染里完成。
  *
- * 鼠标从胶囊移向下拉时中间会经过几像素的间隙，直接收起会让下拉「够不着」。
- * 留一小段延迟，指针进到下拉里就取消收起。
+ * 之前是先 `tipOpen = true`、等 `nextTick` 再算位置，于是浮层会先以
+ * **没有 position/top/left** 的状态渲染一帧——那一帧它按普通文档流排，
+ * 跑到左上角去、被窗口裁掉一半（就是那个「第一次移上去位置是错的」）。
+ * 鼠标移开再移上去时 `tipStyle` 已经算过了，所以看起来又正常。
+ *
+ * 用 `flush: 'sync'` 让回调在 `tipOpen` 赋值的那一刻同步执行：锚点（徽标）
+ * 一直都在，量得到；宽度有 fallback（就是 CSS 里写死的那个值），不需要
+ * 等浮层渲染出来再量。这样样式和显示同一次更新，不会出现中间态。
  */
-let closeTimer: number | undefined;
+watch(
+  open,
+  (value) => {
+    if (value) placePop();
+  },
+  { flush: 'sync' },
+);
 
-function show(): void {
-  if (closeTimer !== undefined) {
-    window.clearTimeout(closeTimer);
-    closeTimer = undefined;
-  }
-  // 只有一台时不展开：胶囊本身已经说清楚了。
-  if (!expandable.value) return;
-  open.value = true;
+watch(
+  tipOpen,
+  (value) => {
+    if (value) placeTip();
+  },
+  { flush: 'sync' },
+);
+
+function replaceAll(): void {
+  placePop();
+  placeTip();
 }
 
-function hide(): void {
-  if (closeTimer !== undefined) window.clearTimeout(closeTimer);
-  closeTimer = window.setTimeout(() => {
-    open.value = false;
-    closeTimer = undefined;
-  }, 140);
-}
+onMounted(() => {
+  window.addEventListener('resize', replaceAll);
+});
 
 onBeforeUnmount(() => {
-  if (closeTimer !== undefined) window.clearTimeout(closeTimer);
-  if (tipTimer !== undefined) window.clearInterval(tipTimer);
-});
-
-/*
- * 设备从多台减到一台（断掉其中一台）时，下拉已经没内容可列了。
- * 直接收起，别留一个空壳浮在那里。
- */
-watch(expandable, (can) => {
-  if (!can) open.value = false;
+  window.removeEventListener('resize', replaceAll);
 });
 </script>
 
@@ -273,6 +191,7 @@ watch(expandable, (can) => {
   <div
     v-if="visible"
     class="output-hub no-drag"
+    :class="{ 'is-inline': props.inline }"
     @mouseenter="show"
     @mouseleave="hide"
     @focusin="show"
@@ -282,7 +201,7 @@ watch(expandable, (can) => {
       胶囊和它的下拉包在一起：下拉锚定的是这颗胶囊，不是整个 hub。
       hub 里并排放着一起听徽标，若让下拉相对 hub 居中，它会偏向两个元素的中点。
     -->
-    <div v-if="showChip" class="hub-cast">
+    <div v-if="showChip" ref="castRef" class="hub-cast">
       <button type="button" class="output-chip" title="点击断开全部" @click="detachAll">
         <span class="output-dot" />
         <AppIcon name="cast" :size="11" />
@@ -294,8 +213,18 @@ watch(expandable, (can) => {
         </template>
       </button>
 
-      <Transition name="hub-pop">
-        <div v-if="open && expandable" class="output-pop popover" @pointerdown.stop>
+      <Teleport to="body">
+        <Transition name="hub-pop">
+          <div
+            v-if="open && expandable"
+            ref="popRef"
+            class="output-pop popover"
+            :class="{ 'is-dark': popDark }"
+            :style="popStyle"
+            @pointerdown.stop
+            @mouseenter="show"
+            @mouseleave="hide"
+          >
         <!-- 投送中的设备：逐台可断 -->
         <template v-if="castTargets.length">
           <p class="eyebrow">投送中</p>
@@ -315,15 +244,15 @@ watch(expandable, (can) => {
 
         <!-- 跟随本机的设备 -->
         <template v-if="followers.length">
-          <p class="eyebrow">正在跟随我</p>
-          <div v-for="follower in followers" :key="`follow-${follower.deviceId}`" class="output-row">
+          <p class="eyebrow">跟随我的设备</p>
+          <div v-for="follower in followers" :key="`follow-${follower.id}`" class="output-row">
             <span class="row-dot is-follow" />
-            <span class="row-name">{{ follower.name }}</span>
+            <span class="row-name">{{ follower.label }}</span>
             <button
               type="button"
               class="row-action"
               title="让它停止跟随"
-              @click="stopFollower(follower)"
+              @click="stopFollower(follower.id)"
             >
               <AppIcon name="close" :size="11" />
             </button>
@@ -332,7 +261,7 @@ watch(expandable, (can) => {
 
         <!-- 本机在跟随别人 -->
         <template v-if="followingDevice">
-          <p class="eyebrow">正在跟随</p>
+          <p class="eyebrow">我跟随的设备</p>
           <div class="output-row">
             <span class="row-dot is-follow" />
             <span class="row-name">{{ followingDevice.label }}</span>
@@ -342,7 +271,8 @@ watch(expandable, (can) => {
           </div>
         </template>
         </div>
-      </Transition>
+        </Transition>
+      </Teleport>
     </div>
 
     <!--
@@ -351,6 +281,7 @@ watch(expandable, (can) => {
     -->
     <span v-if="inRoom" class="hub-together-wrap" @mouseenter="showTip" @mouseleave="hideTip">
       <button
+        ref="togetherRef"
         type="button"
         class="hub-together"
         aria-haspopup="true"
@@ -378,8 +309,18 @@ watch(expandable, (can) => {
       </button>
 
       <!-- 悬浮窗：两人对置 + 链接状态 + 本次/累计时长 -->
-      <Transition name="hub-tip">
-        <span v-if="tipOpen" class="hub-tip popover" role="tooltip">
+      <Teleport to="body">
+        <Transition name="hub-tip">
+          <span
+            v-if="tipOpen"
+            ref="tipRef"
+            class="hub-tip popover"
+            :class="{ 'is-dark': popDark }"
+            :style="tipStyle"
+            role="tooltip"
+            @mouseenter="showTip"
+            @mouseleave="hideTip"
+          >
           <span class="hub-tip-pair">
             <span class="hub-tip-side">
               <span class="hub-tip-avatar is-me">
@@ -435,14 +376,55 @@ watch(expandable, (can) => {
               <b>{{ tipTotal }}</b>
             </span>
           </span>
+
+          <!--
+            会员借用请求：对方想用我的会员，等我点头。
+            放在一起听悬浮窗里而不是另开一颗胶囊——这条请求只可能出现在房间里，
+            而房间一定显示着这个徽标，挂在这里就不用多占顶栏一个位置。
+          -->
+          <span v-if="shareRequests.length" class="hub-tip-requests">
+            <span
+              v-for="item in shareRequests"
+              :key="`share-${item.platform}`"
+              class="hub-tip-request"
+            >
+              <span class="hub-tip-request-text">
+                <AppIcon name="alert" :size="12" />
+                {{ room.partner?.nickname ?? 'TA' }} 想用你的{{ PLATFORM_LABEL[item.platform] }}会员
+              </span>
+              <span class="hub-tip-request-actions">
+                <button
+                  type="button"
+                  class="hub-tip-button is-primary"
+                  @click="askShare(item.platform)"
+                >
+                  同意
+                </button>
+                <button type="button" class="hub-tip-button" @click="rejectShare(item.platform)">
+                  拒绝
+                </button>
+              </span>
+            </span>
+          </span>
         </span>
-      </Transition>
+        </Transition>
+      </Teleport>
     </span>
+
+    <!-- 借用会员的确认框：和一起听页面用的是同一个组件，措辞只该有一套。 -->
+    <ShareConfirmModal
+      :platform="shareConfirm"
+      @cancel="cancelShare"
+      @confirm="confirmShare"
+    />
   </div>
 </template>
 
 <style scoped>
-/* 居中在顶栏中部；顶栏是 drag 区，这里必须自己声明可交互。 */
+/*
+ * 默认（主窗口顶栏）：绝对定位居中在标题栏中部，避开搜索框和账户区。
+ * 顶栏是 drag 区，`no-drag` 在模板上声明。
+ */
 .output-hub {
   position: absolute;
   left: 50%;
@@ -451,6 +433,13 @@ watch(expandable, (can) => {
   gap: 8px;
   z-index: 4;
   transform: translateX(-50%);
+}
+
+/* 播放页左上角：跟着父级 flex 流走，不需要那套居中定位。 */
+.output-hub.is-inline {
+  position: static;
+  z-index: auto;
+  transform: none;
 }
 
 /* 胶囊和它的下拉的定位上下文：下拉锚在这颗胶囊上，不是整个 hub。 */
@@ -533,19 +522,28 @@ watch(expandable, (can) => {
 .hub-pop-enter-from,
 .hub-pop-leave-to {
   opacity: 0;
-  transform: translateX(-50%) translateY(-6px);
+  /* 只做纵向位移：横轴由脚本按视口算好，再叠 translateX 会把它推歪。 */
+  transform: translateY(-6px);
 }
 
+/*
+ * 定位（`top` / `left`）由脚本按锚点实际位置算，见 `placeBelow`：
+ * 纯 CSS 的居中在胶囊贴边时会有一半跑出窗口。
+ *
+ * `position: fixed` 必须写在这里兜底：脚本算出来的样式是后注入的，
+ * 少了这一条，浮层在那一瞬间会按普通文档流排，跑到左上角去。
+ *
+ * 它 Teleport 到了 body：`.output-hub` 带 `transform`，那会成为 fixed 的
+ * 包含块，让脚本算的视口坐标全部错位。
+ */
 .output-pop {
-  position: absolute;
-  top: calc(100% + 6px);
-  left: 50%;
+  position: fixed;
+  z-index: var(--z-overlay);
   display: flex;
   width: 220px;
   flex-direction: column;
   gap: 2px;
   padding: 8px;
-  transform: translateX(-50%);
 }
 
 .eyebrow {
@@ -614,6 +612,89 @@ watch(expandable, (can) => {
 .row-action:hover {
   background: color-mix(in srgb, #ef4444 14%, transparent);
   color: #ef4444;
+}
+
+/* ---------------- 会员借用请求 ---------------- */
+
+/*
+ * 待确认的请求块。
+ *
+ * 挂在一起听悬浮窗底部：这条请求只可能出现在房间里，而房间一定显示着
+ * 一起听徽标，所以不用另开一颗胶囊去占顶栏。
+ *
+ * 上方画一条分隔线，和「本次 / 累计」那两行时长分开——
+ * 那是只读信息，这是要动手的。
+ */
+.hub-tip-requests {
+  display: flex;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+  flex-direction: column;
+  gap: 8px;
+}
+
+.hub-tip-request {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.hub-tip-request-text {
+  display: flex;
+  /* 文案折行时图标留在第一行，不要被拉到两行中间。 */
+  align-items: flex-start;
+  gap: 5px;
+  color: #f59e0b;
+  font-size: 11.5px;
+  line-height: 1.35;
+  /* 昵称 + 平台名可能很长，允许折行，别撑破 272px 的浮层。 */
+  white-space: normal;
+  word-break: break-word;
+}
+
+/* 图标不参与压缩，否则长昵称会把它挤成一条线。 */
+.hub-tip-request-text :deep(svg) {
+  flex: none;
+  margin-top: 1px;
+}
+
+.hub-tip-request-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.hub-tip-button {
+  flex: 1;
+  padding: 4px 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--text-muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  transition:
+    background var(--dur-fast) var(--ease),
+    border-color var(--dur-fast) var(--ease),
+    color var(--dur-fast) var(--ease);
+}
+
+.hub-tip-button:hover {
+  border-color: var(--border-strong);
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+/* 同意是主操作：主题色实心，和一起听页面里那个 primary 按钮一致。 */
+.hub-tip-button.is-primary {
+  border-color: transparent;
+  background: var(--accent);
+  color: var(--accent-contrast);
+}
+
+.hub-tip-button.is-primary:hover {
+  border-color: transparent;
+  background: color-mix(in srgb, var(--accent) 84%, #000);
+  color: var(--accent-contrast);
 }
 
 /* ---------------- 一起听徽标 ---------------- */
@@ -701,21 +782,34 @@ watch(expandable, (can) => {
 /* ---------------- 一起听悬浮窗 ---------------- */
 
 /*
- * 和 .popover 一样的分层背景；`pointer-events: none` 很关键——
- * 它盖在鼠标位置附近，能收到事件就会和 mouseenter/leave 打架、来回闪。
+ * 和 .popover 一样的分层背景。
+ *
+ * `position: fixed` 是兜底：脚本算出来的 `top` / `left` 是后注入的，
+ * 少了这一条，浮层在那一瞬间会按普通文档流排，跑到左上角被裁掉。
+ * 具体位置见 `placeBelow`。
+ *
+ * 浮层本体要能收鼠标（`pointer-events: auto`）：它挂在 body 上，
+ * 鼠标从徽标移下来时会先离开徽标触发一次收起，进到浮层里能取消掉。
+ * 这也是它必须 Teleport 的原因——留在 hub 里会被 `.output-hub` 的
+ * `transform` 变成 fixed 的包含块，脚本算的视口坐标全错位。
  */
 .hub-tip {
-  position: absolute;
-  top: calc(100% + 8px);
-  left: 50%;
-  z-index: 20;
+  position: fixed;
+  z-index: var(--z-overlay);
   display: flex;
   width: 272px;
   flex-direction: column;
   padding: 14px 16px 12px;
   border-radius: var(--radius-md);
-  pointer-events: none;
-  transform: translateX(-50%);
+  pointer-events: auto;
+}
+
+/*
+ * 深色舞台（沉浸/雾笺/绘光/町景）上浮层也要深色，否则半透明玻璃底
+ * 会透出背后的封面。`is-dark` 只带深色文字/边框变量，在线点用深色场景的绿。
+ */
+.hub-tip.is-dark {
+  --success: var(--dark-success);
 }
 
 .hub-tip-pair {
@@ -856,6 +950,7 @@ watch(expandable, (can) => {
 .hub-tip-enter-from,
 .hub-tip-leave-to {
   opacity: 0;
-  transform: translateX(-50%) translateY(-4px);
+  /* 只做纵向位移：横轴由脚本按视口算好，再叠 translateX 会把它推歪。 */
+  transform: translateY(-4px);
 }
 </style>

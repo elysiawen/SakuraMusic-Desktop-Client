@@ -1,6 +1,41 @@
-import { computed, ref } from 'vue';
+import { computed, onBeforeUnmount, ref } from 'vue';
 import { usePlayerStore } from '@/stores/player';
 import { useRoomStore } from '@/stores/room';
+
+/**
+ * 逐帧进度时钟（模块级单例）。
+ *
+ * `useTransport` 被每个播放页样式和 `TransportBar` 各调一次，如果每个实例
+ * 都开一个 rAF，同一个窗口里会有六七个循环在跑。这里共用一份：
+ * 谁先要谁启动，引用计数归零时停掉。
+ *
+ * 为什么需要它：`preciseTime()` 是方法，内部读 `performance.now()`，
+ * 没有响应式依赖，`computed` 不会自己重算。投放时 `currentTime` 是 1.5 秒
+ * 一跳的设备采样、弹窗里是 250ms 一拍的快照，直接拿它画进度条就是一顿一顿。
+ */
+const liveTime = ref(0);
+let liveRaf = 0;
+let liveUsers = 0;
+
+function liveTick(): void {
+  const player = usePlayerStore();
+  liveTime.value = player.preciseTime();
+  liveRaf = requestAnimationFrame(liveTick);
+}
+
+function acquireLiveTime(): void {
+  liveUsers += 1;
+  if (liveRaf === 0) liveRaf = requestAnimationFrame(liveTick);
+}
+
+function releaseLiveTime(): void {
+  liveUsers -= 1;
+  if (liveUsers <= 0) {
+    liveUsers = 0;
+    cancelAnimationFrame(liveRaf);
+    liveRaf = 0;
+  }
+}
 
 /**
  * 全屏播放页四个样式共用的传输控制。
@@ -14,7 +49,11 @@ export function useTransport() {
 
   const roomSeat = computed(() => room.seatActive);
   const seekDraft = ref<number | null>(null);
-  const shownTime = computed(() => seekDraft.value ?? player.currentTime);
+
+  acquireLiveTime();
+  onBeforeUnmount(releaseLiveTime);
+
+  const shownTime = computed(() => seekDraft.value ?? liveTime.value);
   const duration = computed(() => player.duration || 0);
   const progressPercent = computed(() =>
     duration.value > 0 ? Math.min(100, (shownTime.value / duration.value) * 100) : 0,

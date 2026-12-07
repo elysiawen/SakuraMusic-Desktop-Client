@@ -1347,6 +1347,27 @@ export const useMiPlayStore = defineStore('miplay', () => {
     );
   }
   /**
+   * 只设**一台**设备的音量。
+   *
+   * 设备卡片上的滑杆走这条：用户拖的是那一张卡片，意图就是「这台声音小一点」，
+   * 不该顺带把同组的其它设备也调了。
+   *
+   * 播放条上的音量是另一回事——那是「投放这一组的整体音量」，
+   * 走上面的 `setVolume`（逐台下发，语义本来就是全体）。
+   */
+  async function setVolumeFor(id: string, level: number): Promise<void> {
+    if (!activeIds.value.includes(id)) return;
+    try {
+      await window.sakura.miplay.setVolume(id, level);
+      // 回读，别等 1.5 秒轮询：滑杆松手后数字要立刻跟上（同上一个函数）。
+      const next = await window.sakura.miplay.status(id);
+      if (next) statuses.value[id] = next;
+    } catch {
+      /* 会话可能刚好断了 */
+    }
+  }
+
+  /**
    * 设音量（所有设备）。
    *
    * 多设备时逐台下发，但**每台各自回读自己的状态**——
@@ -1484,6 +1505,7 @@ export const useMiPlayStore = defineStore('miplay', () => {
     pausePlayback,
     resumePlayback,
     setVolume,
+    setVolumeFor,
     setMuted,
     setMediaInfo,
     pollActive,

@@ -8,6 +8,7 @@ import { usePopoverDragGuard } from '@/composables/usePopoverDragGuard';
 import { useAuthStore } from '@/stores/auth';
 import { useHomeStore } from '@/stores/home';
 import { PALETTES, useThemeStore, type ThemeMode } from '@/stores/theme';
+import { useUiStore } from '@/stores/ui';
 import { useWallpaperStore } from '@/stores/wallpaper';
 import { cachedImage } from '@/utils/cacheImage';
 
@@ -16,6 +17,7 @@ const theme = useThemeStore();
 const wallpaper = useWallpaperStore();
 const auth = useAuthStore();
 const home = useHomeStore();
+const ui = useUiStore();
 const route = useRoute();
 const router = useRouter();
 
@@ -137,6 +139,14 @@ function openAccount(): void {
 function openSettings(): void {
   void router.push({ name: 'settings' });
 }
+
+/**
+ * 设置按钮的选中态。
+ *
+ * 它不像主题那样有个浮层可以判断「开着没开着」，只能看当前路由。
+ * 账户页有自己的按钮（头像那个），不在这里重复算。
+ */
+const settingsActive = computed(() => route.name === 'settings');
 
 /** 有没有设过背景图，用来在入口右侧显示状态。 */
 const hasWallpaper = computed(() => wallpaper.enabled);
@@ -307,11 +317,17 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- 中间：投放 / 一起听的状态汇总，点一下全部断开，悬停展开逐条断开 -->
-    <OutputHub />
+    <OutputHub :auto-suppressed="ui.lyricsOpen" />
 
     <div class="titlebar-actions no-drag">
       <!-- 账户：头像 + 昵称，点进去是设置里的账户信息 -->
-      <button class="account" type="button" :title="nickname" @click="openAccount">
+      <button
+        class="account"
+        type="button"
+        :title="nickname"
+        :class="{ 'is-active': route.name === 'account' }"
+        @click="openAccount"
+      >
         <span class="account-avatar">
           <img v-if="avatar" :src="avatar" alt="" />
           <template v-else>{{ initial }}</template>
@@ -326,6 +342,8 @@ onBeforeUnmount(() => {
           type="button"
           title="主题与配色"
           aria-label="主题与配色"
+          :class="{ 'is-active': paletteOpen }"
+          :aria-expanded="paletteOpen"
           @click.stop="paletteOpen = !paletteOpen"
         >
           <AppIcon name="palette" :size="17" />
@@ -406,7 +424,14 @@ onBeforeUnmount(() => {
         </Transition>
       </div>
 
-      <button class="btn-icon" type="button" title="设置" aria-label="设置" @click="openSettings">
+      <button
+        class="btn-icon"
+        type="button"
+        title="设置"
+        aria-label="设置"
+        :class="{ 'is-active': settingsActive }"
+        @click="openSettings"
+      >
         <AppIcon name="settings" :size="17" />
       </button>
 
@@ -686,8 +711,33 @@ onBeforeUnmount(() => {
   transition: background var(--dur) var(--ease);
 }
 
+/* 在账户页时点亮，和下面的 .btn-icon.is-active 同一套配色。 */
+.account.is-active {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
 .account:hover {
   background: var(--surface-hover);
+}
+
+/*
+ * 顶栏图标按钮的选中态：面板开着，或它指向的页面正是当前页。
+ *
+ * 只写在这里，不放 base.css。`.btn-icon` 是全应用共用的，播放条和队列
+ * 按钮各有自己的选中语义（它们的 `.btn-icon.is-active` 在各自组件里），
+ * 在全局加一条会把那些不表示「选中」的按钮也点亮。
+ *
+ * 用主题色淡底而不是实心：顶栏是常驻的，实心会抢走播放条的注意力。
+ */
+.btn-icon.is-active:not(:disabled) {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.btn-icon.is-active:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  color: var(--accent);
 }
 
 .account-avatar {

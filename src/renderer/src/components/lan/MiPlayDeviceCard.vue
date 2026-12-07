@@ -129,7 +129,7 @@ const adapter = computed<LanCardAdapter>(() => {
     },
     toggle: () => miplay.toggle(),
     seek: (seconds: number) => miplay.seek(seconds),
-    setVolume: (value) => miplay.setVolume(value),
+    setVolume: (value) => miplay.setVolumeFor(id, value),
     setMuted: (muted) => miplay.setMuted(muted),
     release: () => miplay.release(id),
   };
