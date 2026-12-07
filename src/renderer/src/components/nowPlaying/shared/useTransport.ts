@@ -17,13 +17,19 @@ const liveTime = ref(0);
 let liveRaf = 0;
 let liveUsers = 0;
 
+/**
+ * 时钟本身是模块级的，但 store 要等第一次 `useTransport` 调用之后再取：
+ * 模块顶层执行时 Pinia 还没装好，取不到。
+ */
+let livePlayer: ReturnType<typeof usePlayerStore> | null = null;
+
 function liveTick(): void {
-  const player = usePlayerStore();
-  liveTime.value = player.preciseTime();
+  if (livePlayer) liveTime.value = livePlayer.preciseTime();
   liveRaf = requestAnimationFrame(liveTick);
 }
 
-function acquireLiveTime(): void {
+function acquireLiveTime(player: ReturnType<typeof usePlayerStore>): void {
+  livePlayer = player;
   liveUsers += 1;
   if (liveRaf === 0) liveRaf = requestAnimationFrame(liveTick);
 }
@@ -50,7 +56,7 @@ export function useTransport() {
   const roomSeat = computed(() => room.seatActive);
   const seekDraft = ref<number | null>(null);
 
-  acquireLiveTime();
+  acquireLiveTime(player);
   onBeforeUnmount(releaseLiveTime);
 
   const shownTime = computed(() => seekDraft.value ?? liveTime.value);

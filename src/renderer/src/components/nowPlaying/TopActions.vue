@@ -116,6 +116,7 @@ onBeforeUnmount(() => {
         :tone="stageTone === 'dark' ? 'dark' : 'auto'"
         :remote="isPopOut"
         :mirror="outputMirror"
+        :auto-suppressed="!isPopOut && !ui.lyricsOpen"
       />
       <button
         v-if="!isPopOut"
