@@ -36,13 +36,17 @@ const AUDIO_CACHE_OPTIONS = [
   { value: -1, label: '不限' },
 ];
 
+/*
+ * 封面比音频小得多，档位不用铺那么密：128 起步、5 GB 封顶足够用了。
+ * 首尾的「不缓存 / 不限」和其他几项保持一致。
+ */
 const COVER_CACHE_OPTIONS = [
   { value: 0, label: '不缓存' },
-  { value: 64, label: '64 MB' },
   { value: 128, label: '128 MB' },
-  { value: 256, label: '256 MB' },
   { value: 512, label: '512 MB' },
   { value: 1024, label: '1 GB' },
+  { value: 3072, label: '3 GB' },
+  { value: 5120, label: '5 GB' },
   { value: -1, label: '不限' },
 ];
 

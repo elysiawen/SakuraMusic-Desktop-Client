@@ -2,15 +2,18 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import AppIcon from '@/components/common/AppIcon.vue';
+import ColorPickerDialog from '@/components/common/ColorPickerDialog.vue';
 import { usePopoverDragGuard } from '@/composables/usePopoverDragGuard';
 import { useAuthStore } from '@/stores/auth';
 import { useHomeStore } from '@/stores/home';
 import { usePlayerStore } from '@/stores/player';
 import { PALETTES, useThemeStore, type ThemeMode } from '@/stores/theme';
+import { useWallpaperStore } from '@/stores/wallpaper';
 import { cachedImage } from '@/utils/cacheImage';
 
 const isMac = window.sakura.platform === 'darwin';
 const theme = useThemeStore();
+const wallpaper = useWallpaperStore();
 const auth = useAuthStore();
 const home = useHomeStore();
 const player = usePlayerStore();
@@ -70,6 +73,16 @@ function useHistory(value: string): void {
   void submitSearch();
 }
 
+/**
+ * 删掉一条历史。
+ *
+ * 删到空列表时面板会自动收起（模板里 `v-if="historyOpen && history.length"`），
+ * 这是想要的：一片空白比没有面板更奇怪。
+ */
+function removeHistory(value: string): void {
+  saveHistory(history.value.filter((item) => item !== value));
+}
+
 function clearHistory(): void {
   saveHistory([]);
   historyOpen.value = false;
@@ -124,6 +137,31 @@ function openAccount(): void {
 
 function openSettings(): void {
   void router.push({ name: 'settings' });
+}
+
+/** 有没有设过背景图，用来在入口右侧显示状态。 */
+const hasWallpaper = computed(() => wallpaper.enabled);
+
+/* ---------------- 自定义配色 ---------------- */
+
+/** 取色弹窗是否打开。颜色本身由弹窗负责收，这里只接结果。 */
+const customOpen = ref(false);
+
+/** 主题配色要成对的色值，所以弹窗用 `pair` 模式；`accent2` 一定有值。 */
+function onCustomColorApply(accent: string, accent2: string | null): void {
+  theme.setCustomAccent(accent, accent2 ?? undefined);
+  customOpen.value = false;
+}
+
+/**
+ * 跳去设置的外观段。
+ *
+ * 先收弹层再跳：不收的话从设置页回来弹层还开着，看起来像没走成。
+ * 带 `hash` 而不是滚到页面顶部——用户点「背景」就是冲着那一段去的。
+ */
+function openAppearanceSettings(): void {
+  paletteOpen.value = false;
+  void router.push({ name: 'settings', hash: '#setting-appearance' });
 }
 
 const maximized = ref(false);
@@ -226,17 +264,32 @@ onBeforeUnmount(() => {
               清空
             </button>
           </div>
-          <button
+          <!--
+            每行是一个 div 而不是 button：里面还套了删除按钮，button 嵌 button
+            在 HTML 里是非法的，浏览器会把内层那个吐出来。
+          -->
+          <div
             v-for="item in history"
             :key="item"
-            type="button"
             class="search-history-item"
             :title="item"
+            role="button"
+            tabindex="0"
             @click="useHistory(item)"
+            @keydown.enter.prevent="useHistory(item)"
           >
             <AppIcon name="search" :size="13" />
             <span>{{ item }}</span>
-          </button>
+            <button
+              type="button"
+              class="search-history-remove"
+              :aria-label="`删除历史：${item}`"
+              title="删除这一条"
+              @click.stop="removeHistory(item)"
+            >
+              <AppIcon name="close" :size="11" />
+            </button>
+          </div>
         </div>
       </form>
 
@@ -323,12 +376,42 @@ onBeforeUnmount(() => {
                 <span>{{ item.name }}</span>
                 <AppIcon v-if="theme.palette === item.id" name="check" :size="13" />
               </button>
+
+              <!--
+                自定义配色。点开是独立弹窗，不是贴着按钮的浮层——
+                配色面板本身只有 260px 宽，塞取色器进去会把它撑变形。
+
+                色块用七色环而不是用户当前选的两个色：这个格子的含义是
+                「随便挑」，不是「这一套长这样」。已经选了自定义时，
+                右边那个勾表示它是当前生效的。
+              -->
+              <button
+                type="button"
+                class="palette-item"
+                :class="{ active: theme.palette === 'custom' }"
+                @click="customOpen = true"
+              >
+                <span class="swatch is-rainbow" />
+                <span>自定义</span>
+                <AppIcon v-if="theme.palette === 'custom'" name="check" :size="13" />
+              </button>
             </div>
 
             <button type="button" class="petal-toggle" @click="theme.togglePetals()">
               <AppIcon name="sparkles" :size="14" />
               <span>樱花飘落</span>
               <span class="petal-state">{{ theme.petals ? '开' : '关' }}</span>
+            </button>
+
+            <!--
+              背景图不在这里直接选：选图要开系统文件对话框，还要调模糊 /
+              不透明度 / 遮罩几个滑杆，弹层里塞不下。跳去设置的外观段，
+              带 hash 直接滚到那一段。
+            -->
+            <button type="button" class="petal-toggle bg-link" @click="openAppearanceSettings">
+              <AppIcon name="folder" :size="14" />
+              <span>背景</span>
+              <span class="petal-state">{{ hasWallpaper ? '已设置' : '未设置' }}</span>
             </button>
           </div>
         </Transition>
@@ -356,6 +439,15 @@ onBeforeUnmount(() => {
       </div>
     </div>
   </header>
+
+  <ColorPickerDialog
+    :visible="customOpen"
+    :accent="theme.customAccent"
+    title="自定义配色"
+    pair
+    @apply="onCustomColorApply"
+    @close="customOpen = false"
+  />
 </template>
 
 <style scoped>
@@ -585,11 +677,18 @@ onBeforeUnmount(() => {
   padding: 0 8px;
   border-radius: var(--radius-xs);
   color: var(--text-muted);
+  /* 这行是 div（里面套了删除按钮），要自己声明手型和键盘焦点样式。 */
+  cursor: pointer;
   font-size: 12px;
   text-align: left;
   transition:
     background var(--dur-fast) var(--ease),
     color var(--dur-fast) var(--ease);
+}
+
+.search-history-item:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  outline-offset: -2px;
 }
 
 .search-history-item span {
@@ -600,6 +699,39 @@ onBeforeUnmount(() => {
 
 .search-history-item:hover {
   background: var(--surface-hover);
+  color: var(--text);
+}
+
+/*
+ * 单条删除按钮。
+ *
+ * 平时隐藏，悬停这一行或键盘聚焦时才出现：常驻会在一列文字右边
+ * 挂十个叉号，把注意力从「搜什么」抢走。
+ * `focus-visible` 那份是给键盘用户的——不然 Tab 过去看不见能按什么。
+ */
+.search-history-remove {
+  display: grid;
+  width: 20px;
+  height: 20px;
+  flex: none;
+  margin-left: auto;
+  place-items: center;
+  border-radius: 50%;
+  color: var(--text-faint);
+  opacity: 0;
+  transition:
+    opacity var(--dur-fast) var(--ease),
+    background var(--dur-fast) var(--ease),
+    color var(--dur-fast) var(--ease);
+}
+
+.search-history-item:hover .search-history-remove,
+.search-history-remove:focus-visible {
+  opacity: 1;
+}
+
+.search-history-remove:hover {
+  background: var(--surface-active);
   color: var(--text);
 }
 
@@ -760,6 +892,17 @@ onBeforeUnmount(() => {
   box-shadow: inset 0 0 0 1px rgb(255 255 255 / 18%);
 }
 
+/*
+ * 自定义那一格用七色环。
+ *
+ * 和设置页歌词颜色的「自定义」保持同一个视觉（那里是 `conic-gradient`
+ * 的圆点），用户在两处看到的是同一个符号。
+ */
+.swatch.is-rainbow {
+  border-radius: 50%;
+  background: conic-gradient(#ff6b6b, #ffd166, #8bd17c, #8be9fd, #9aa8ff, #d5b8ff, #ff6b6b);
+}
+
 .petal-toggle {
   display: flex;
   align-items: center;
@@ -776,6 +919,16 @@ onBeforeUnmount(() => {
 
 .petal-toggle:hover {
   color: var(--text);
+}
+
+/*
+ * 背景入口和上面的樱花飘落是同一类行，紧挨着排。
+ *
+ * 去掉上边框：两行之间不再画分隔线，靠 34px 的行高和图标对齐区分就够了。
+ */
+.bg-link {
+  margin-top: 0;
+  border-top: 0;
 }
 
 .petal-state {

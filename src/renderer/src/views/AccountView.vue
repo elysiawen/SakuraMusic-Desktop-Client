@@ -597,7 +597,7 @@ async function logout(): Promise<void> {
                   <strong>{{ grant.user.nickname }}</strong>
                   <small>
                     {{ platformName(grant.platform) }} · 领取于
-                    {{ formatSessionTime(grant.createdAt) }} · 对方的播放会记在你账号上
+                    {{ formatSessionTime(grant.createdAt) }}
                   </small>
                 </div>
                 <button

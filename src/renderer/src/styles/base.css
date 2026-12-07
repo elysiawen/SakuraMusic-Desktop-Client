@@ -77,9 +77,15 @@ img {
   outline-offset: 2px;
 }
 
+/*
+ * 滚动条：轨道透明，滑块是悬浮胶囊。
+ *
+ * 尺寸算一下：11px 轨道 − 两侧各 3px 透明边框 = 5px 可见滑块。
+ * 那圈透明边框不是装饰，它让滑块和内容之间留出空隙，否则贴边看着很挤。
+ */
 ::-webkit-scrollbar {
-  width: 10px;
-  height: 10px;
+  width: 11px;
+  height: 11px;
 }
 
 ::-webkit-scrollbar-track {

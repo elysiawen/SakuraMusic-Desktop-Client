@@ -58,6 +58,12 @@ watch(
   (to, from) => {
     const element = contentRef.value;
     if (!element) return;
+    /*
+     * 带 hash 的跳转是在指定「要落到哪一段」（比如设置页的 #setting-appearance），
+     * 目标页面自己会滚。这里再按记录位置恢复一次会把它顶回去——而且
+     * `fullPath` 含 hash，同一个页面换锚点也会走到这里。
+     */
+    if (to.includes('#')) return;
     // 回调触发时 DOM 还是旧页面，scrollTop 正好是它的位置。
     if (from) scrollPositions.set(from, element.scrollTop);
     void nextTick(() => restoreScroll(to));

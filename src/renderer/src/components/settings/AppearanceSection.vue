@@ -196,6 +196,7 @@ async function resetAppearance(): Promise<void> {
     icon="palette"
     title="外观"
     desc="明暗与配色在右上角的调色板里切换，这里调的是各个表面自己的质感。"
+    anchor="appearance"
   >
     <template #action>
       <!--

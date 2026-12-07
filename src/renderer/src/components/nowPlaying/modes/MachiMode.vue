@@ -6,7 +6,6 @@ import TrackCover from '../shared/TrackCover.vue';
 import QualityPicker from '@/components/layout/QualityPicker.vue';
 import { usePlayerStore } from '@/stores/player';
 import { useUiStore } from '@/stores/ui';
-import { formatTime } from '@/utils/format';
 import TopActions from '../TopActions.vue';
 import { MachiRuntime, type MachiSongContext } from '../machi/createMachiRuntime';
 import { normalizeMachiTuning } from '../machi/machiTuning';
@@ -17,6 +16,7 @@ import { useMachiTuningStore } from './machiTuningStore';
 import MachiCameraBar from './MachiCameraBar.vue';
 import { useTrack } from '../shared/useTrack';
 import { useTransport } from '../shared/useTransport';
+import TransportBar from '../shared/TransportBar.vue';
 import { useHotkeys } from '../shared/useHotkeys';
 import { useThemeAccent } from '../shared/useThemeAccent';
 import { useCoverPalette } from '../shared/useCoverPalette';
@@ -42,8 +42,6 @@ function tuningSnapshot(value: MachiTuning = machi.tuning): MachiTuning {
 
 const {
   shownPlaying,
-  currentMode,
-  modeIcon,
   track,
   cover,
   title,
@@ -300,20 +298,8 @@ function toggleCameraBar(): void {
 
 /* ------------------------------ 传输控制 ------------------------------ */
 
-const {
-  shownTime,
-  duration,
-  progressPercent,
-  volumePercent,
-  toggle,
-  prev,
-  next,
-  cycleMode,
-  seekTo,
-  onSeekInput,
-  onSeekDone,
-  onVolumeInput,
-} = useTransport();
+// 进度条和按键行都在 TransportBar 里，这里只留快捷键要用的两个。
+const { toggle, seekTo } = useTransport();
 
 useHotkeys({ toggle, seekTo });
 
@@ -422,78 +408,7 @@ onBeforeUnmount(() => {
       <!-- 悬停展开区：进度与按键收在这里，鼠标移上浮块才展开 -->
       <div class="chip-expand">
         <div class="chip-expand-inner">
-          <div class="progress-row">
-            <span class="time">{{ formatTime(shownTime) }}</span>
-            <input
-              class="range"
-              type="range"
-              min="0"
-              :max="duration || 0"
-              step="0.1"
-              :value="shownTime"
-              :style="{ '--fill': `${progressPercent}%` }"
-              :disabled="duration <= 0"
-              aria-label="播放进度"
-              @input="onSeekInput"
-              @change="onSeekDone"
-              @pointerup="onSeekDone"
-            />
-            <span class="time">{{ formatTime(duration) }}</span>
-          </div>
-
-          <div class="transport">
-            <button
-              type="button"
-              class="btn-icon transport-side"
-              :class="{ 'is-active': currentMode !== 'order' }"
-              :title="currentMode"
-              @click="cycleMode"
-            >
-              <AppIcon :name="modeIcon" :size="18" />
-            </button>
-
-            <button type="button" class="btn-icon transport-skip" title="上一首" @click="prev">
-              <AppIcon name="prev" :size="21" filled />
-            </button>
-
-            <button type="button" class="play-btn" :title="shownPlaying ? '暂停（空格）' : '播放（空格）'" @click="toggle">
-              <AppIcon v-if="player.loading" name="refresh" :size="19" class="spin" />
-              <AppIcon v-else-if="shownPlaying" name="pause" :size="19" filled />
-              <AppIcon v-else name="play" :size="19" filled />
-            </button>
-
-            <button type="button" class="btn-icon transport-skip" title="下一首" @click="next">
-              <AppIcon name="next" :size="21" filled />
-            </button>
-
-            <div class="volume">
-              <button
-                type="button"
-                class="btn-icon transport-side"
-                :class="{ 'is-active': player.muted || player.volume === 0 }"
-                :title="player.muted ? '取消静音' : '静音'"
-                @click="player.toggleMute()"
-              >
-                <AppIcon :name="player.muted || player.volume === 0 ? 'mute' : 'volume'" :size="19" />
-              </button>
-              <div class="volume-pop">
-                <div class="volume-pop-inner">
-                  <input
-                    class="range volume-range"
-                    type="range"
-                    min="0"
-                    max="100"
-                    step="1"
-                    :value="volumePercent"
-                    :style="{ '--fill': `${volumePercent}%` }"
-                    aria-label="音量"
-                    @input="onVolumeInput"
-                  />
-                  <span class="volume-value">{{ volumePercent }}</span>
-                </div>
-              </div>
-            </div>
-          </div>
+          <TransportBar variant="glass" volume-mode="inline" />
 
           <div v-if="ui.lyricHints" class="machi-hints">
             <span class="machi-hints-text">
@@ -771,173 +686,6 @@ onBeforeUnmount(() => {
   padding: 3px 9px;
   border-radius: var(--radius-pill);
   font-size: 11px;
-}
-
-.progress-row {
-  display: flex;
-  width: 100%;
-  align-items: center;
-  gap: 12px;
-}
-
-.time {
-  min-width: 38px;
-  color: var(--text-faint);
-  font-size: 10.5px;
-  font-variant-numeric: tabular-nums;
-  text-align: center;
-}
-
-.transport {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 9px;
-}
-
-.transport-side {
-  color: var(--text-muted);
-}
-
-.transport-side:hover {
-  color: var(--text);
-}
-
-.transport-side.is-active {
-  color: var(--accent);
-}
-
-.transport-skip {
-  width: 32px;
-  height: 32px;
-  color: var(--text);
-}
-
-.transport-skip:hover {
-  color: var(--accent);
-}
-
-/* 播放键：深底上一颗擦亮的珠子 */
-.play-btn {
-  display: grid;
-  width: 44px;
-  height: 44px;
-  place-items: center;
-  border: 1px solid rgba(255, 255, 255, 0.28);
-  border-radius: 50%;
-  color: rgba(255, 255, 255, 0.94);
-  background: radial-gradient(
-    circle at 32% 26%,
-    rgba(255, 255, 255, 0.32),
-    rgba(255, 255, 255, 0.1) 58%,
-    rgba(255, 255, 255, 0.05)
-  );
-  box-shadow:
-    0 10px 24px -10px rgba(0, 0, 0, 0.55),
-    inset 0 1px 0 rgba(255, 255, 255, 0.25);
-  transition:
-    transform 0.18s ease,
-    background 0.18s ease;
-}
-
-.play-btn:hover {
-  transform: scale(1.06);
-  background: radial-gradient(
-    circle at 32% 26%,
-    rgba(255, 255, 255, 0.42),
-    rgba(255, 255, 255, 0.16) 58%,
-    rgba(255, 255, 255, 0.08)
-  );
-}
-
-.play-btn:active {
-  transform: scale(0.96);
-}
-
-.range {
-  flex: 1;
-  height: 10px;
-  appearance: none;
-  border-radius: 999px;
-  background-color: rgba(255, 255, 255, 0.13);
-  background-image: linear-gradient(
-    180deg,
-    rgba(246, 249, 253, 0.95),
-    rgba(230, 237, 246, 0.5)
-  );
-  background-repeat: no-repeat;
-  background-size: var(--fill) 100%;
-  cursor: pointer;
-  outline: none;
-  transition: height 0.18s ease;
-}
-
-.range:disabled {
-  cursor: default;
-  opacity: 0.5;
-}
-
-.range::-webkit-slider-thumb {
-  width: 14px;
-  height: 14px;
-  appearance: none;
-  border-radius: 50%;
-  background: radial-gradient(
-    circle at 34% 28%,
-    #ffffff 0%,
-    rgba(238, 243, 250, 0.92) 45%,
-    rgba(208, 219, 234, 0.78) 100%
-  );
-  box-shadow:
-    0 1px 6px rgba(0, 0, 0, 0.35),
-    0 0 10px rgba(255, 255, 255, 0.35);
-  transition: transform 0.15s ease;
-}
-
-.range:active::-webkit-slider-thumb {
-  transform: scale(1.2);
-}
-
-.volume {
-  position: relative;
-  display: flex;
-  align-items: center;
-}
-
-.volume-pop {
-  display: grid;
-  grid-template-columns: 0fr;
-  opacity: 0;
-  transition:
-    grid-template-columns 0.25s var(--ease),
-    opacity 0.2s ease;
-}
-
-.volume-pop-inner {
-  display: flex;
-  min-width: 0;
-  align-items: center;
-  gap: 10px;
-  overflow: hidden;
-}
-
-.volume:hover .volume-pop,
-.volume-pop:hover {
-  grid-template-columns: 1fr;
-  opacity: 1;
-}
-
-.volume-range {
-  width: 104px;
-  flex: none;
-}
-
-.volume-value {
-  min-width: 20px;
-  color: var(--text-faint);
-  font-size: 11px;
-  font-variant-numeric: tabular-nums;
-  text-align: right;
 }
 
 .machi-hints {

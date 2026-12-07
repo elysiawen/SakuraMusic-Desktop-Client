@@ -356,7 +356,14 @@ onMounted(async () => {
   gap: 14px;
   padding: 2px 4px 10px;
   overflow-x: auto;
-  scrollbar-width: thin;
+  /*
+   * 不要写 `scrollbar-width` / `scrollbar-color`。
+   *
+   * 这两个标准属性一旦出现，Chromium 就会**完全忽略**
+   * `::-webkit-scrollbar` 那套自定义样式，退回原生渲染——
+   * 白色轨道加左右箭头，在粉色背景上非常突兀。
+   * 滚动条的样式统一交给 `styles/base.css` 里的全局定义。
+   */
   scroll-snap-type: x proximity;
 }
 

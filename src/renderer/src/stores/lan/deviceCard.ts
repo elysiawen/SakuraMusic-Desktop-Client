@@ -5,11 +5,11 @@ import { createSliderDraft, throttleTrailing } from '@/utils/sliderDraft';
 /**
  * 局域网设备卡片的公共逻辑。
  *
- * 为什么要有这一层：DLNA 和 Cast 的卡片长得一样、行为也一样
+ * 为什么要有这一层：DLNA 和 MiPlay 的卡片长得一样、行为也一样
  * （点投放 → 接管播放器 → 拖进度 / 拖音量 → 退出投放），差异只在
- * 「字段叫什么、单位是什么、状态词汇有哪些」。把两张卡片里那 22 个
+ * 「字段叫什么、单位是什么、状态词汇有哪些」。把两张卡片里那二十几个
  * 同名 computed / handler 抽到这里，卡片本身只留模板和一份十几行的
- * adapter 映射；加第三个协议时不用再抄一遍。
+ * adapter 映射；加新协议时不用再抄一遍。
  *
  * adapter 用**工厂函数**而不是快照对象：每个 computed 都在自己的求值里
  * 调一次 `adapter()`，读到的是 store 当前的 ref，依赖收集和直接写
@@ -73,7 +73,7 @@ export interface LanCardAdapter {
    * 判定不能统一，所以交给各协议：
    * - DLNA 要求进度 > 0，用来排除刚投送的头一两秒（那时状态本来就是
    *   `STOPPED`，一律当卡住会让正常投放闪一下「未播放」）；
-   * - Cast 不能这么判——它 LOAD 失败时进度一直是 0，加了那个条件就
+   * - MiPlay 不能这么判——它起播失败时进度一直是 0，加了那个条件就
    *   永远提示不出「格式不支持」。
    */
   looksStalled: boolean;
@@ -85,11 +85,11 @@ export interface LanCardAdapter {
   setVolume: (value: number) => unknown;
   setMuted: (muted: boolean) => unknown;
   release: () => unknown;
-  /** 第一次碰滑杆时才读音量（DLNA 需要，Cast 的音量随状态一起到）。 */
+  /** 第一次碰滑杆时才读音量（有些设备不会随状态一起报音量）。 */
   readVolume?: () => unknown;
 }
 
-/** 传输状态 → 中文。两个协议是同一套词汇，Cast 只是不会报 `TRANSITIONING`。 */
+/** 传输状态 → 中文。两个协议是同一套词汇，MiPlay 只是不会报 `TRANSITIONING`。 */
 function describeState(state: string): string {
   switch (state) {
     case 'PLAYING':

@@ -5,12 +5,12 @@ import RelayTag from '../shared/RelayTag.vue';
 import TrackCover from '../shared/TrackCover.vue';
 import { usePlayerStore } from '@/stores/player';
 import { useUiStore } from '@/stores/ui';
-import { formatTime } from '@/utils/format';
 import { activeLineIndex } from '@/utils/lyric';
 import TopActions from '../TopActions.vue';
 import QualityPicker from '@/components/layout/QualityPicker.vue';
 import { useTrack } from '../shared/useTrack';
 import { useTransport } from '../shared/useTransport';
+import TransportBar from '../shared/TransportBar.vue';
 import { useHotkeys } from '../shared/useHotkeys';
 import { useThemeAccent } from '../shared/useThemeAccent';
 import { useCoverPalette } from '../shared/useCoverPalette';
@@ -32,8 +32,6 @@ const ui = useUiStore();
 
 const {
   shownPlaying,
-  currentMode,
-  modeIcon,
   track,
   cover,
   title,
@@ -361,20 +359,8 @@ function tick(now: number): void {
 
 /* ------------------------------ 传输控制 ------------------------------ */
 
-const {
-  shownTime,
-  duration,
-  progressPercent,
-  volumePercent,
-  toggle,
-  prev,
-  next,
-  cycleMode,
-  seekTo,
-  onSeekInput,
-  onSeekDone,
-  onVolumeInput,
-} = useTransport();
+// 进度条和按键行都在 TransportBar 里，这里只留快捷键要用的两个。
+const { toggle, seekTo } = useTransport();
 
 useHotkeys({ toggle, seekTo });
 
@@ -501,78 +487,7 @@ onBeforeUnmount(() => {
       </section>
 
       <footer class="immersive-controls">
-        <div class="progress-row">
-          <span class="time">{{ formatTime(shownTime) }}</span>
-          <input
-            class="range"
-            type="range"
-            min="0"
-            :max="duration || 0"
-            step="0.1"
-            :value="shownTime"
-            :style="{ '--fill': `${progressPercent}%` }"
-            :disabled="duration <= 0"
-            aria-label="播放进度"
-            @input="onSeekInput"
-            @change="onSeekDone"
-            @pointerup="onSeekDone"
-          />
-          <span class="time">{{ formatTime(duration) }}</span>
-        </div>
-
-        <div class="transport">
-          <button
-            type="button"
-            class="btn-icon transport-side"
-            :class="{ 'is-active': currentMode !== 'order' }"
-            :title="currentMode"
-            @click="cycleMode"
-          >
-            <AppIcon :name="modeIcon" :size="18" />
-          </button>
-
-          <button type="button" class="btn-icon transport-skip" title="上一首" @click="prev">
-            <AppIcon name="prev" :size="21" filled />
-          </button>
-
-          <button type="button" class="play-btn" :title="shownPlaying ? '暂停（空格）' : '播放（空格）'" @click="toggle">
-            <AppIcon v-if="player.loading" name="refresh" :size="19" class="spin" />
-            <AppIcon v-else-if="shownPlaying" name="pause" :size="19" filled />
-            <AppIcon v-else name="play" :size="19" filled />
-          </button>
-
-          <button type="button" class="btn-icon transport-skip" title="下一首" @click="next">
-            <AppIcon name="next" :size="21" filled />
-          </button>
-
-          <div class="volume">
-            <button
-              type="button"
-              class="btn-icon transport-side"
-              :class="{ 'is-active': player.muted || player.volume === 0 }"
-              :title="player.muted ? '取消静音' : '静音'"
-              @click="player.toggleMute()"
-            >
-              <AppIcon :name="player.muted || player.volume === 0 ? 'mute' : 'volume'" :size="19" />
-            </button>
-            <div class="volume-pop">
-              <div class="volume-pop-inner">
-                <input
-                  class="range volume-range"
-                  type="range"
-                  min="0"
-                  max="100"
-                  step="1"
-                  :value="volumePercent"
-                  :style="{ '--fill': `${volumePercent}%` }"
-                  aria-label="音量"
-                  @input="onVolumeInput"
-                />
-                <span class="volume-value">{{ volumePercent }}</span>
-              </div>
-            </div>
-          </div>
-        </div>
+        <TransportBar variant="pill" volume-mode="inline" thin />
 
         <div v-if="ui.lyricHints" class="lyric-hints">
           <span class="lyric-hints-text">
@@ -954,169 +869,6 @@ onBeforeUnmount(() => {
 .immersive-controls:focus-within {
   opacity: 1;
   transform: none;
-}
-
-.progress-row {
-  display: flex;
-  width: 100%;
-  align-items: center;
-  gap: 10px;
-}
-
-.time {
-  min-width: 46px;
-  color: var(--text-faint);
-  font-size: 11.5px;
-  font-variant-numeric: tabular-nums;
-  text-align: center;
-}
-
-.transport {
-  display: flex;
-  width: 100%;
-  align-items: center;
-  justify-content: center;
-  gap: 12px;
-}
-
-.transport-side {
-  color: var(--text-muted);
-}
-
-.transport-side:hover {
-  color: var(--text);
-}
-
-.transport-side.is-active {
-  color: var(--accent);
-}
-
-.transport-skip {
-  width: 38px;
-  height: 38px;
-  color: var(--text);
-}
-
-.transport-skip:hover {
-  color: var(--accent);
-}
-
-.play-btn {
-  display: grid;
-  width: 54px;
-  height: 40px;
-  place-items: center;
-  border-radius: 999px;
-  color: var(--accent-contrast);
-  background: linear-gradient(150deg, var(--accent), var(--accent-2));
-  box-shadow: 0 12px 26px -14px color-mix(in srgb, var(--accent) 90%, transparent);
-  transition:
-    transform 0.18s ease,
-    filter 0.18s ease;
-}
-
-.play-btn:hover {
-  transform: scale(1.045);
-  filter: saturate(1.08);
-}
-
-.play-btn:active {
-  transform: scale(0.97);
-}
-
-.range {
-  flex: 1;
-  height: 4px;
-  appearance: none;
-  border-radius: 999px;
-  background-image:
-    linear-gradient(90deg, var(--accent), var(--accent-2)),
-    linear-gradient(var(--border-strong), var(--border-strong));
-  background-repeat: no-repeat;
-  background-size:
-    var(--fill) 100%,
-    100% 100%;
-  cursor: pointer;
-  outline: none;
-  transition: height 0.18s ease;
-}
-
-/* 进度条平时 4px 细线，悬停整行时加粗到 6px，配合 thumb 浮现 */
-.progress-row:hover .range {
-  height: 6px;
-}
-
-.range:disabled {
-  cursor: default;
-  opacity: 0.5;
-}
-
-.range::-webkit-slider-thumb {
-  width: 12px;
-  height: 12px;
-  appearance: none;
-  border-radius: 999px;
-  background: #fff;
-  box-shadow:
-    0 2px 8px rgba(0, 0, 0, 0.28),
-    0 0 0 3px color-mix(in srgb, var(--accent) 32%, transparent);
-  opacity: 0;
-  transform: scale(0.6);
-  transition:
-    opacity 0.18s ease,
-    transform 0.18s ease;
-}
-
-.range:hover::-webkit-slider-thumb,
-.range:active::-webkit-slider-thumb {
-  opacity: 1;
-  transform: none;
-}
-
-.volume {
-  display: flex;
-  align-items: center;
-}
-
-/*
- * 音量条在按键行内向右展开（与雾笺同一套）：不再是浮层，而是音量按钮
- * 右侧的一段 0fr→1fr 行内容器，展开时整排按键自然左移。
- */
-.volume-pop {
-  display: grid;
-  grid-template-columns: 0fr;
-  opacity: 0;
-  transition:
-    grid-template-columns 0.25s var(--ease),
-    opacity 0.2s ease;
-}
-
-.volume-pop-inner {
-  display: flex;
-  min-width: 0;
-  align-items: center;
-  gap: 10px;
-  overflow: hidden;
-}
-
-.volume:hover .volume-pop,
-.volume:focus-within .volume-pop,
-.volume-pop:hover {
-  grid-template-columns: 1fr;
-  opacity: 1;
-}
-
-.volume-range {
-  width: 104px;
-  flex: none;
-}
-
-.volume-value {
-  min-width: 20px;
-  color: var(--text-faint);
-  font-size: 11px;
-  font-variant-numeric: tabular-nums;
-  text-align: right;
 }
 
 .lyric-hints {

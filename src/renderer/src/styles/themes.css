@@ -1,4 +1,7 @@
-/* 六套品牌配色。顺序与 `stores/theme.ts` 的 PALETTES 一致。 */
+/*
+ * 五套品牌配色。顺序与 `stores/theme.ts` 的 PALETTES 一致。
+ * 第六套是「自定义」，颜色由用户选，走内联 style，这里没有对应规则。
+ */
 /* 背景不再铺主题色光晕，页面之间只靠卡片与边框分层。 */
 
 :root[data-palette='sakura'] {
@@ -29,12 +32,6 @@
   --accent: #ff9a62;
   --accent-2: #ffc48a;
   --accent-contrast: #3a1608;
-}
-
-:root[data-palette='ink'] {
-  --accent: #9aa7bd;
-  --accent-2: #cbd5e1;
-  --accent-contrast: #10151f;
 }
 
 /*

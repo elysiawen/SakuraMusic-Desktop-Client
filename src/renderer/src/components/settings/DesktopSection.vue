@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, ref } from 'vue';
+import ColorPickerDialog from '@/components/common/ColorPickerDialog.vue';
 import SettingOptions from '@/components/settings/SettingOptions.vue';
 import SettingRow from '@/components/settings/SettingRow.vue';
 import SettingSection from '@/components/settings/SettingSection.vue';
@@ -88,13 +89,11 @@ async function commitLyricOpacity(value: number): Promise<void> {
 
 /* ---------------- 歌词颜色 ---------------- */
 
-/** 歌词颜色预设直接用主题的六套主色，和标题栏配色一一对应。 */
+/** 歌词颜色预设直接用主题的几套主色，和标题栏配色一一对应。 */
 const LYRIC_COLOR_OPTIONS = PALETTES.map((item) => ({ value: item.accent, label: item.name }));
 
-/** 自定义颜色弹层：输入框里是待提交的色值。 */
-const colorPanelOpen = ref(false);
-const colorWrap = ref<HTMLElement | null>(null);
-const hexDraft = ref('');
+/** 取色弹窗是否打开。 */
+const colorPickerOpen = ref(false);
 
 const currentColor = computed(() =>
   // 跟随主题时展示实际的渲染颜色，打开取色器不会悄悄把颜色固定成旧值。
@@ -109,9 +108,6 @@ const isCustomColor = computed(
     !LYRIC_COLOR_OPTIONS.some((option) => option.value === currentColor.value),
 );
 
-const hexColor = computed(() => `#${hexDraft.value.trim().replace(/^#/, '')}`);
-const hexValid = computed(() => /^#[0-9a-f]{6}$/i.test(hexColor.value));
-
 function pickLyricColor(value: string, label: string): void {
   // 手动选色即视为不再跟随主题。
   if (config.value?.lyricColor === value && config.value?.lyricFollowTheme !== true) return;
@@ -120,46 +116,14 @@ function pickLyricColor(value: string, label: string): void {
 
 function pickFollowTheme(): void {
   if (config.value?.lyricFollowTheme === true) return;
-  colorPanelOpen.value = false;
+  colorPickerOpen.value = false;
   void patch({ lyricFollowTheme: true }, '歌词颜色：跟随主题');
 }
 
-function toggleColorPanel(): void {
-  colorPanelOpen.value = !colorPanelOpen.value;
-  if (colorPanelOpen.value) hexDraft.value = currentColor.value;
-}
-
-/** 点弹层外面收起，避免面板一直挂在设置页上。 */
-function closeColorPanelOutside(event: MouseEvent): void {
-  if (!colorPanelOpen.value) return;
-  const target = event.target as Node | null;
-  if (target && colorWrap.value?.contains(target)) return;
-  colorPanelOpen.value = false;
-}
-
-// 和原实现一致：挂载后才开始监听，卸载时移除。
-// 写在 setup 顶层会在组件还没进 DOM 时就注册，虽然回调里有提前返回兜着，
-// 但「点了外面就关」在挂载前本来也无从谈起。
-onMounted(() => {
-  document.addEventListener('mousedown', closeColorPanelOutside);
-});
-
-onBeforeUnmount(() => {
-  document.removeEventListener('mousedown', closeColorPanelOutside);
-});
-
-function applyHex(): void {
-  if (!hexValid.value) return;
-  const value = hexColor.value.toLowerCase();
-  colorPanelOpen.value = false;
-  pickLyricColor(value, value);
-}
-
-/** 系统取色器确认后直接生效，输入框同步成新色值。 */
-function onNativeColorChange(event: Event): void {
-  const value = (event.target as HTMLInputElement).value;
-  hexDraft.value = value;
-  pickLyricColor(value, value);
+/** 弹窗应用：歌词只要一个色值，`accent2` 忽略。 */
+function onLyricColorApply(accent: string): void {
+  colorPickerOpen.value = false;
+  pickLyricColor(accent, accent);
 }
 
 /* ---------------- 下载 ---------------- */
@@ -293,54 +257,16 @@ function openDownloadDir(): void {
               {{ option.label }}
             </button>
 
-            <div ref="colorWrap" class="color-custom-wrap">
-              <button
-                type="button"
-                class="option color-custom-btn"
-                :class="{ active: isCustomColor || colorPanelOpen }"
-                title="自定义颜色"
-                @click="toggleColorPanel"
-              >
-                <span
-                  class="color-dot"
-                  :style="isCustomColor ? { background: currentColor } : undefined"
-                />
-                自定义
-              </button>
-
-              <div v-if="colorPanelOpen" class="color-panel">
-                <label
-                  class="color-panel__swatch"
-                  :style="{ background: hexValid ? hexColor : currentColor }"
-                  title="打开系统取色器"
-                >
-                  <input
-                    type="color"
-                    :value="hexValid ? hexColor : currentColor"
-                    @change="onNativeColorChange"
-                  />
-                </label>
-                <div class="color-panel__body">
-                  <input
-                    v-model="hexDraft"
-                    class="color-panel__hex"
-                    type="text"
-                    maxlength="7"
-                    placeholder="#rrggbb"
-                    spellcheck="false"
-                    @keydown.enter.prevent="applyHex"
-                  />
-                  <button
-                    type="button"
-                    class="mini color-panel__apply"
-                    :disabled="!hexValid"
-                    @click="applyHex"
-                  >
-                    应用
-                  </button>
-                </div>
-              </div>
-            </div>
+            <button
+              type="button"
+              class="option color-custom-btn"
+              :class="{ active: isCustomColor || colorPickerOpen }"
+              title="自定义颜色"
+              @click="colorPickerOpen = true"
+            >
+              <span class="color-dot" :style="isCustomColor ? { background: currentColor } : undefined" />
+              自定义
+            </button>
           </div>
         </SettingRow>
 
@@ -381,96 +307,34 @@ function openDownloadDir(): void {
       </SettingRow>
     </div>
   </SettingSection>
+
+  <ColorPickerDialog
+    :visible="colorPickerOpen"
+    :accent="currentColor"
+    title="歌词颜色"
+    @apply="onLyricColorApply"
+    @close="colorPickerOpen = false"
+  />
 </template>
 
 <style scoped>
-/* 自定义颜色：胶囊入口 + 内联取色弹层（系统取色器 + HEX 输入）。 */
-.color-custom-wrap {
-  position: relative;
-  display: inline-flex;
-}
-
 .color-custom-btn {
   display: inline-flex;
   align-items: center;
   gap: 6px;
 }
 
-/* 没选自定义色时显示一圈彩虹，提示「这里可以选任意颜色」。 */
+/*
+ * 没选自定义色时显示一圈彩虹，提示「这里可以选任意颜色」。
+ *
+ * 标题栏配色面板里的「自定义」用的是同一套渐变（`.swatch.is-rainbow`），
+ * 两处符号保持一致。
+ */
 .color-dot {
   width: 12px;
   height: 12px;
   flex: none;
   border-radius: 50%;
   background: conic-gradient(#ff6b6b, #ffd166, #8bd17c, #8be9fd, #9aa8ff, #d5b8ff, #ff6b6b);
-}
-
-.color-panel {
-  position: absolute;
-  top: calc(100% + 8px);
-  right: 0;
-  z-index: 30;
-  display: flex;
-  gap: 10px;
-  width: 234px;
-  padding: 10px;
-  border: 1px solid var(--border-strong);
-  border-radius: 12px;
-  background: var(--bg-elevated);
-  box-shadow: 0 14px 34px rgba(15, 23, 42, 0.18);
-}
-
-.color-panel__swatch {
-  position: relative;
-  overflow: hidden;
-  width: 46px;
-  height: 46px;
-  flex: none;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  cursor: pointer;
-}
-
-/* 真正的取色器铺满色块，点哪儿都能唤起系统面板。 */
-.color-panel__swatch input {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  padding: 0;
-  border: none;
-  opacity: 0;
-  cursor: pointer;
-}
-
-.color-panel__body {
-  display: flex;
-  min-width: 0;
-  flex: 1;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.color-panel__hex {
-  width: 100%;
-  height: 30px;
-  padding: 0 10px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--bg-soft);
-  color: var(--text);
-  font: inherit;
-  font-size: 12px;
-  letter-spacing: 0.03em;
-}
-
-.color-panel__hex:focus {
-  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
-  outline: none;
-}
-
-.color-panel__apply {
-  height: 28px;
-  align-self: flex-end;
 }
 </style>

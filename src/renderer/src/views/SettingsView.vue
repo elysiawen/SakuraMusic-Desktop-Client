@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted } from 'vue';
+import { nextTick, onBeforeUnmount, onMounted, watch } from 'vue';
+import { useRoute } from 'vue-router';
 import AppIcon from '@/components/common/AppIcon.vue';
 import AboutSection from '@/components/settings/AboutSection.vue';
 import AppearanceSection from '@/components/settings/AppearanceSection.vue';
@@ -21,11 +22,62 @@ import { useAuthStore } from '@/stores/auth';
  */
 const auth = useAuthStore();
 const { load, replace } = useSettings();
+const route = useRoute();
 
 // 托盘菜单、歌词窗口按钮也会改配置：订阅广播，三处状态保持一致。
 const offPrefs = window.sakura.lyric.onPrefs(replace);
 
-onMounted(load);
+/**
+ * 滚到某个分段。
+ *
+ * 从调色板弹层的「背景」进来时带 `#setting-appearance`，直接落到外观那一段，
+ * 而不是让用户自己往下翻。
+ *
+ * ## 为什么不用 `scrollIntoView`
+ *
+ * 它会把这个元素的顶边顶到滚动容器的**内边缘**，容器那 24px 的 `padding-top`
+ * 也被一并滚过去——于是分段的图标和标题被裁掉一半。从别的页面跳进来时最
+ * 明显（那时容器从 0 开始滚），已经在本页时反而看不出来。
+ *
+ * 所以自己算：目标在容器内的偏移，减去容器自身的上内边距，让那圈留白还在。
+ *
+ * ## 为什么等两次
+ *
+ * 第一次 `nextTick` 等组件挂载，第二次等设置页各段的数据到位（`load()` 是
+ * 异步的，内容高度会变）。只等一次的话位置按「内容还没撑开」算，会滚到偏上。
+ */
+async function scrollToAnchor(hash: string): Promise<void> {
+  const id = hash.replace(/^#/, '');
+  if (!id) return;
+
+  await nextTick();
+
+  const element = document.getElementById(id);
+  // 滚动容器是 AppShell 的 .app-content，不是 window。
+  const scroller = element?.closest<HTMLElement>('.app-content');
+  if (!element || !scroller) return;
+
+  const paddingTop = Number.parseFloat(getComputedStyle(scroller).paddingTop) || 0;
+  const offset =
+    element.getBoundingClientRect().top -
+    scroller.getBoundingClientRect().top +
+    scroller.scrollTop -
+    paddingTop;
+
+  scroller.scrollTo({ top: Math.max(0, offset), behavior: 'smooth' });
+}
+
+onMounted(async () => {
+  // 先等配置到位再滚：各段的内容高度依赖 `config`，早滚会落在错的位置。
+  await load();
+  await scrollToAnchor(route.hash);
+});
+
+// 已经在本页时再点一次入口（hash 变了但组件不重建）也要能滚过去。
+watch(
+  () => route.hash,
+  (hash) => void scrollToAnchor(hash),
+);
 
 onBeforeUnmount(offPrefs);
 </script>

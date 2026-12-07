@@ -20,13 +20,18 @@ withDefaults(
     filled?: boolean;
     /** 危险分组：图标用 danger 色。 */
     danger?: boolean;
+    /**
+     * 锚点名。设了之后这一段的 `id` 就是 `setting-<anchor>`，
+     * 外部可以用 `#setting-<anchor>` 直接滚到这里。
+     */
+    anchor?: string;
   }>(),
-  { desc: '', filled: false, danger: false },
+  { desc: '', filled: false, danger: false, anchor: '' },
 );
 </script>
 
 <template>
-  <section class="section">
+  <section :id="anchor ? `setting-${anchor}` : undefined" class="section">
     <header class="section-head">
       <div class="section-title">
         <span class="section-icon" :class="{ 'is-danger': danger }">

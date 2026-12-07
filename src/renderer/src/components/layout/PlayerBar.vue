@@ -264,7 +264,7 @@ function openRemoteDevice(): void {
             <button
               type="button"
               class="btn-icon transport-side"
-              :class="{ 'is-active': player.muted || player.volume === 0 }"
+              :class="{ 'is-active': !player.muted && player.volume > 0 }"
               :aria-label="player.muted ? '取消静音' : '静音'"
               :title="
                 player.isRemote

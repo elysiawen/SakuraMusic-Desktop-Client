@@ -584,7 +584,7 @@ function isActiveShortcut(tab: LibraryTab): boolean {
   padding-bottom: 4px;
   overflow-y: auto;
   overscroll-behavior: contain;
-  scrollbar-width: thin;
+  /* 滚动条样式走全局定义；写 `scrollbar-width` 会让自定义样式失效。 */
 }
 
 .playlist-item {

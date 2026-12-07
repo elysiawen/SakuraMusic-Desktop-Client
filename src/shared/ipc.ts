@@ -329,9 +329,7 @@ export interface WindowControlsApi {
   isMaximized: () => Promise<boolean>;
   /** 返回取消订阅函数。 */
   onMaximizedChange: (callback: (maximized: boolean) => void) => () => void;
-}
-
-export type AudioCacheState = 'full' | null;
+}export type AudioCacheState = 'full' | null;
 
 /**
  * DLNA 投放。
