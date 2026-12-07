@@ -28,6 +28,18 @@ export function initNowPlayingRemote(): void {
   let anchorTime = 0;
   let anchorPlaying = false;
   let anchorAt = performance.now();
+
+  /**
+   * 插值上限（秒）。
+   *
+   * 快照 250ms 一拍，正常情况下两次之间只插 0.25 秒，用不到上限。
+   * 这个值防的是「快照停了」——主窗口卡住、或投放时设备掉线，纯插值会
+   * 一路跑飞，等下一拍快照回来又猛退一截，逐字扫光就是一顿一顿的。
+   *
+   * 主窗口推的 `time` 投放时已经是 `preciseTime()`（连续外推过的），
+   * 所以这里只要盖住「两次快照之间」；给 2.5 秒足够兜住常见的抖动。
+   */
+  const EXTRAPOLATE_LIMIT = 2.5;
   /** 上一拍队列的指纹（指针 + 各曲 key）：没变就不换引用。 */
   let queueSig = '';
   /** 上一拍房间的指纹（房间码 + 成员展示字段）：没变就不换引用。 */
@@ -89,9 +101,28 @@ export function initNowPlayingRemote(): void {
     room.togetherSeconds = snap.room.togetherSeconds;
     room.togetherSessionSeconds = snap.room.togetherSessionSeconds;
 
-    anchorTime = snap.time;
+    /*
+     * 锚点更新：播放中不让位置回退。
+     *
+     * 投放时 `snap.time` 来自设备轮询，两次采样之间弹窗已经按本地时钟插值
+     * 走了一段。新采样若因为网络延迟比插值值落后，直接赋值会让画面往回跳
+     * 一下——这正是「一卡一卡」的另一半原因。
+     *
+     * 所以播放中取两者较靠前的那个，但仍夹在「采样值 + 一个插值窗口」内，
+     * 避免插值跑太远时收不回来。
+     *
+     * 暂停、切歌、拖进度不走这条：那几种情况本来就该直接对齐采样值。
+     */
+    const now = performance.now();
+    const wasPlaying = anchorPlaying;
+    if (wasPlaying && snap.playing) {
+      const projected = anchorTime + (now - anchorAt) / 1000;
+      anchorTime = Math.min(Math.max(projected, snap.time), snap.time + EXTRAPOLATE_LIMIT);
+    } else {
+      anchorTime = snap.time;
+    }
     anchorPlaying = snap.playing;
-    anchorAt = performance.now();
+    anchorAt = now;
   }
 
   function send(command: NowPlayingCommand): void {
@@ -176,7 +207,9 @@ export function initNowPlayingRemote(): void {
   };
 
   player.preciseTime = (): number => {
-    const base = anchorPlaying ? anchorTime + (performance.now() - anchorAt) / 1000 : anchorTime;
+    const elapsed = anchorPlaying ? (performance.now() - anchorAt) / 1000 : 0;
+    // 夹住插值量：快照断流时不会越推越远。
+    const base = anchorTime + Math.min(elapsed, EXTRAPOLATE_LIMIT);
     return player.duration > 0 ? Math.min(Math.max(base, 0), player.duration) : Math.max(base, 0);
   };
 

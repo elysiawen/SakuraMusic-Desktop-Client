@@ -34,7 +34,18 @@ export function initNowPlayingHost(): void {
       lyricLoading: player.lyricLoading,
       loading: player.loading,
       playing: player.playing,
-      time: player.currentTime,
+      /*
+       * 投放时推 `preciseTime()`，本地播放推 `currentTime`。
+       *
+       * 本地播放的 `currentTime` 本来就是连续的（`timeupdate` 约 4Hz），
+       * 给采样值即可。投放时它来自 1.5 秒一次的设备轮询，是离散的——
+       * 弹出窗口虽然会自己插值，但它不知道轮询节奏，只能按固定窗口猜：
+       * 猜窄了字就一顿一顿，猜宽了会跑到实际播放前面。
+       *
+       * `preciseTime()` 内部按实测采样间隔定外推窗口，直接把外推好的
+       * 连续值给过去，窗口那边就只剩「平滑跟随」一件事。
+       */
+      time: player.isRemote ? player.preciseTime() : player.currentTime,
       duration: player.duration,
       mode: player.mode,
       repeat: player.repeat,
