@@ -5,6 +5,7 @@ import type {
   DlnaTrackInput,
   DlnaVolume,
 } from '@shared/ipc';
+import { BrowserWindow } from 'electron';
 import { castTrack, readNowPlaying } from '../playable.js';
 import { localIPv4Addresses } from '../localNet';
 import { createIpcGate } from '../ipcGate';
@@ -87,6 +88,22 @@ export function registerDlnaIpc(initialEnabled: boolean): void {
   enabled = initialEnabled;
   // 只有开关打开时才监听通告；关着的时候不产生任何网络流量。
   if (enabled) manager.startWatching();
+
+  /**
+   * 扫到一台设备 → 立刻推给所有窗口。
+   *
+   * 这是「搜到哪个先显示哪个」：SSDP 应答几十毫秒就到，但每台还要拉
+   * `description.xml` 才知道名字。之前 `Promise.all` 等全部拉完才返回，
+   * 慢设备（电视休眠唤醒）把整批拖到几秒后。
+   *
+   * 用广播而不是只发给某一个窗口：设备页、设置页都可能开着。
+   */
+  manager.onRendererFound = (summary: RendererSummary): void => {
+    const renderer = toRenderer(summary);
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed()) win.webContents.send('dlna:renderer-found', renderer);
+    }
+  };
 
   handle('dlna:discover', async (timeoutMs?: unknown): Promise<DlnaRenderer[]> => {
     const timeout = typeof timeoutMs === 'number' && Number.isFinite(timeoutMs)

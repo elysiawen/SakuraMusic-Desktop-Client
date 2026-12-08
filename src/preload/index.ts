@@ -64,6 +64,17 @@ const api: DesktopApi = {
     discover: (timeoutMs?: number): Promise<DlnaRenderer[]> =>
       ipcRenderer.invoke('dlna:discover', timeoutMs),
     known: (): Promise<DlnaRenderer[]> => ipcRenderer.invoke('dlna:known'),
+    /**
+     * 订阅「扫到一台设备」（增量发现）。
+     *
+     * SSDP 应答几十毫秒就到，但每台还要拉 `description.xml` 才知道名字。
+     * 主进程谁先就绪谁先推，界面立刻渲染这张卡片。返回取消订阅函数。
+     */
+    onRendererFound: (callback: (renderer: DlnaRenderer) => void): (() => void) => {
+      const listener = (_e: unknown, renderer: DlnaRenderer): void => callback(renderer);
+      ipcRenderer.on('dlna:renderer-found', listener);
+      return () => ipcRenderer.removeListener('dlna:renderer-found', listener);
+    },
     listenError: (): Promise<string> => ipcRenderer.invoke('dlna:listen-error'),
     addByLocation: (location: string): Promise<DlnaRenderer> =>
       ipcRenderer.invoke('dlna:add-by-location', location),
@@ -140,13 +151,56 @@ const api: DesktopApi = {
      */
     syncAnchor: (leadMs?: number): Promise<number> =>
       ipcRenderer.invoke('miplay:sync-anchor', leadMs) as Promise<number>,
-    /** renderer WebCodecs 编码好的 AAC AU 推给主进程 MiPlaySession。 */
+    /**
+     * renderer WebCodecs 编码好的 AAC AU 推给主进程 MiPlaySession。
+     *
+     * **用 `send` 而不是 `invoke`。**
+     *
+     * 之前这里写 `void ipcRenderer.invoke(...)`，注释说「不 await，让 IPC
+     * 队列自己排」。但 `invoke` 是请求-应答语义：主进程每处理一帧都要
+     * 回一个 resolve 消息，渲染进程每帧也要建一个 Promise 挂进
+     * `pendingReplies`。46 AU/s × N 台设备全是**没人要的**往返。
+     *
+     * 单设备时这还只是浪费；3 台设备 + 沉浸式歌词页（WebGL 常驻）时，
+     * 每秒 138 次 Promise 分配 + 138 次跨进程应答，主线程明显掉帧。
+     *
+     * 这一帧本来就是单向数据流：主进程收下入队，没有任何返回值可用。
+     * 用 `send` 就只剩一次序列化 + 一次 IPC 投递。
+     */
     pushFrame: (id: string, au: Buffer | Uint8Array, ptsUs: number): void => {
-      // 注意：invoke 是 async，但我们不想每帧都 await（48000/1024 ≈ 46 帧/秒）
-      // 用 send 更合适，但 send 不等待响应。这里用 invoke 但不 await，让 IPC 队列自己排。
-      void ipcRenderer.invoke('miplay:push-frame', id, au, ptsUs);
+      ipcRenderer.send('miplay:push-frame', id, au, ptsUs);
     },
-    /** 待发 AU 数，渲染进程用它做背压。 */
+    /**
+     * 同一帧广播给多台设备。
+     *
+     * 多设备投放时编码只做一次，AU 复用。逐个 `pushFrame` 会把同一份
+     * 数据在 IPC 上传 N 次；这里一次带过目标列表，主进程对每个 id
+     * 各自入队（队列互相独立，一台慢不拖累其余）。
+     */
+    pushFrameAll: (ids: string[], au: Buffer | Uint8Array, ptsUs: number): void => {
+      if (ids.length === 0) return;
+      ipcRenderer.send('miplay:push-frame-all', ids, au, ptsUs);
+    },
+    /**
+     * 订阅「扫到一台设备」（增量发现）。
+     *
+     * 主进程在扫描过程中每发现一台就推一次，界面立刻渲染这张卡片，
+     * 不用等整轮扫描结束。返回取消订阅函数。
+     */
+    onDeviceFound: (callback: (device: MiPlayRenderer) => void): (() => void) => {
+      const listener = (_e: unknown, device: MiPlayRenderer): void => callback(device);
+      ipcRenderer.on('miplay:device-found', listener);
+      return () => ipcRenderer.removeListener('miplay:device-found', listener);
+    },
+    /**
+     * 批量取待发 AU 数。
+     *
+     * `waitForDrain` 每 30ms 轮询一次，逐台调 `queueDepth` 在 3 台设备时
+     * 是 100 次/s 的往返。一次拿回所有目标的深度。
+     */
+    queueDepths: (ids: string[]): Promise<Record<string, number>> =>
+      ipcRenderer.invoke('miplay:queue-depths', ids) as Promise<Record<string, number>>,
+    /** 待发 AU 数（单台，保留给诊断脚本）。 */
     queueDepth: (id: string): Promise<number> =>
       ipcRenderer.invoke('miplay:queue-depth', id) as Promise<number>,
     sourceEnded: (id: string): void => {

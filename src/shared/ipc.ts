@@ -425,6 +425,18 @@ export interface DlnaApi {
   /** 取最近一次扫描的结果，不重新发组播。 */
   known: () => Promise<DlnaRenderer[]>;
   /**
+   * 订阅「扫到一台设备」。
+   *
+   * SSDP 应答几十毫秒就到，但每台还要拉 `description.xml` 才知道名字。
+   * 之前等全部拉完才返回，慢设备把整批拖到几秒后。现在谁先就绪谁先推，
+   * 界面增量展示。
+   *
+   * 同一台设备可能被推多次，调用方按 `id` 合并即可。
+   *
+   * 返回取消订阅函数。
+   */
+  onRendererFound: (callback: (renderer: DlnaRenderer) => void) => () => void;
+  /**
    * 监听失败的原因；正常时为空串。
    *
    * 用来区分「局域网里没有设备」和「SSDP 根本没跑起来」——
@@ -789,6 +801,19 @@ export interface MiPlayMediaInfo {
 export interface MiPlayApi {
   discover: (timeoutMs?: number) => Promise<MiPlayRenderer[]>;
   known: () => Promise<MiPlayRenderer[]>;
+  /**
+   * 订阅「扫到一台设备」。
+   *
+   * mDNS 应答通常几十毫秒就到，而 8899 端口扫描要好几秒。之前两者
+   * 一起等，用户必须等端口扫描跑完才看得到任何设备。现在扫描过程中
+   * 每发现一台就推一次，界面增量展示。
+   *
+   * 同一台设备可能被推多次（mDNS 先给 IP 名、TXT 晚到再给真名），
+   * 调用方按 `id` 合并即可。
+   *
+   * 返回取消订阅函数。
+   */
+  onDeviceFound: (callback: (device: MiPlayRenderer) => void) => () => void;
   addByAddress: (address: string) => Promise<MiPlayRenderer>;
   localAddresses: () => Promise<Array<{ address: string; iface: string }>>;
   listenError: () => Promise<string>;
@@ -834,12 +859,29 @@ export interface MiPlayApi {
   /** renderer WebCodecs 编码的 AAC AU → 主进程。 */
   pushFrame: (id: string, au: Buffer | Uint8Array, ptsUs: number) => void;
   /**
+   * 同一帧 AU 广播给多台设备（多设备投放的主路径）。
+   *
+   * 编码只做一次，AU 复用。逐个调 `pushFrame` 会让同一份数据在 IPC 上
+   * 传 N 次（3 台设备 = 138 次/s），这里一次带过目标列表。
+   *
+   * 主进程对每个 id 各自入队，队列互相独立——一台设备慢不会拖累其余。
+   */
+  pushFrameAll: (ids: string[], au: Buffer | Uint8Array, ptsUs: number) => void;
+  /**
    * 待发 AU 数，供渲染进程做背压。
    *
    * 渲染进程编码一首歌只要两三秒，主进程按 46 AU/秒往外送。
    * 没有这个反馈，几秒内就能把队列灌爆，一丢帧就等于丢歌。
    */
   queueDepth: (id: string) => Promise<number>;
+  /**
+   * 批量取待发 AU 数（多设备背压用）。
+   *
+   * `waitForDrain` 每 30ms 轮询一次，逐台 `queueDepth` 在 3 台设备时
+   * 就是 100 次/s 的 IPC 往返。一次拿回所有目标的深度，最慢的那台
+   * 决定整体节奏。
+   */
+  queueDepths: (ids: string[]) => Promise<Record<string, number>>;
   /**
    * 告诉主进程「这首的 AU 已经推完了」。
    *

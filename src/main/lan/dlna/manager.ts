@@ -83,6 +83,17 @@ export class RendererManager {
   }
 
   /**
+   * 一台设备就绪时的回调（增量发现）。
+   *
+   * SSDP 应答本身几十毫秒就到，但每台设备还要拉一次 `description.xml`
+   * 才知道名字和 AVTransport 能力。之前是 `Promise.all` 等**全部**拉完
+   * 才返回，慢设备（电视休眠唤醒）会把整批拖到几秒后。
+   *
+   * 现在谁先拉完谁先上报。
+   */
+  onRendererFound?: (summary: RendererSummary) => void;
+
+  /**
    * 扫描局域网里的渲染器。
    *
    * 并发调用会复用同一次扫描：面板可能被快速开关，不该每次都发一轮组播。
@@ -92,11 +103,100 @@ export class RendererManager {
 
     this.lastError = '';
     this.discovering = (async () => {
-      const hits = await searchRenderers(timeoutMs, (message) => {
-        this.lastError = message;
-      });
-      const summaries = await Promise.all(hits.map((hit) => this.ingest(hit)));
-      return summaries.filter((item): item is RendererSummary => item !== null);
+      /*
+       * 边收应答边拉描述。
+       *
+       * SSDP 应答几十毫秒就到，但每台还要拉一次 `description.xml`
+       * 才知道名字和能力。串成「先收齐所有应答，再并发拉描述」会让
+       * 第一批设备白等后面的慢设备。
+       *
+       * 这里每条应答一到就立刻 `ingest`（内部有描述缓存，重复命中不
+       * 重复请求），拉完就上报。
+       */
+      const pending: Array<Promise<RendererSummary | null>> = [];
+      const reported = new Set<string>();
+
+      /*
+       * **按 LOCATION 去重，不能按 USN。**
+       *
+       * 一台设备会对 `MediaRenderer:1` 的搜索回**多条**应答：
+       *
+       *     USN: uuid:xxx::urn:schemas-upnp-org:device:MediaRenderer:1
+       *     USN: uuid:xxx::urn:schemas-upnp-org:service:AVTransport:1
+       *     USN: uuid:xxx::urn:schemas-upnp-org:service:RenderingControl:1
+       *
+       * 三个 USN 各不相同，但 `LOCATION` 都是同一个 `description.xml`。
+       * `searchRenderers` 按 USN 去重（它没错——三条确实是不同的记录），
+       * 于是同一台设备被 `ingest` 三次，产出三个 `id` 完全相同的
+       * summary，界面就显示成两张、三张一样的卡片。
+       *
+       * 按 LOCATION 去重才对：一个 description.xml 就是一个根设备，
+       * 里面嵌的多个 device 由 `describeRenderer` 挑出 MediaRenderer。
+       *
+       * 顺带消掉一个并发竞态：同一台设备的多条应答几乎同时到达，
+       * 两个 `ingest` 都在 `reported` 写入前完成，回调会触发两次。
+       * 在这里挡掉，连重复的 `ingest` 都不会发生。
+       */
+      const byLocation = new Map<string, Promise<RendererSummary | null>>();
+
+      const ingestOnce = (hit: SsdpHit): Promise<RendererSummary | null> => {
+        const existing = byLocation.get(hit.location);
+        if (existing) return existing;
+        const task = this.ingest(hit);
+        byLocation.set(hit.location, task);
+        return task;
+      };
+
+      /** 上报一次（按 id 去重，`ingest` 失败返回 null 时跳过）。 */
+      const reportOnce = (task: Promise<RendererSummary | null>): void => {
+        pending.push(
+          task.then((summary) => {
+            if (summary && !reported.has(summary.id)) {
+              reported.add(summary.id);
+              try {
+                this.onRendererFound?.(summary);
+              } catch {
+                // 回调出错不影响扫描
+              }
+            }
+            return summary;
+          }),
+        );
+      };
+
+      const hits = await searchRenderers(
+        timeoutMs,
+        (message) => {
+          this.lastError = message;
+        },
+        (hit) => reportOnce(ingestOnce(hit)),
+      );
+
+      /*
+       * 收尾补齐：`onHit` 只覆盖「扫描过程中到达的应答」，
+       * 而 `searchRenderers` 返回的 `hits` 是去重后的全集。
+       * 极端情况下（应答在 `finish()` 之后到达）会有遗漏，这里兜一遍。
+       *
+       * `ingestOnce` 会命中上面的 location 表，重复调用不产生网络请求。
+       */
+      for (const hit of hits) reportOnce(ingestOnce(hit));
+
+      const summaries = await Promise.all(pending);
+      /*
+       * 最终列表**再按 id 去重一次**。
+       *
+       * `byLocation` 挡住了「同 location 多 USN」这条主要路径，但还有
+       * 别的可能：设备重启后换了 LOCATION 但 UDN 不变、或者
+       * `description.xml` 的 URL 带不同查询串。按 id 兜底最稳。
+       */
+      const seen = new Set<string>();
+      const out: RendererSummary[] = [];
+      for (const item of summaries) {
+        if (!item || seen.has(item.id)) continue;
+        seen.add(item.id);
+        out.push(item);
+      }
+      return out;
     })();
 
     try {
@@ -142,9 +242,31 @@ export class RendererManager {
     }
   }
 
-  /** 取（或建立）一台渲染器的控制句柄。描述带 TTL 缓存。 */
+  /**
+   * 取（或建立）一台渲染器的控制句柄。描述带 TTL 缓存。
+   *
+   * ## 缓存键用 LOCATION，不用 USN
+   *
+   * 一台设备会对 `MediaRenderer:1` 的搜索回多条应答，每条 `USN` 都不同
+   * （`::device:MediaRenderer:1`、`::service:AVTransport:1`、
+   * `::service:RenderingControl:1`），但 `LOCATION` 都是同一个
+   * `description.xml`。
+   *
+   * 之前以 USN 为键，同一台设备就建了**三个** `CachedRenderer` 条目：
+   *
+   * - `known()` 按 `renderer.id` 去重，看不出问题；
+   * - 但 `discover()` 返回的数组里三个条目各产出一个 summary，
+   *   `id` 完全相同 → 界面上同一台设备显示成两三张卡；
+   * - `lastSeenAt` 还被分散在三个条目上，`byebye` 只能清掉其中一个。
+   *
+   * 一个 `description.xml` 就是一个根设备（里面嵌的多个 `<device>`
+   * 由 `describeRenderer` 挑出 MediaRenderer），所以 LOCATION 才是
+   * 设备的真实身份。
+   *
+   * `store` 仍会额外写 USN / UDN 键，让 `byebye` 按 USN 也能命中。
+   */
   async resolveRenderer(hit: SsdpHit): Promise<Renderer> {
-    const key = hit.usn;
+    const key = hit.location;
     const cached = this.cache.get(key);
     const fresh = cached && Date.now() - cached.fetchedAt < DESCRIPTION_TTL_MS;
 
@@ -156,7 +278,7 @@ export class RendererManager {
     }
 
     const description = await describeRenderer(hit.location);
-    const renderer = new Renderer(description.udn || key, hit.address, description, hit.location);
+    const renderer = new Renderer(description.udn || hit.usn, hit.address, description, hit.location);
     const entry: CachedRenderer = {
       renderer,
       description,
@@ -164,7 +286,7 @@ export class RendererManager {
       fetchedAt: Date.now(),
       lastSeenAt: Date.now(),
     };
-    this.store([key, renderer.id, description.udn], entry);
+    this.store([key, hit.usn, renderer.id, description.udn], entry);
     return renderer;
   }
 

@@ -24,6 +24,14 @@ export const useMiPlayCoordinator = defineStore('miplay-coordinator', () => {
   let lastPlaying = false;
 
   /**
+   * 是否有一轮预热正在跑。
+   *
+   * 见预热 watcher 里的说明：`audioCache` 会被反复写成 `'full'`，
+   * 不去重的话同一首歌会被解码好几次，每次都吃一份 115 MB 峰值。
+   */
+  let warming = false;
+
+  /**
    * 把播放器的曲目整理成投送用的元数据。
    *
    * 电视上那张播放卡片靠这些字段：歌名、歌手、专辑、时长、封面、歌词。
@@ -593,6 +601,55 @@ export const useMiPlayCoordinator = defineStore('miplay-coordinator', () => {
           await Promise.all(ids.map((id) => pushMediaInfo(id)));
           console.log(`[MiPlay] 歌词已到达，补推元数据（${lrc.length} 字符，${ids.length} 台设备）`);
         } catch { /* ignore */ }
+      },
+    );
+
+    /*
+     * 5. 音频缓存转正 → 预热解码。
+     *
+     * ## 为什么监听 `audioCache` 而不是起播
+     *
+     * 投送路径要「整首下载 + 整首解码」才出第一帧。中转模式下 36 MB FLAC
+     * 是几十秒、90 MB 高码率无损是两分多钟——这期间设备已经亮起播放卡片
+     * 显示歌名封面，但一点声音都没有，用户会认为投送坏了。
+     *
+     * 预热把这一步挪到用户还在本机听歌的时候做。但**触发时机很关键**：
+     *
+     *   - 起播瞬间预热 → 本机 `<audio>` 还在流式拉、磁盘上只有半截文件，
+     *     预热这一遍等于**第二次全量下载**，服务器上行翻倍、本机播放还卡
+     *   - 等 BFF 缓存转正（`audioCache === 'full'`）→ 文件已经完整落盘，
+     *     预热只是本地读盘 + 解码，不产生任何网络流量
+     *
+     * 所以必须等这个信号。它由 `player.probeAudioCache` 异步写入。
+     *
+     * 离线曲目（`player.offline.has`）本身就是完整文件，`loadTrack` 里
+     * 直接置 `audioCache = 'full'`，同一条路径也能命中。
+     */
+    watch(
+      () => player.audioCache,
+      (state) => {
+        if (state !== 'full') return;
+        // 投送中不预热：会和正在跑的编码循环抢 `cachedSrc` / `cachedPcm`
+        if (miplay.activeIds.length > 0) return;
+        /*
+         * 已经有一轮预热在跑就不重复起。
+         *
+         * `audioCache` 会被 `probeAudioCache` 反复写成 `'full'`（每次
+         * 切歌、每次缓存探测），不去重的话同一首歌可能被解码好几次，
+         * 每次都吃掉一整份 115 MB 峰值内存。
+         *
+         * `capture.prewarm()` 自己也会判「同 src 已有缓存就直接返回 true」，
+         * 但那个判断发生在解码**之后**的命中检查里；这里在调用之前就挡掉，
+         * 连 `fetch` 都不用发。
+         */
+        if (warming) return;
+        const src = currentAudioSrc();
+        if (!src) return;
+        warming = true;
+        void capture
+          .prewarm(src)
+          .catch(() => { /* 纯优化，失败无所谓 */ })
+          .finally(() => { warming = false; });
       },
     );
   }

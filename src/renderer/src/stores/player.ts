@@ -2,6 +2,7 @@ import { computed, ref, watch } from 'vue';
 import { defineStore } from 'pinia';
 import { musicApi } from '@/api';
 import { usePreferencesStore } from '@/stores/preferences';
+import { useAuthStore } from '@/stores/auth';
 import {
   PREMIUM_QUALITIES,
   qualityLabel,
@@ -387,9 +388,26 @@ export const usePlayerStore = defineStore('player', () => {
     const restored = queue.value[index.value];
     if (restored) {
       duration.value = restored.durationMs / 1000;
-      // 恢复现场时不会起播，start() 里的歌词加载也就不会发生；
-      // 这里主动按当前音源拉一次，冷启动打开全屏播放/桌面歌词就能直接显示。
-      void loadLyric(activeSource.value);
+      /*
+       * 恢复现场时不会起播，`start()` 里的歌词加载也就不会发生，
+       * 所以这里主动拉一次，冷启动打开全屏播放 / 桌面歌词就能直接显示。
+       *
+       * **必须等会话就绪再拉。**
+       *
+       * 这里是 store 的 setup，发生在组件首次实例化期间，而
+       * `router.beforeEach` 里的 `auth.initialize()`（`/api/auth/me`）
+       * 通常还没完成。BFF 的会话 Cookie 由主进程维护，`apiRequest`
+       * 依赖 `credentials: 'same-origin'`——会话没就绪时这个请求直接
+       * 401，`loadLyric` 的 catch 把 `lyric` 清空，之后**没有任何重试**。
+       *
+       * 用户看到的就是：冷启动进全屏播放页 → 「这首歌没有歌词」，
+       * 按一下播放，`start()` 里又调了一次 `loadLyric`（那时会话早已
+       * 就绪）→ 歌词立刻出来。
+       *
+       * 用 `whenAuthReady()` 把这次加载推到会话就绪之后，冷启动的
+       * 首次打开就能直接看到歌词。
+       */
+      whenAuthReady(() => loadLyric(activeSource.value));
     }
   }
 
@@ -791,17 +809,147 @@ export const usePlayerStore = defineStore('player', () => {
     duration.value = 0;
   }
 
+  /**
+   * 歌词内存缓存，按 `platform:id`。
+   *
+   * 歌词是**完全静态**的内容：同一首歌的歌词永远一样，只有译文可能
+   * 按需加载。用户反复切歌、上下首来回听同一段时，每次都重新请求
+   * 纯属浪费——而歌词接口正是「慢」的那个环节。
+   *
+   * 上限 200 条（约 1MB）：足够覆盖一整个歌单的来回切，又不会
+   * 无限涨。超了直接清空而不是 LRU——实现简单，且用户感知不到
+   * （清空后下次重新拉，和现在没缓存一样）。
+   */
+  const lyricCache = new Map<string, LyricResult>();
+  const LYRIC_CACHE_LIMIT = 200;
+
+  /**
+   * 等会话就绪后再执行 `task`。
+   *
+   * ## 为什么需要它
+   *
+   * 冷启动的时序是：
+   *
+   *     app.mount() → 组件 setup → usePlayerStore() → loadLyric()
+   *     router.beforeEach → await auth.initialize() → /api/auth/me
+   *
+   * 也就是**歌词请求发在会话就绪之前**。`apiRequest` 靠
+   * `credentials: 'same-origin'` 带 Cookie，而那个 Cookie 由主进程维护、
+   * 此时可能还没建立——请求 401，`loadLyric` 的 catch 清空歌词，
+   * 且没有重试。
+   *
+   * 用户看到的就是「冷启动打开全屏播放页显示没有歌词，按一下播放
+   * 歌词就出来了」（`start()` 里那次调用发生在会话就绪之后）。
+   *
+   * ## 为什么不用 `auth.initialize()` 的 Promise
+   *
+   * `initialize()` 是幂等的、会缓存 `initPromise`，但它只有在
+   * `router.beforeEach` 里才被首次调用。这里若主动调一次，等于把
+   * 路由守卫的职责提前到 store 里，且会在「未配置服务器」时也跑一遍
+   * 完整流程——不值得。
+   *
+   * 改用「轮询 `auth.ready`」：`ready` 是一个 ref，`initialize()`
+   * 结束时置 true。用 `watch` 监听它最省事，且不依赖谁先谁后。
+   */
+  function whenAuthReady(task: () => void): void {
+    const auth = useAuthStore();
+    if (auth.ready) {
+      task();
+      return;
+    }
+    /*
+     * `once: true` + `flush: 'post'`：只需触发一次，且等 DOM 更新完。
+     *
+     * 不设 `once` 的话，`ready` 从 false→true 只变一次，理论上也只
+     * 触发一次；但显式写 `once` 更稳——万一以后有代码把它改回 false
+     * 再改回来（比如登出），也不会重复拉歌词。
+     */
+    const stop = watch(
+      () => auth.ready,
+      (ready) => {
+        if (!ready) return;
+        stop();
+        task();
+      },
+      { once: true, flush: 'post' },
+    );
+  }
+
   async function loadLyric(source: TrackSource | null): Promise<void> {
     if (!source) return;
     const token = ++lyricToken;
+    const key = `${source.platform}:${source.id}`;
+
+    /*
+     * 命中缓存就**同步**填进去。
+     *
+     * 不用 await 一个 resolved promise：切歌时界面在同一个 tick 内
+     * 就能拿到歌词，连骨架屏都不会闪。
+     */
+    const cached = lyricCache.get(key);
+    if (cached) {
+      lyric.value = cached;
+      lyricLoading.value = false;
+      return;
+    }
+
     lyricLoading.value = true;
-    lyric.value = { lrc: '', trans: '', roma: '' };
+    /*
+     * **先留着上一首的歌词，等新的到了再换。**
+     *
+     * 之前这里立刻 `lyric.value = { lrc: '', trans: '', roma: '' }`。
+     * 现在歌词和地址解析并行了，清空发生在起播**之前**，于是切歌瞬间
+     * 会看到歌词区先空一下、再刷出新内容——比原来的「晚一点出现」
+     * 更像卡顿。
+     *
+     * 保留旧内容由 `lyricLoading` 驱动界面做淡出/骨架屏，视觉上更连续。
+     * 真正的失败兜底在下面 catch 里：接口挂了才清空。
+     */
     try {
       const result = await musicApi.lyric(source.platform, source.id);
-      // 期间又切了歌/清了队列：旧响应不能覆盖当前歌词。
+      /*
+       * 期间又切了歌/清了队列：旧响应不能覆盖当前歌词。
+       *
+       * 但**缓存照样要写**——内容是对的，只是不该显示。下次切回
+       * 这首歌就能直接命中。
+       */
+      if (lyricCache.size >= LYRIC_CACHE_LIMIT) lyricCache.clear();
+      lyricCache.set(key, result);
       if (token === lyricToken) lyric.value = result;
     } catch {
-      if (token === lyricToken) lyric.value = { lrc: '', trans: '', roma: '' };
+      /*
+       * **失败要重试一次，不能就此认定「这首歌没有歌词」。**
+       *
+       * 歌词接口失败的原因大多和歌本身无关：会话 Cookie 还没就绪、
+       * BFF 刚起、上游平台瞬时超时。一次失败就清空并放弃，用户看到的
+       * 就是「这首歌没有歌词」——而那首歌明明有歌词。
+       *
+       * 这正是「冷启动进全屏播放页没歌词、按一下播放就出来了」的另一半
+       * 原因：`start()` 里会再调一次 `loadLyric`，那次成功了。与其指望
+       * 用户去按播放，不如自己补一次。
+       *
+       * 延迟 600ms：给「会话刚建立」「网络抖动」这类瞬时故障留出恢复
+       * 窗口，又不至于让用户明显感到停顿。
+       *
+       * **不在这里 `return`**：提前退出会让 `finally` 里的
+       * `lyricLoading` 复位被 `token` 判断挡掉（那时 token 已经变了），
+       * 于是骨架屏一直挂着。让流程自然走完 `finally` 更稳。
+       */
+      if (token === lyricToken) {
+        lyricLoading.value = true;
+        await new Promise((r) => setTimeout(r, 600));
+        if (token === lyricToken) {
+          try {
+            const retried = await musicApi.lyric(source.platform, source.id);
+            if (lyricCache.size >= LYRIC_CACHE_LIMIT) lyricCache.clear();
+            lyricCache.set(key, retried);
+            if (token === lyricToken) lyric.value = retried;
+          } catch {
+            // 两次都失败才认为是真的没有歌词（或接口持续不可用）。
+            if (token === lyricToken) lyric.value = { lrc: '', trans: '', roma: '' };
+          }
+        }
+      }
     } finally {
       if (token === lyricToken) lyricLoading.value = false;
     }
@@ -1815,6 +1963,24 @@ export const usePlayerStore = defineStore('player', () => {
     const token = ++loadToken;
     let srcSwapped = false;
 
+    /*
+     * **歌词现在就开始拉，和地址解析并行。**
+     *
+     * 之前三个分支（离线 / 共享 / 普通）都把 `loadLyric` 放在
+     * `resolvePlay` **之后**，但那两步之间没有依赖——歌词只要
+     * `platform + id`，而 `source` 在函数开头就确定了。
+     *
+     * 串行的代价是白等一次完整往返：`resolvePlay` 要过 BFF、可能还要
+     * 跟上游拿地址，几百毫秒到一秒多；歌词接口只是查库。用户看到的是
+     * 「歌已经开始放了，歌词空白一两秒才刷出来」——切歌越快越明显。
+     *
+     * 并行之后歌词通常比音频更早到，起播时歌词已经在位。
+     *
+     * `loadLyric` 内部有 `lyricToken` 守卫，切歌时旧响应会被丢弃，
+     * 所以提前发起不会串台。
+     */
+    void loadLyric(source);
+
     try {
       /*
        * 已下载到本地就直接放本地文件：断网也能听，也省掉一次取流解析。
@@ -1844,7 +2010,6 @@ export const usePlayerStore = defineStore('player', () => {
 
         // offline 里的文件都是完整下载的，直接标 full
         audioCache.value = 'full';
-        void loadLyric(source);
         updateMediaSession(track);
 
         if (remoteOutput) {
@@ -1905,7 +2070,6 @@ export const usePlayerStore = defineStore('player', () => {
 
         // 查 BFF 侧的音频缓存状态（异步，不阻塞播放；token 避免竞态）
         probeAudioCache(source.platform, source.id, actualQuality.value, token);
-        void loadLyric(source);
         updateMediaSession(track);
 
         if (remoteOutput) {
@@ -1955,7 +2119,6 @@ export const usePlayerStore = defineStore('player', () => {
       resolvingSource = false;
 
       probeAudioCache(source.platform, source.id, actualQuality.value, token);
-      void loadLyric(source);
       updateMediaSession(track);
 
       /*

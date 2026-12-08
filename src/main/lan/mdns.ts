@@ -571,10 +571,16 @@ export function scanMdnsService(service: string, timeoutMs = 2500): Promise<Mdns
  *
  * 对照 miplay-cast `discovery.ts:295-330`：它也是两个端口各一个 socket，
  * 把 `services` 数组一次塞进查询。
+ *
+ * @param onItem 每发现一台就回调一次（**不等超时**）。界面靠它做增量展示：
+ *               设备通常在几十毫秒内应答，用户不该为了等一台慢设备
+ *               对着空列表坐满 2.5 秒。回调可能对同一台设备触发多次
+ *               （TXT 晚到会合并后重报），调用方按 id 去重即可。
  */
 export function scanMdnsServices(
   serviceList: readonly string[],
   timeoutMs = 2500,
+  onItem?: (item: MdnsService) => void,
 ): Promise<MdnsScanResult> {
   return new Promise((resolve) => {
     const found = new Map<string, MdnsService>();
@@ -594,7 +600,15 @@ export function scanMdnsServices(
     const watcher = watchMdnsService(
       { service: [...serviceList] },
       (item) => {
-        found.set(`${item.instance}@${item.address}:${item.port}`, item);
+        const key = `${item.instance}@${item.address}:${item.port}`;
+        const isNew = !found.has(key);
+        found.set(key, item);
+        /*
+         * 增量回调：新设备、或已知设备的 TXT 变了（名字可能从 idHash
+         * 升级成真名）都要推。`watchMdnsService` 内部已经按 TXT 内容去重，
+         * 这里再判一次只是为了不重复推完全相同的记录。
+         */
+        if (isNew || onItem) onItem?.(item);
       },
       (error) => {
         /*

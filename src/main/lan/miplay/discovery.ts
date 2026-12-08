@@ -249,12 +249,6 @@ function mergeSpeaker(base: MiPlaySpeaker, other: MiPlaySpeaker): MiPlaySpeaker 
   };
 }
 
-/** 把一条记录并进 byHost（不存在就插入）。 */
-function upsertSpeaker(byHost: Map<string, MiPlaySpeaker>, s: MiPlaySpeaker): void {
-  const existing = byHost.get(s.host);
-  byHost.set(s.host, existing ? mergeSpeaker(existing, s) : s);
-}
-
 /**
  * 一轮扫描（给「点一下扫描」用）。
  *
@@ -268,7 +262,50 @@ export interface MiPlayScanResult {
   error: string;
 }
 
-export async function scanMiPlayServices(timeoutMs = 2500): Promise<MiPlayScanResult> {
+/**
+ * @param onSpeaker 每发现一台就回调一次，**不等整轮结束**。
+ *
+ *   mDNS 应答通常在几十毫秒内到齐，而端口扫描（8899）要跑好几秒。
+ *   之前两者用 `Promise.all` 一起等，用户必须等端口扫描全部跑完才能
+ *   看到任何设备——哪怕是 mDNS 早就报上来的那台。
+ *
+ *   现在 mDNS 一有结果就推、端口扫描一有结果也推，界面按 id 去重
+ *   增量展示。回调可能对同一台设备触发多次（mDNS 先给 IP 名、稍后
+ *   TXT 到了给真名），调用方合并即可。
+ */
+export async function scanMiPlayServices(
+  timeoutMs = 2500,
+  onSpeaker?: (speaker: MiPlaySpeaker) => void,
+): Promise<MiPlayScanResult> {
+  const byHost = new Map<string, MiPlaySpeaker>();
+
+  /**
+   * 上一次上报的「有效内容」签名，用来抑制重复回调。
+   *
+   * 设备会周期广播，同一条记录可能来很多次；收尾时还会把最终列表
+   * 再补一遍。`TXT` 里的 `TS`（时间戳）每次都变，不能直接比整个对象。
+   *
+   * 判据用「名字 + 型号 + 是否支持妙播」——这是用户能看出来的全部。
+   */
+  const lastSig = new Map<string, string>();
+
+  /**
+   * 合并一条 speaker 并增量上报。
+   *
+   * 同一个 host 可能先由 mDNS 报（有名字、无 miName），再由端口扫描报
+   * （只有 IP）。`mergeSpeaker` 负责挑更好的字段，这里只管上报。
+   */
+  const report = (s: MiPlaySpeaker): void => {
+    const existing = byHost.get(s.host);
+    const merged = existing ? mergeSpeaker(existing, s) : s;
+    byHost.set(s.host, merged);
+
+    const sig = `${merged.name}|${merged.model}|${merged.advertisesMiPlay}`;
+    if (lastSig.get(s.host) === sig) return;
+    lastSig.set(s.host, sig);
+    onSpeaker?.(merged);
+  };
+
   /*
    * mDNS 一次问完四个服务 + 8899 端口扫描并行。
    *
@@ -279,36 +316,81 @@ export async function scanMiPlayServices(timeoutMs = 2500): Promise<MiPlayScanRe
    * 现在只开**一个** socket，把四个服务名放进同一个查询报文
    * （QDCOUNT=4），一次问完。对照 miplay-cast `discovery.ts:295-330`。
    */
-  const [mdns, portFoundIps] = await Promise.all([
-    scanMdnsServices(ALL_SERVICES, timeoutMs),
-    scanCastPorts({ port: CONTROL_PORT, timeoutMs: 5000, concurrency: 128 }),
-  ]);
+  const mdnsTask = scanMdnsServices(ALL_SERVICES, timeoutMs, (item) => {
+    const s = toSpeaker(item, item.serviceName);
+    if (!s.advertisesMiPlay) return; // 不支持妙播的忽略
+    report(s);
+  }).then((r) => {
+    /*
+     * 收尾时再补一遍：`onItem` 只覆盖「扫描过程中到达的」，
+     * 而 `scanMdnsServices` 的最终列表里可能有更完整的合并结果
+     * （同一实例的 SRV/TXT/A 分属不同报文，晚到的会补齐字段）。
+     */
+    for (const item of r.services) {
+      const s = toSpeaker(item, item.serviceName);
+      if (s.advertisesMiPlay) report(s);
+    }
+    return r;
+  });
+
+  /*
+   * 端口扫描兜底：扫到 8899 的 IP 就立刻上报，不等 mDNS 那 2.5 秒窗口。
+   *
+   * 这条路径专门服务「不广播 mDNS 的老设备」，它们的唯一线索就是
+   * 8899 端口。之前它和 mDNS 一起被 `Promise.all` 等，白白拖慢了
+   * mDNS 已经扫到的那批设备的展示。
+   *
+   * **窗口必须和 mDNS 一致，不能自己写死 5000。**
+   *
+   * /24 网段 254 个地址、并发 128、单地址 600ms 超时，最坏
+   * 254/128 × 600 ≈ 1.2 秒就扫完了。给 5000 只是让 `discover()` 多阻塞
+   * 两秒半——`Promise.all` 会等它，`scanning` 的转圈就跟着多转两秒半。
+   * 增量上报让设备早就显示了，但「扫描中」的状态迟迟不退。
+   */
+  const portTask = scanCastPorts({
+    port: CONTROL_PORT,
+    timeoutMs,
+    concurrency: 128,
+    onFound: (host) => {
+      // mDNS 已经覆盖的不重复报（它给的名字更好）
+      if (byHost.has(host)) return;
+      report({
+        instance: host,
+        name: host, // 没有 mDNS TXT 就只能显示 IP
+        /*
+         * 空串 = **不知道型号**，不要填 'MiPlay'。
+         *
+         * 'MiPlay' 是**协议名**，不是硬件型号。填在这里会让卡片副标题
+         * 显示成「MiPlay · 192.168.50.146」，用户看不出是什么设备。
+         *
+         * 真正的型号要投送后发 `GET_DEVICE_INFO(0x001e)` 才知道
+         * （`model` 字段，电视实测回 "Android TV"）。
+         */
+        model: '',
+        host,
+        srvPort: CONTROL_PORT,
+        serviceType: 'mi-connect',
+        advertisesMiPlay: true, // 8899 开了 = 肯定支持妙播
+        txt: {},
+      });
+    },
+  });
+
+  const [mdns, portFoundIps] = await Promise.all([mdnsTask, portTask]);
 
   const error = mdns.error;
 
-  const byHost = new Map<string, MiPlaySpeaker>();
-  for (const item of mdns.services) upsertSpeaker(byHost, toSpeaker(item, item.serviceName));
-
-  // 端口扫描兜底：扫到 8899 的 IP，如果 mDNS 没覆盖就补一条 speaker。
+  // 端口扫描的最终列表再补一遍（`onFound` 期间可能漏掉并发窗口）
   for (const host of portFoundIps) {
     if (byHost.has(host)) continue; // mDNS 已经覆盖了
-    byHost.set(host, {
+    report({
       instance: host,
-      name: host, // 没有 mDNS TXT 就只能显示 IP
-      /*
-       * 空串 = **不知道型号**，不要填 'MiPlay'。
-       *
-       * 'MiPlay' 是**协议名**，不是硬件型号。填在这里会让卡片副标题
-       * 显示成「MiPlay · 192.168.50.146」，用户看不出是什么设备。
-       *
-       * 真正的型号要投送后发 `GET_DEVICE_INFO(0x001e)` 才知道
-       * （`model` 字段，电视实测回 "Android TV"）。
-       */
+      name: host,
       model: '',
       host,
       srvPort: CONTROL_PORT,
       serviceType: 'mi-connect',
-      advertisesMiPlay: true, // 8899 开了 = 肯定支持妙播
+      advertisesMiPlay: true,
       txt: {},
     });
   }

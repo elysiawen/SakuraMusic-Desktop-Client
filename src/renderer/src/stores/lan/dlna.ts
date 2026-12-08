@@ -263,6 +263,29 @@ export const useDlnaStore = defineStore('dlna', () => {
 
   /* ---------------- 发现 ---------------- */
 
+  /**
+   * 把一台设备并进列表（增量发现）。
+   *
+   * 同一台设备可能被推多次（组播 + 广播两条路都回了 M-SEARCH，
+   * 加上每台拉描述时的重复），按 id 合并而不是盲目 push。
+   */
+  function mergeRenderer(device: DlnaRenderer): void {
+    const idx = renderers.value.findIndex((item) => item.id === device.id);
+    if (idx < 0) {
+      renderers.value.push(device);
+      return;
+    }
+    const existing = renderers.value[idx];
+    renderers.value[idx] = {
+      ...existing,
+      ...device,
+      // 名字退回 IP 时不覆盖已有的好名字
+      name: device.name && device.name !== device.address ? device.name : existing.name,
+      model: device.model || existing.model,
+      manufacturer: device.manufacturer || existing.manufacturer,
+    };
+  }
+
   async function scan(): Promise<void> {
     // 关掉时不该发组播：主进程会直接拒绝，这里先挡一层省一次往返。
     if (!enabled.value || scanning.value) return;
@@ -270,11 +293,30 @@ export const useDlnaStore = defineStore('dlna', () => {
     error.value = '';
     try {
       const dlna = api();
+      /*
+       * 设备靠 `onRendererFound` 增量进列表，这里只拿最终全集做收尾对齐
+       * 和本机地址。用户不用等整轮跑完才看到第一台设备。
+       */
       const [found, addresses] = await Promise.all([
         dlna.discover(3000),
         dlna.localAddresses().catch(() => []),
       ]);
-      renderers.value = found;
+      /*
+       * **再按 id 去重一次。**
+       *
+       * 主进程已经按 LOCATION 去过重了，这里兜底是为了挡住「主进程版本
+       * 比渲染进程旧」或以后新增发现路径时忘记去重的情况。
+       *
+       * 重复卡片的代价不只是难看：两张卡的 `activeId` 判定、音量轮询、
+       * 投放目标选择全都会各算一份，用户点「投放」时可能投到同一个
+       * 设备的两个不同 id 上。
+       */
+      const seen = new Set<string>();
+      renderers.value = found.filter((item) => {
+        if (seen.has(item.id)) return false;
+        seen.add(item.id);
+        return true;
+      });
       localAddresses.value = addresses;
       scanned.value = true;
 
@@ -744,6 +786,31 @@ export const useDlnaStore = defineStore('dlna', () => {
 
   const startPolling = (): void => poller.start();
   const stopPolling = (): void => poller.stop();
+
+  /*
+   * 订阅增量发现。
+   *
+   * **必须放在 `volumePoller` 定义之后**：这是 setup 顶层，`const` 在
+   * 声明前访问会撞 TDZ（`Cannot access 'volumePoller' before initialization`）。
+   *
+   * 只订阅一次、永不取消：store 是单例，订阅跟着应用生命周期走。
+   * 不要挂在 `dispose()` 上——那是「离开设备页」时调的，取消了
+   * 下次回来就收不到增量。
+   */
+  if (typeof window !== 'undefined' && window.sakura?.dlna?.onRendererFound) {
+    window.sakura.dlna.onRendererFound((device) => {
+      if (!enabled.value) return;
+      mergeRenderer(device);
+      /*
+       * 有设备就起音量轮询。
+       *
+       * `scan()` 要等整轮结束才 `volumePoller.start()`，增量发现让
+       * 设备提前几秒进列表，音量轮询也该跟着提前——否则卡片上的
+       * 音量会空白几秒。
+       */
+      volumePoller.start();
+    });
+  }
 
   /* ---------------- 传输控制 ---------------- */
 

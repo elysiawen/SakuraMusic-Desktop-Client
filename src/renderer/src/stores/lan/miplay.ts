@@ -209,11 +209,86 @@ export const useMiPlayStore = defineStore('miplay', () => {
 
   /* ---------- 扫描 ---------- */
 
+  /**
+   * 把一台设备并进列表（增量发现）。
+   *
+   * 同一台设备可能被推多次：mDNS 先报 IP 名、TXT 晚到再报真名，
+   * 端口扫描也会报一次。按 id 合并，**新数据优先但不要丢掉已有的
+   * `miName`**——那个来自 8899 查询，比 mDNS 名字更贴近用户认知。
+   */
+  function mergeRenderer(device: MiPlayRenderer): void {
+    const idx = renderers.value.findIndex((x) => x.id === device.id);
+    if (idx < 0) {
+      renderers.value.push(device);
+      return;
+    }
+    const existing = renderers.value[idx];
+    renderers.value[idx] = {
+      ...existing,
+      ...device,
+      // 名字退回 IP 时不覆盖已有的好名字
+      name: device.name && device.name !== device.id ? device.name : existing.name,
+      miName: device.miName || existing.miName,
+      roomName: device.roomName || existing.roomName,
+      model: device.model || existing.model,
+    };
+  }
+
+  /**
+   * 订阅增量发现。
+   *
+   * **只订阅一次、永不取消**：store 是单例，订阅跟着应用生命周期走。
+   *
+   * 不要挂在 `dispose()` 上——那个是「离开设备页」时调的，
+   * 取消了下次回来就收不到增量，只能等整轮扫描。
+   *
+   * 重复订阅的后果是同一台设备被合并多次（幂等，但白白触发重渲染），
+   * 所以这里不做成可重入的。
+   */
+  if (typeof window !== 'undefined' && window.sakura?.miplay?.onDeviceFound) {
+    window.sakura.miplay.onDeviceFound((device) => {
+      // 关掉协议时不再收（主进程也会停，这里只是保险）
+      if (!enabled.value) return;
+      mergeRenderer(device);
+    });
+  }
+
   async function scan(): Promise<void> {
+    /*
+     * 关掉时不该发组播：主进程的闸门会直接拒绝，这里先挡一层省一次往返。
+     *
+     * 和 DLNA 的 `scan()` 对齐——那边本来就有这道守卫，妙播这边漏了。
+     * 漏掉的后果：设置里关掉妙播后，设备页的 `ensureScanned` 仍会发一轮
+     * `discover`，主进程抛「已在设置里关闭」，用户看到一条莫名其妙的
+     * 扫描失败提示。
+     */
+    if (!enabled.value) return;
+    /*
+     * 重入保护。
+     *
+     * `ensureScanned` 在面板打开时调用，用户连点「扫描」也会再进来。
+     * 没有这道守卫时两轮 `discover` 并发跑，主进程侧没有 `discovering`
+     * 去重（和 DLNA 不同），等于同时发两轮 mDNS 查询 + 两轮端口扫描。
+     */
+    if (scanning.value) return;
     scanning.value = true;
     try {
+      /*
+       * `discover` 只用来拿「最终全集」和「本机地址」。
+       *
+       * 设备的**增量展示**靠 `onDeviceFound` 推送——扫描过程中
+       * 每发现一台就进列表，用户不用等整轮跑完。这里返回的列表
+       * 用于收尾对齐（补上可能漏掉的、去掉已下线的）。
+       */
       const [found, addrs] = await Promise.all([
-        window.sakura.miplay.discover(5000),
+        /*
+         * 2500ms，不是 5000ms。
+         *
+         * mDNS 窗口本来就 2.5 秒，端口扫描虽然给了 5 秒上限，但设备
+         * 都在前几百毫秒内应答完——`onFound` 一发现就上报，最终列表
+         * 只是收尾对齐。等 5 秒纯粹是让「扫描中」的转圈多转两秒半。
+         */
+        window.sakura.miplay.discover(2500),
         window.sakura.miplay.localAddresses(),
       ]);
       renderers.value = found;

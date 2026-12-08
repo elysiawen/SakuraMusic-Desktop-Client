@@ -47,6 +47,16 @@ export interface ScanPortOptions {
   timeoutMs?: number;
   /** 单地址连接超时。 */
   connectTimeoutMs?: number;
+  /**
+   * 每找到一个可连地址就回调一次，**不等整轮扫完**。
+   *
+   * 这是「搜到哪个先显示哪个」的关键：/24 网段 254 个地址、并发 128、
+   * 单地址 600ms 超时，最坏要 1.2 秒才收工。而大多数设备在前 100ms
+   * 内就完成了三次握手——用户不该为几台丢包的地址等满整轮。
+   *
+   * 回调可能重复（同一地址不会，但调用方自己按 id 去重更安全）。
+   */
+  onFound?: (host: string) => void;
 }
 
 /**
@@ -156,7 +166,21 @@ export async function scanCastPorts(options: ScanPortOptions = {}): Promise<stri
 
       const host = targets[index];
       if (await probePort(host, port, connectTimeout)) {
-        if (!found.includes(host)) found.push(host);
+        if (!found.includes(host)) {
+          found.push(host);
+          /*
+           * 立刻上报，不等整轮结束。
+           *
+           * 放在 `found.includes` 之后：同一地址只报一次。
+           * 回调本身出错不能拖垮扫描——用 try 包住，调用方的 bug
+           * 不该让整轮发现失败。
+           */
+          try {
+            options.onFound?.(host);
+          } catch {
+            // ignore
+          }
+        }
       }
     }
   }

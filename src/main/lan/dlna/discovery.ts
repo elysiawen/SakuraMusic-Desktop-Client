@@ -60,6 +60,15 @@ function headerValue(text: string, name: string): string {
 export function searchRenderers(
   timeoutMs = DEFAULT_SEARCH_MS,
   onSocketError?: (message: string) => void,
+  /**
+   * 每收到一条应答就回调一次，**不等整轮超时**。
+   *
+   * 设备通常几十毫秒内就回 M-SEARCH，而窗口是 3 秒——等满超时再返回
+   * 意味着用户对着空列表坐 3 秒，哪怕电视早就应答了。回调让界面
+   * 增量展示；同一台设备可能被报多次（组播 + 广播两条路都回了），
+   * 调用方按 usn 去重即可。
+   */
+  onHit?: (hit: SsdpHit) => void,
 ): Promise<SsdpHit[]> {
   return new Promise((resolve) => {
     const socket = dgram.createSocket({ type: 'udp4', reuseAddr: true });
@@ -96,12 +105,19 @@ export function searchRenderers(
       const key = usn || location;
       if (hits.has(key)) return;
 
-      hits.set(key, {
+      const hit: SsdpHit = {
         location,
         address: rinfo.address,
         usn: usn || `location:${location}`,
         server: headerValue(text, 'SERVER'),
-      });
+      };
+      hits.set(key, hit);
+      // 立刻上报，不等整轮超时。回调出错不能拖垮扫描。
+      try {
+        onHit?.(hit);
+      } catch {
+        // ignore
+      }
     });
 
     /*

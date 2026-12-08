@@ -173,12 +173,27 @@ const DEFAULT_UNMUTE_VOLUME = 50;
  *
  * 电视收到第一帧后还要建缓冲、起解码器，只给 3 帧往往来不及，
  * 表现为进度条动了但没声音。
+ *
+ * ## 为什么从 14/8/5/3 降到 5/4/3/2
+ *
+ * 原来的大 runway 是在**补偿 TIME_OFFSET 已经过期**：渲染侧要先把整首歌
+ * 下载 + 解码完才推第一帧，那时 `start()` 里宣告的起播时刻早就过去了，
+ * 设备把 latency 钳到 0、丢掉「本该播过」的帧，只能靠多灌几帧把缓冲
+ * 重新垫起来。
+ *
+ * 现在 `refreshTimeOffsetIfStale()` 会在第一帧真正写出前重发 TIME_OFFSET，
+ * 宣告的起播点永远在未来，runway 只需要覆盖设备**解码器启动**那一下。
+ * 剩下的余量由 `playbackDelayUs`（800ms）本身提供，不需要再叠 runway。
+ *
+ * 降下来的直接收益：AU 0 的发送时刻从 `tStart + 298ms` 提前到
+ * `tStart + 107ms`，起播快约 190ms。另外进度上报现在按 TIME_OFFSET
+ * 反推（见 `currentPositionMs()`），与 runway 取值无关。
  */
 function startupRunwayAus(playbackDelayUs: number): number {
-  if (playbackDelayUs >= 700_000) return 14;
-  if (playbackDelayUs >= 350_000) return 8;
-  if (playbackDelayUs >= 200_000) return 5;
-  return 3;
+  if (playbackDelayUs >= 700_000) return 5;
+  if (playbackDelayUs >= 350_000) return 4;
+  if (playbackDelayUs >= 200_000) return 3;
+  return 2;
 }
 
 /**
@@ -598,6 +613,13 @@ export class MiPlaySession {
 
   private paused = false;
   private stopped = false;
+  /**
+   * 暂停发生的墙钟时刻（µs）。0 = 当前不在暂停态。
+   *
+   * 恢复播放时按 `now - pausedAtUs` 平移 TIME_OFFSET，让设备从暂停点
+   * 接着播。见 `resumePlayback()` 里的推导。
+   */
+  private pausedAtUs = 0;
 
   // 时钟推进（暂停恢复时需要重新锚定）
   private streamStartedAtUs = 0;
@@ -1359,6 +1381,82 @@ export class MiPlaySession {
     } catch { /* socket 可能已关 */ }
   }
 
+  /**
+   * 起播时刻已经过期时，重发 TIME_OFFSET。
+   *
+   * ## 为什么必须有
+   *
+   * `start()` 在握手完成那一刻就宣告了「媒体 PTS = base 落在
+   * `now + playbackDelayUs`」。但**第一帧 AU 什么时候到，是不受控的**：
+   *
+   *   渲染侧要 `fetch` 整首歌 → `decodeAudioData` 整首 → 才开始编码。
+   *   中转模式下 36 MB FLAC 是几十秒，90 MB 高码率无损是两分多钟。
+   *
+   * 等第一帧到达时，我们宣告的那个起播点已经**过期几十秒**。设备算出来的
+   * latency 是负数，只能钳到 0，然后把「本该早就播过」的帧丢掉——用户听到
+   * 的是「投送成功，但从第 7~8 秒开始播，进度条还在 0」。
+   *
+   * 而且 `streamLoop` 的 pacing 目标时刻也停在几十秒前，
+   * `waitMs` 恒为负 → 前 `staleSeconds * 46` 帧**完全无节流**地灌进
+   * socket（60 秒 = 2800 帧 ≈ 2.9 MB），一股脑塞给设备。
+   *
+   * ## 修法
+   *
+   * 第一帧真正写出**之前**，检查宣告的起播点还剩多少余量。不够就让
+   * `tStart` / `timeOffsetUs` 一起挪到现在，重新宣告一次。设备收到的是
+   * 一个指向未来的起播点，正常按 latency 排程，不丢帧、不跳播。
+   *
+   * 只在 `streamSentCount === 0` 时做（即 `start()` / `seekToStart()` 之后
+   * 的第一帧）。**流中途饿死不重锚**：那时设备可能已经播过去一段，
+   * 改 TIME_OFFSET 会让它把已经播过的内容重新排程，表现是进度条往回跳。
+   * 中途饿死由背压 + drain 兜底（见 `AUDIO_BACKPRESSURE_BYTES`）。
+   *
+   * @returns 是否重锚了。调用方据此重置 pacing 基准。
+   */
+  private refreshTimeOffsetIfStale(): boolean {
+    if (this.streamSentCount !== 0) return false;
+
+    /*
+     * 暂停中不重锚。
+     *
+     * 暂停时 `streamLoop` 在取帧之前就 continue 了，理论上走不到这里；
+     * 但 `pause()` 与「第一帧恰好被取出来」之间存在一个窗口——那时
+     * `timeOffsetUs` 还停在暂停前的值，按下面的判断会被算成「已过期」
+     * 并重锚，等于把用户的暂停点往后推。`resumePlayback()` 会用
+     * `pausedAtUs` 做正确的平移，这里不要抢它的活。
+     */
+    if (this.paused) return false;
+
+    const nowUs = this.cfg.nowUs();
+    /*
+     * 余量门槛取 `playbackDelayUs` 的一半，下限 250ms。
+     *
+     * 健康路径下第一帧在 `anchor + runway * AU_US` 写出（约 107ms），
+     * 此时余量是 `delay - 107ms ≈ 693ms`，远超门槛，不会误触发。
+     * 只有真的等了几百毫秒以上才重锚。
+     */
+    const minLeadUs = Math.max(250_000, Math.floor(this.playbackDelayUs / 2));
+    const leadUs = this.timeOffsetUs - nowUs;
+    if (leadUs >= minLeadUs) return false;
+
+    /*
+     * 重锚：起播点 = 现在 + 完整起播延迟。
+     *
+     * `streamStartedAtUs` 和 `timeOffsetUs` 一起挪，保持
+     * 「timeOffsetUs = streamStartedAtUs + playbackDelayUs」这个不变式——
+     * `seekToStart()` / `resumePlayback()` 也依赖它。
+     */
+    this.streamStartedAtUs = nowUs;
+    this.timeOffsetUs = nowUs + this.playbackDelayUs;
+    this.sendTimeOffset(this.timeOffsetUs);
+
+    console.log(
+      `[miplay] 起播点已过期 ${Math.round(-leadUs / 1000)} ms，` +
+      `重发 TIME_OFFSET → now+${Math.round(this.playbackDelayUs / 1000)} ms`,
+    );
+    return true;
+  }
+
   /* ---------- 推流 ---------- */
 
   /**
@@ -1406,7 +1504,7 @@ export class MiPlaySession {
 
     console.log(
       `[miplay] 进度上报已启动（每 ${POSITION_INTERVAL_MS} ms，` +
-      `上报原始 PTS，不扣缓冲）`,
+      `按 TIME_OFFSET 反推设备实际播放点）`,
     );
   }
 
@@ -1611,6 +1709,20 @@ export class MiPlaySession {
           reanchor();
         }
 
+        /*
+         * 第一帧写出前校验起播点。
+         *
+         * 渲染侧要先把整首歌下载 + 解码完才推第一帧（见
+         * `useMiPlayCapture.ts` 的文件头），中转模式下这一步是几十秒。
+         * 不重锚的话，`start()` 里宣告的起播点已经过期，设备丢掉
+         * 「本该播过」的帧从中间开始播，而 pacing 目标时刻也停在过去，
+         * 前几千帧无节流灌进 socket。见 `refreshTimeOffsetIfStale()`。
+         */
+        if (this.refreshTimeOffsetIfStale()) {
+          // 起播点挪了，pacing 基准跟着挪：从现在开始留 runway 帧。
+          tStart = Date.now() - this.streamSentCount * AU_US / 1000;
+        }
+
         const index = this.streamSentCount;
         const ptsUs = this.basePositionUs + index * AU_US;
         this.lastPtsUs = ptsUs;
@@ -1722,6 +1834,12 @@ export class MiPlaySession {
   pausePlayback(): void {
     this.paused = true;
     /*
+     * 记下暂停时刻，恢复时按这段时长平移 TIME_OFFSET。
+     *
+     * 见 `resumePlayback()` 里的推导：暂停时长是唯一需要补回的量。
+     */
+    this.pausedAtUs = this.cfg.nowUs();
+    /*
      * **不要 `source.flush()`。**
      *
      * 之前暂停时把整个 AU 队列清空，恢复时主进程无帧可送，要等渲染侧
@@ -1731,45 +1849,92 @@ export class MiPlaySession {
      * 暂停的语义是「停在这里，等着继续」，不是「丢掉已经准备好的数据」。
      * `streamLoop` 会在 `paused` 时原地等待，队列原样保留。
      */
-    // 时间锚定：暂停状态下不推进时钟
   }
 
+  /**
+   * 恢复播放：把 TIME_OFFSET 按**暂停时长**平移，让设备从暂停点接着播。
+   *
+   * ## 为什么是「平移」而不是「重新起算」
+   *
+   * `TIME_OFFSET` 的语义是「媒体 PTS = base 落在哪个墙钟时刻」，设备据此
+   * 算自己此刻该播到哪儿：
+   *
+   *     位置 = base + (now - timeOffsetUs)
+   *
+   * 暂停期间媒体时间不推进、墙钟照走。如果**不**动 `timeOffsetUs`，
+   * 设备会认为「已经过了暂停的那两分钟」，把位置算到暂停点之后两分钟去
+   * ——它要么跳过一大段，要么因为算出的位置超过了已收到的内容而卡住。
+   *
+   * 所以要平移，平移量正好是暂停时长：
+   *
+   *     timeOffsetUs += (now - pausedAtUs)
+   *
+   * 平移之后 `位置 = base + (now - timeOffsetUs)` 恒等于暂停那一刻的位置，
+   * 播放点连续、不跳、不回退。
+   *
+   * ## 之前两种写法为什么都不对
+   *
+   * 1. `streamStartedAtUs = now - sentCount*AU` + `timeOffsetUs = now + delay`
+   *
+   *    两行互不相干，`timeOffsetUs - streamStartedAtUs` 变成
+   *    `sentCount*AU + delay`。暂停在 30 秒处时这个差是 30 秒 + 800ms，
+   *    设备算出的位置整体偏 30 秒——它收到的新 TIME_OFFSET 等于在说
+   *    「base 从现在+800ms 才开始播」，也就是「回到曲首重新来」。
+   *
+   * 2. 照 1 的思路但保持不变式（`timeOffsetUs = streamStartedAtUs + delay`）
+   *
+   *    位置变成 `base + sentCount*AU - delay`，比暂停点**倒退 800ms**。
+   *    设备会把缓冲里已经播过的 800ms 重放一遍——用户听到「恢复时重复
+   *    了一小段」。
+   *
+   * 平移法没有这两个问题：它只补回暂停时长，其余基准一律不动。
+   */
   resumePlayback(): void {
     this.paused = false;
-    /*
-     * **重置 `lastSendUs`（关键）。**
-     *
-     * `currentPositionMs()` 在 `sourceEnded` 分支用
-     * `elapsedUs = now - lastSendUs` 推算播放点，而 `lastSendUs` 只在
-     * 真正写出一帧时才更新，暂停期间完全冻结。暂停 2 分钟再恢复，
-     * elapsed 就凭空多出 120 秒，位置被钳到曲尾 → `checkFinished`
-     * 判「播完」→ 切下一首。
-     *
-     * 平移到现在，等价于把暂停时长从 elapsed 里扣掉。
-     */
-    this.lastSendUs = this.cfg.nowUs();
 
-    // 时钟重新锚定：当前时刻 = streamStartedAtUs + sentCount * AU_US 已经对不上了，
-    // 重新锚定 TIME_OFFSET 即可让音箱对齐回来
-    this.streamStartedAtUs = this.cfg.nowUs() - this.streamSentCount * AU_US;
-    this.timeOffsetUs = this.cfg.nowUs() + this.playbackDelayUs;
-    this.sendTimeOffset(this.timeOffsetUs);
+    const nowUs = this.cfg.nowUs();
     /*
-     * **必须让 `streamLoop` 重设 pacing 基准。**
+     * 没有暂停基准（从没暂停过、或暂停与恢复之间被 seek 打断）就跳过平移。
      *
-     * 不置这个标志的话，`tStart` 还停在起播时刻，`targetMs - Date.now()`
-     * 恒为负 → 等待被完全跳过 → 队列里积压的 AU 瞬间灌进 socket。
-     * 见 `reanchor()` 里关于「必须减掉 `streamSentCount`」的说明。
+     * `seekToStart()` 会把 `paused` 清成 false 并自己重设 TIME_OFFSET，
+     * 那种情况下 `pausedAtUs` 已经过期，再用它平移等于多补一段时间。
      */
+    if (this.pausedAtUs > 0) {
+      const pausedUs = Math.max(0, nowUs - this.pausedAtUs);
+      this.pausedAtUs = 0;
+      if (pausedUs > 0) {
+        // 两条时间轴一起平移，维持 timeOffsetUs = streamStartedAtUs + delay
+        this.streamStartedAtUs += pausedUs;
+        this.timeOffsetUs += pausedUs;
+        this.sendTimeOffset(this.timeOffsetUs);
+        console.log(
+          `[miplay] 恢复播放：TIME_OFFSET 平移 ${Math.round(pausedUs / 1000)} ms`,
+        );
+      }
+    }
+
     /*
-     * 恢复时按**冷启动**给满 runway，不要沿用上次 seek 的 `hotSeek`。
+     * **重置 `lastSendUs`。**
      *
-     * `hotSeek` 为真时 runway 只有 2 帧（约 43ms）。那是「电视缓冲还是
-     * 热的、拖进度条不该多等」的场景。而暂停之后电视那边的缓冲状态
-     * 不确定——它可能一直压着，也可能已经放空。给满 runway 只是「这几帧
-     * 不按节奏等，直接送出去」，不会引入延迟，只会让恢复更稳。
+     * 它只在真正写出一帧时才更新，暂停期间完全冻结。`checkFinished()`
+     * 用「最后一个 AU 送出之后过了多久」判播完，不重置的话暂停两分钟
+     * 再恢复，那个时长会凭空多出两分钟——恢复瞬间就被判成「播完」，
+     * 直接切下一首。
      */
-    this.hotSeek = false;
+    this.lastSendUs = nowUs;
+
+    /*
+     * 恢复时**不要**按冷启动灌满 runway。
+     *
+     * 暂停期间 `streamLoop` 原地等待、队列原样保留，所以恢复那一刻
+     * socket 里还压着暂停前没送完的 AU（稳态下约 800ms）。设备侧缓冲
+     * 也是满的。给满 runway 等于在已有积压之上再灌 5 帧，设备侧表现为
+     * 「先静一下，然后猛地出声」。
+     *
+     * 恢复本质上是「接着上次的位置继续」，和热 seek 一样是热路径：
+     * 缓冲还在，只留最小 runway 让 pacing 立刻追上。
+     */
+    this.hotSeek = true;
     this.pendingReanchor = true;
   }
 
@@ -1942,6 +2107,14 @@ export class MiPlaySession {
     // 重新开始：清掉播完标记
     this.finished = false;
     this.sourceEnded = false;
+    /*
+     * 清掉暂停基准。
+     *
+     * seek 是一个明确的「从这里重新开始」，下面还会把 `paused` 清成 false。
+     * `pausedAtUs` 留着的话，下次 `resumePlayback()` 会拿一个过期时刻去
+     * 平移 TIME_OFFSET——多补上「暂停到 seek 之间」那段时间。
+     */
+    this.pausedAtUs = 0;
 
     /*
      * 清掉暂停态。
@@ -2076,13 +2249,42 @@ export class MiPlaySession {
     const playedMs = this.currentPositionMs();
     const totalMs = this.mediaDurationMs;
 
-    // 不知道总时长时，用已送出的时长兜底
-    //
-    // 这里也**不扣缓冲**，和 `currentPositionMs()` 保持一致：
-    // 两边用同一个口径，`playedMs + 100 >= targetMs` 才有意义。
-    const targetMs = totalMs > 0
-      ? totalMs
-      : Math.round((this.basePositionUs + this.streamSentCount * AU_US) / 1000);
+    /*
+     * 目标位置：以**实际送出的内容末端**为准，元数据时长只做兜底。
+     *
+     * `base + sentCount * AU` 是「我们真的编码并推出去了多少音频」，
+     * 这是地面真相。`mediaDurationMs` 来自渲染侧上报的
+     * `<audio>.duration`，它和实际解码出来的帧数会差几百毫秒，偶尔
+     * 差得更多（上游元数据不准、试听片段、格式边界）。
+     *
+     * 两个方向都出过问题：
+     *
+     * - 元数据**偏大**（说 300 秒、实际只有 280 秒）：`playedMs` 是按
+     *   墙钟推的，它会一路涨到 300 秒。用户在 280 秒处就听完了，
+     *   剩下 20 秒对着静音等自动切歌。
+     * - 元数据**偏小**：还没播完就判「播完」，结尾被切掉。
+     *
+     * 用送出的末端就都不成立：它精确等于音频内容结束的位置。
+     */
+    const sentEndMs = Math.round(
+      (this.basePositionUs + this.streamSentCount * AU_US) / 1000,
+    );
+    const targetMs = sentEndMs > 0 ? sentEndMs : totalMs;
+
+    /*
+     * **最后一个 AU 送出后，至少还要过一个 AU 时长才算播完。**
+     *
+     * `currentPositionMs()` 按 TIME_OFFSET 反推，而那个基准是「设备开始播
+     * base 的时刻」。最后一个 AU 刚写进 socket 时，设备还没收到它——
+     * 时钟抖动（`nowUs` 精度、socket 缓冲、调度延迟）完全可能让反推值
+     * 提前一点点越过 `sentEnd`，于是这首在**最后一帧还没播**的时候就被
+     * 判成播完，自动切下一首。
+     *
+     * 用户听到的是「结尾被切掉半个字」。加这一道下限既不需要额外状态，
+     * 也不会拖慢正常路径：AU 送出到播完本来就隔着
+     * `playbackDelayUs - runway * AU_US ≈ 693ms`。
+     */
+    if (this.lastSendUs > 0 && this.cfg.nowUs() - this.lastSendUs < AU_US) return;
 
     if (playedMs + 100 >= targetMs) {
       this.finished = true;
@@ -2093,30 +2295,42 @@ export class MiPlaySession {
   /**
    * 电视此刻播到的位置（毫秒）。
    *
-   * ## 上报**原始 PTS**，不要再扣缓冲
+   * ## 用「发给设备的 TIME_OFFSET」反推，不要用帧数
    *
-   * 参考实现 `web_cast.py:524` 就是这一句：
+   * `TIME_OFFSET` 的语义是「媒体 PTS = basePositionUs 落在哪个墙钟时刻」。
+   * 我们把它发给设备，设备就按这个基准排程播放。所以设备此刻播到哪儿，
+   * 就是这一个式子：
    *
-   *     STATE.position_ms = int(pts_us / 1000)
+   *     播放位置 = base + (now - timeOffsetUs)
    *
-   * 直接把刚送出去那一帧的 PTS 原样报上去。
+   * 这是**唯一**和设备的实际行为对得上的算法：它只依赖我们已经宣告出去
+   * 的那个值，seek / 暂停恢复 / 多设备统一锚点全都自动跟着走。
    *
-   * 之前这里写成 `sentUs - playbackDelayUs`，理由是「送出去的总跑在
-   * 播放点前面」。但那个推理漏了一项：pacing 让第 `index` 帧在
-   * `tStart + (index + runway) * AU` 时刻送出，所以「已送出帧数」本身
-   * 就比「已过去的时间」多出 `runway` 帧（14 帧 ≈ 299ms）。
+   * ## 之前两种写法为什么都不对
    *
-   * 两个误差叠在一起：
+   * 1. `sentUs = base + streamSentCount * AU_US`（直接上报已送出的 PTS，
+   *    参考实现 `web_cast.py:524` 就是这么写的）：
+   *    送出永远跑在播放前面。稳态下超前量正好是
+   *    `playbackDelayUs - runway * AU_US`，800ms - 107ms ≈ **693ms**。
+   *    进度条和歌词因此整体快半拍。
    *
-   *     上报值 = sentUs - delay
-   *     真实值 = base + (now - tStart) - delay
-   *     差值   = -runway * AU ≈ -299ms
+   * 2. `sentUs - playbackDelayUs`：
+   *    又额外多扣了 `runway * AU_US`（原来 runway=14 时是 298ms），
+   *    从「快 693ms」翻成「慢 298ms」——这就是当时记下的
+   *    「歌词整体滞后、整首固定偏移」。
    *
-   * 再算上 delay 那 800ms 的额外扣除，上报位置比电视实际播放点
-   * **小了约 1.1 秒**。
+   * 两个式子的共同毛病是都从**发送侧**推算，而设备的真实进度只由
+   * 我们宣告的 TIME_OFFSET 决定。改成从 timeOffsetUs 反推之后，
+   * 偏差恒为 0，与 runway / delay / 网速都无关。
    *
-   * 电视拿这个数字驱动歌词滚动 → 歌词整体滞后、从头就错、整首固定
-   * 偏移——正是用户报的现象。
+   * ## 上下钳位
+   *
+   * - **下界 `base`**：seek 之后设备要等到 `anchor + delay` 才起播，
+   *   这段窗口里 `now - timeOffsetUs` 是负的，不能把进度条拖到起点之前。
+   * - **上界 `base + sentCount * AU`**：不能报出还没送出去的内容。
+   *
+   * 上界始终是「已送出内容的末端」，送完之后它就固定在音频真实结尾。
+   * `checkFinished()` 用同一个值当目标，两边天然一致——详见那里的说明。
    */
   private currentPositionMs(): number {
     if (this.paused) return Math.round(this.lastReportedPositionMs);
@@ -2124,34 +2338,41 @@ export class MiPlaySession {
     /*
      * 刚 seek / 切歌完，还没有任何 AU 送出去。
      *
-     * 这时直接返回起始位置：电视那边已经从 `startMs` 开始播了，
-     * 走下面的公式会算出 `base - delay` 之类的负数，进度条会跳一下。
+     * 这时直接返回起始位置：设备那边还没起播，走下面的公式会算出
+     * `base - delay` 之类的负数，进度条会跳一下。
      */
     if (this.streamSentCount === 0) {
       return Math.round(this.basePositionUs / 1000);
     }
 
-    const sentUs = this.basePositionUs + this.streamSentCount * AU_US;
+    // 设备按 TIME_OFFSET 排程：它此刻播到的媒体时间。
+    const playedUs = this.basePositionUs + (this.cfg.nowUs() - this.timeOffsetUs);
 
     /*
-     * AU 送完之后，播放点要按墙钟继续往前走。
+     * 上界：**已送出内容的末端**，无论这首送完没有。
      *
-     * 只用 `streamSentCount` 的话，最后一个 AU 送出去之后它就冻住了，
-     * `checkFinished` 的 `playedMs + 100 >= targetMs` 永远不成立，
-     * 自动切下一首就永远不触发。
+     * 这个值就是「我们真的编码并推出去了多少音频」，是地面真相：
+     *
+     * - 没送完时，它随 `streamSentCount` 增长，进度条不会跑到编码前面；
+     * - 送完之后它固定下来，正好等于音频内容的真实结尾。
+     *
+     * ## 为什么不用 `mediaDurationMs` 封顶
+     *
+     * 那是渲染侧上报的 `<audio>.duration`，和实际解码出来的帧数会差
+     * 几百毫秒，偶尔差得更多（上游元数据不准、试听片段、格式边界）。
+     *
+     * 用它封顶会踩一个死锁：元数据比实际**小**的时候（说 280 秒、
+     * 实际推出 300 秒），位置被卡在 280 秒，而 `checkFinished()` 的
+     * 目标是送出末端的 300 秒——`playedMs` 永远追不上，这首永远判不出
+     * 「播完」，自动切歌彻底卡死。
+     *
+     * 用送出末端就两边天然一致：位置最多走到内容结束，
+     * `checkFinished()` 也以那里为目标。
      */
-    let playingUs = sentUs;
+    const upperUs = this.basePositionUs + this.streamSentCount * AU_US;
 
-    if (this.sourceEnded) {
-      const elapsedUs = Math.max(0, this.cfg.nowUs() - this.lastSendUs);
-      playingUs = sentUs + elapsedUs;
-      // 不能超过这首的总时长
-      if (this.mediaDurationMs > 0) {
-        playingUs = Math.min(playingUs, this.mediaDurationMs * 1000);
-      }
-    }
-
-    return Math.round(Math.max(0, playingUs) / 1000);
+    const clampedUs = Math.min(Math.max(playedUs, this.basePositionUs), upperUs);
+    return Math.round(clampedUs / 1000);
   }
 
   /* ---------- 清理 ---------- */

@@ -12,7 +12,7 @@
  * 所以 manager 只需要：发现 → 缓存 → cast（启动 session）→ 控制（session 方法）→ release。
  */
 
-import { scanMiPlayServices, CONTROL_PORT } from './discovery.js';
+import { scanMiPlayServices, CONTROL_PORT, type MiPlaySpeaker } from './discovery.js';
 import { MiPlaySession, type MiPlaySessionStatus } from './session.js';
 import { ControlSession, DEFAULT_IDENTITY } from './control.js';
 import { localIPv4Addresses } from '../localNet';
@@ -92,41 +92,81 @@ export class MiPlayManager {
    */
   deviceName?: () => string;
 
+  /**
+   * 一台设备就绪时的回调（增量发现）。
+   *
+   * 由 IPC 层挂上，用来把设备**立刻**推给渲染进程。
+   * 不挂也能用，只是要等整轮扫描结束才看得到设备。
+   */
+  onDeviceFound?: (info: MiPlayRendererInfo) => void;
+
+  /**
+   * 把一条 speaker 合并进缓存，返回合并后的 info。
+   *
+   * 抽出来是因为两条路径都要用：`discover()` 的收尾合并，
+   * 以及扫描过程中的增量上报（`onSpeaker`）。
+   */
+  private absorb(s: MiPlaySpeaker): MiPlayRendererInfo {
+    const existing = this.cache.get(s.host);
+    const info: MiPlayRendererInfo = {
+      /*
+       * **先继承上轮查到的真名，再覆盖扫描能给的字段。**
+       *
+       * 之前这里从零重建对象，`miName` / `roomName` 全丢。后果是：
+       *
+       *   1. 下面 `!r.miName` 的过滤条件重新成立 → **每轮扫描都对每台
+       *      设备再开一条 8899 控制连接**（`fetchDeviceInfo`，1.2s 超时）；
+       *   2. 若这次 `fetchDeviceInfo` 失败（设备正忙、刚好在投送边缘），
+       *      卡片标题从「客厅电视」退回成 IP；
+       *   3. 和「设备同一时间只接受一个控制连接」的约束直接冲突。
+       */
+      ...existing,
+      id: s.host,
+      name: existing?.name || s.name,
+      model: existing?.model || s.model,
+      host: s.host,
+      controlPort: CONTROL_PORT,
+      source: s.serviceType === 'mi-connect' || s.serviceType === 'lyra' ? 'mdns' : 'port-scan',
+    };
+    if (!existing || (s.name && s.name !== s.host)) {
+      // mDNS 扫到了更好的名字就更新（端口扫描兜底只有 IP）
+      info.name = s.name;
+      info.model = s.model;
+      info.source = s.advertisesMiPlay ? 'mdns' : existing?.source ?? 'port-scan';
+    }
+    this.cache.set(s.host, info);
+    return info;
+  }
+
   /** 一轮扫描（给「点一下」用）。 */
   async discover(timeoutMs = 2500): Promise<MiPlayRendererInfo[]> {
-    const { speakers, error } = await scanMiPlayServices(timeoutMs);
+    /*
+     * 增量上报：mDNS 一有设备就推，不等端口扫描跑完。
+     *
+     * 端口扫描要 5 秒（/24 网段 254 个地址），而 mDNS 应答通常几十毫秒
+     * 就到齐。之前两者一起 `Promise.all` 等，用户必须等满 5 秒才能看到
+     * 任何设备——哪怕 mDNS 早就报上来了。
+     *
+     * 回调里做两件事：写缓存 + 通知渲染侧。同一台设备可能被报多次
+     * （mDNS 先给 IP 名、TXT 晚到再给真名），渲染侧按 id 合并即可。
+     */
+    const seen = new Set<string>();
+    const { speakers, error } = await scanMiPlayServices(timeoutMs, (s) => {
+      const info = this.absorb(s);
+      /*
+       * 只在**第一次见到这台**、或名字变好时上报。
+       *
+       * 设备会周期广播，每条都推会让界面反复重渲染同一张卡片。
+       * 判据用「之前没报过 或 名字变了」——名字是用户唯一看得出的变化。
+       */
+      const key = `${info.id}|${info.name}|${info.miName ?? ''}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      this.onDeviceFound?.(info);
+    });
     this.error = error;
 
-    for (const s of speakers) {
-      const existing = this.cache.get(s.host);
-      const info: MiPlayRendererInfo = {
-        /*
-         * **先继承上轮查到的真名，再覆盖扫描能给的字段。**
-         *
-         * 之前这里从零重建对象，`miName` / `roomName` 全丢。后果是：
-         *
-         *   1. 下面 `!r.miName` 的过滤条件重新成立 → **每轮扫描都对每台
-         *      设备再开一条 8899 控制连接**（`fetchDeviceInfo`，1.2s 超时）；
-         *   2. 若这次 `fetchDeviceInfo` 失败（设备正忙、刚好在投送边缘），
-         *      卡片标题从「客厅电视」退回成 IP；
-         *   3. 和「设备同一时间只接受一个控制连接」的约束直接冲突。
-         */
-        ...existing,
-        id: s.host,
-        name: existing?.name || s.name,
-        model: existing?.model || s.model,
-        host: s.host,
-        controlPort: CONTROL_PORT,
-        source: s.serviceType === 'mi-connect' || s.serviceType === 'lyra' ? 'mdns' : 'port-scan',
-      };
-      if (!existing || (s.name && s.name !== s.host)) {
-        // mDNS 扫到了更好的名字就更新（端口扫描兜底只有 IP）
-        info.name = s.name;
-        info.model = s.model;
-        info.source = s.advertisesMiPlay ? 'mdns' : existing?.source ?? 'port-scan';
-      }
-      this.cache.set(s.host, info);
-    }
+    for (const s of speakers) this.absorb(s);
 
     /*
      * 补齐设备真名（`miName` / `roomName`）。
@@ -162,13 +202,29 @@ export class MiPlayManager {
            */
           const cur = this.cache.get(r.host);
           if (!cur) return;
-          this.cache.set(r.host, {
+          const enriched: MiPlayRendererInfo = {
             ...cur,
             miName: meta.miName,
             roomName: meta.roomName,
             model: cur.model || meta.model || '',
-          });
+          };
+          this.cache.set(r.host, enriched);
+          /*
+           * **补到真名就立刻推一次。**
+           *
+           * 不推的话，用户先看到的是 IP 名（mDNS 没覆盖的那批），
+           * 要等 `discover()` 整个返回、渲染侧 `renderers.value = found`
+           * 整体替换后才会变成真名——那是 2.5s 扫描窗口 + 1.2s 查询
+           * 超时之后，接近 4 秒。
+           *
+           * 增量发现的意义就是「早知道早显示」，真名同样该早显示。
+           */
           if (meta.miName) {
+            try {
+              this.onDeviceFound?.(enriched);
+            } catch {
+              // 回调出错不影响扫描
+            }
             console.log(`[miplay] ${r.host} 真名: ${meta.miName}${meta.roomName ? ` @ ${meta.roomName}` : ''}`);
           }
         }),
@@ -341,6 +397,21 @@ export class MiPlayManager {
     const s = this.sessions.get(id);
     if (!s) return;
     s.pushAu({ captureUs: ptsUs, aac });
+  }
+
+  /**
+   * 同一帧 AU 广播给多台设备。
+   *
+   * 编码只做一次、AU 复用（多设备共享一条管线）。每个会话各自入队，
+   * 队列互相独立——一台设备网络慢不会拖累其余。
+   *
+   * Buffer 共享同一个引用：`pushAu` 只把引用放进队列，不修改内容。
+   */
+  pushFrameAll(ids: readonly string[], aac: Buffer, ptsUs: number): void {
+    for (const id of ids) {
+      const s = this.sessions.get(id);
+      if (s) s.pushAu({ captureUs: ptsUs, aac });
+    }
   }
 
   /**

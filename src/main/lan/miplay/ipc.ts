@@ -12,6 +12,26 @@ import { getConfig } from '../../config/store.js';
 
 const manager = new MiPlayManager();
 
+/**
+ * 把 IPC 送来的 AU 收敛成 Buffer。
+ *
+ * 渲染进程开了 contextIsolation + sandbox，没有 Node 的 `Buffer`，所以传过来
+ * 的是 `Uint8Array`；主进程这边统一转成 Buffer 给打包管线用。
+ *
+ * 不是 `Buffer` / `Uint8Array` 就返回 null，让调用方直接丢——不要强转，
+ * `Buffer.from(undefined)` 会抛，异常冒到 IPC 层就是一条没人处理的错误。
+ */
+function toAuBuffer(au: unknown): Buffer | null {
+  if (au instanceof Buffer) return au;
+  if (au instanceof Uint8Array) return Buffer.from(au.buffer, au.byteOffset, au.byteLength);
+  return null;
+}
+
+/** PTS 收敛：非有限数一律当 0（`NaN` 会让后续 `writeUInt32BE` 抛 RangeError）。 */
+function toPts(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : 0;
+}
+
 // 闸门：关了就不让进。配置变更时动态切换 enabled 值。
 let enabled = true;
 const handle = createIpcGate(() => enabled);
@@ -65,6 +85,21 @@ export function registerMiPlayIpc(initialEnabled = true): void {
     }
   };
 
+  /**
+   * 扫到一台设备 → 立刻推给所有窗口。
+   *
+   * 这是「搜到哪个先显示哪个」的关键：mDNS 应答通常几十毫秒就到，
+   * 而 8899 端口扫描要好几秒。之前两者一起 `Promise.all` 等，
+   * 用户必须等端口扫描跑完才看得到任何设备——哪怕 mDNS 早就报上来了。
+   *
+   * 用广播而不是只发给某一个窗口：设备页、设置页都可能开着。
+   */
+  manager.onDeviceFound = (info: MiPlayRendererInfo): void => {
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed()) win.webContents.send('miplay:device-found', info);
+    }
+  };
+
   /*
    * 会话异常结束 → 推给所有窗口。
    *
@@ -112,16 +147,64 @@ export function registerMiPlayIpc(initialEnabled = true): void {
 
   handle('miplay:active-ids', (): string[] => manager.activeIds());
 
-  handle('miplay:push-frame', (id: unknown, au: unknown, ptsUs: unknown): void => {
+  /*
+   * 单帧推送。
+   *
+   * **必须用 `ipcMain.on`，不能用 `handle`。**
+   *
+   * 渲染侧现在是 `ipcRenderer.send`（单向，不关心返回值）。`handle` 只
+   * 响应 `invoke`，通道名一样但对不上——`send` 过来的帧主进程永远收不到，
+   * 表现就是「握手全过、连接全通、一个 AU 都没有」。
+   */
+  ipcMain.removeAllListeners('miplay:push-frame');
+  ipcMain.on('miplay:push-frame', (_event, id: unknown, au: unknown, ptsUs: unknown) => {
+    if (!enabled) return;
     if (typeof id !== 'string') return;
-    if (!(au instanceof Buffer || au instanceof Uint8Array)) return;
-    const pts = typeof ptsUs === 'number' && Number.isFinite(ptsUs) ? ptsUs : 0;
-    manager.pushFrame(id, au instanceof Buffer ? au : Buffer.from(au), pts);
+    const buf = toAuBuffer(au);
+    if (!buf) return;
+    manager.pushFrame(id, buf, toPts(ptsUs));
+  });
+
+  /*
+   * 批量广播：同一帧 AU 给多台设备。
+   *
+   * 编码只做一次，AU 复用（多设备共享一条管线）。这里逐个入队而不是
+   * 让渲染侧循环发 N 条 `push-frame`——IPC 上的数据量一样，但少 N-1 次
+   * 跨进程调用与 N-1 次反序列化。
+   */
+  ipcMain.removeAllListeners('miplay:push-frame-all');
+  ipcMain.on('miplay:push-frame-all', (_event, ids: unknown, au: unknown, ptsUs: unknown) => {
+    if (!enabled) return;
+    if (!Array.isArray(ids)) return;
+    const buf = toAuBuffer(au);
+    if (!buf) return;
+    /*
+     * 只转换一次 Buffer，然后每个会话各自入队。
+     *
+     * `pushAu` 只是把引用放进队列，不会改动内容，所以共享同一个 Buffer
+     * 是安全的——这正是「编码一次、广播 N 次」省下来的那部分。
+     */
+    const targets = ids.filter((id): id is string => typeof id === 'string');
+    manager.pushFrameAll(targets, buf, toPts(ptsUs));
   });
 
   handle('miplay:queue-depth', (id: unknown): number => {
     if (typeof id !== 'string') return 0;
     return manager.queueDepth(id);
+  });
+
+  /**
+   * 批量取队列深度（多设备背压）。
+   *
+   * 返回 `{ id: depth }`。查不到的 id 不出现在结果里，调用方按 0 处理。
+   */
+  handle('miplay:queue-depths', (ids: unknown): Record<string, number> => {
+    const out: Record<string, number> = {};
+    if (!Array.isArray(ids)) return out;
+    for (const id of ids) {
+      if (typeof id === 'string') out[id] = manager.queueDepth(id);
+    }
+    return out;
   });
 
   handle('miplay:play', (id: unknown): void => {
