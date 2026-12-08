@@ -9,8 +9,11 @@ import ModePicker from './ModePicker.vue';
 import { nowPlayingModeDef } from './nowPlayingModes';
 
 /**
- * 全屏播放页的顶栏内容：左边「收起 + 状态胶囊 + 弹出」，右边「样式菜单 /
+ * 全屏播放页的顶栏内容：左边「收起 + 弹出 + 状态胶囊」，右边「样式菜单 /
  * 队列 / 窗口按钮」。所有播放页样式共享，唯一的一份。
+ *
+ * 左边这簇的顺序是「收起 → 弹出 → 胶囊」：胶囊会随投送状态出现/消失，
+ * 放在最右边，出现时不会把左边的固定按钮挤动。
  *
  * 播放页样式的约定是「一个文件自治整个页面」——背景、歌词排版、底部播放条
  * 都归样式自己发挥；唯独顶栏这条保持统一，新样式把 `<TopActions />`
@@ -102,6 +105,15 @@ onBeforeUnmount(() => {
       >
         <AppIcon :name="isPopOut ? 'pop-in' : 'chevron-down'" :size="isPopOut ? 18 : 20" />
       </button>
+      <button
+        v-if="!isPopOut"
+        type="button"
+        class="btn-icon"
+        title="弹出为独立窗口"
+        @click="popOut"
+      >
+        <AppIcon name="external" :size="18" />
+      </button>
       <!--
         状态胶囊：投放 / 跟随 / 一起听，和主窗口顶栏是同一个组件。
 
@@ -118,15 +130,6 @@ onBeforeUnmount(() => {
         :mirror="outputMirror"
         :auto-suppressed="!isPopOut && !ui.lyricsOpen"
       />
-      <button
-        v-if="!isPopOut"
-        type="button"
-        class="btn-icon"
-        title="弹出为独立窗口"
-        @click="popOut"
-      >
-        <AppIcon name="external" :size="18" />
-      </button>
     </div>
 
     <div class="np-top-actions no-drag" @dblclick.stop>

@@ -188,6 +188,20 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
+  <!--
+    **外层这个 `v-if` 必须包在 `<Transition>` 里。**
+
+    之前是裸的 `v-if="visible"`：开始投送时整个 hub（含胶囊）一次性挂载，
+    而 `<Transition>` 默认**不给首次挂载播动画**——所以胶囊是硬切出来的，
+    内层那套 `chip-enter-active` 一次都没跑过。
+
+    加 `appear` 让首次挂载也走 enter 流程。
+
+    断开投送时 `visible` 变 false，整个 hub 会被卸载——内层胶囊的 leave
+    动画同样来不及播（父节点已经没了）。所以外层也得有 `<Transition>`，
+    让「整个 hub 消失」这件事自己走一遍离场。
+  -->
+  <Transition name="hub-fade" appear>
   <div
     v-if="visible"
     class="output-hub no-drag"
@@ -198,20 +212,48 @@ onBeforeUnmount(() => {
     @focusout="hide"
   >
     <!--
-      胶囊和它的下拉包在一起：下拉锚定的是这颗胶囊，不是整个 hub。
-      hub 里并排放着一起听徽标，若让下拉相对 hub 居中，它会偏向两个元素的中点。
+      入场动画：圆点先浮现，再展开成胶囊；收起来反向。
+
+      ## 为什么用 `clip-path` 而不是 `width` / `scaleX`
+
+      `width` 不能过渡到 `auto`；用 `max-width` 过渡的话曲线跟着最大宽度
+      走，前 80% 时间看起来没动、最后 20% 突然长完。
+      `scaleX` 会把里面的文字和图标一起横向压扁，展开过程中文字是变形的。
+
+      `clip-path: inset(...)` 只裁不缩，文字始终是正常比例，只是「露出来」
+      多少；而且走合成层，不触发重排。
+
+      ## 展开锚点为什么在圆点上
+
+      圆点（`.output-dot`）是胶囊的第一个子元素，`padding-left: 10px`，
+      所以它的圆心离左边缘约 13px。
+
+      从**左边缘**开始展开（`inset(0 calc(100% - 13px) 0 0)`）意味着：
+      第一帧只有圆点所在的那一小条可见，然后胶囊向右长出去。圆点从第一帧
+      就在正确位置，不需要替身，也不会出现「两个圆点交接」的瞬间。
+
+      从**中心**展开虽然更「对称」，但圆点在左端会被裁到 50% 之后才出现，
+      和圆点先浮现的意图矛盾。
+
+      ## `:duration` 必须显式给
+
+      Vue 的 `<Transition>` 靠读**根元素**的 `transition`/`animation` 时长
+      来决定何时移除 `enter-active` 类。这里的动画全在子元素
+      `.output-chip` 上，根元素 `.hub-cast` 没有动画——不显式指定的话
+      Vue 会认为「时长为 0」，立刻摘掉 `enter-active`，动画根本不会播。
     -->
-    <div v-if="showChip" ref="castRef" class="hub-cast">
-      <button type="button" class="output-chip" title="点击断开全部" @click="detachAll">
-        <span class="output-dot" />
-        <AppIcon name="cast" :size="11" />
-        <span class="output-name">{{ summary }}</span>
-        <!-- 只有一台时没有下拉，箭头也就不该出现。 -->
-        <template v-if="expandable">
-          <AppIcon v-if="open" name="chevron-up" :size="11" />
-          <AppIcon v-else name="chevron-down" :size="11" />
-        </template>
-      </button>
+    <Transition name="chip" appear :duration="{ enter: 420, leave: 340 }">
+      <div v-if="showChip" ref="castRef" class="hub-cast">
+        <button type="button" class="output-chip" title="点击断开全部" @click="detachAll">
+          <span class="output-dot" />
+          <AppIcon name="cast" :size="11" />
+          <span class="output-name">{{ summary }}</span>
+          <!-- 只有一台时没有下拉，箭头也就不该出现。 -->
+          <template v-if="expandable">
+            <AppIcon v-if="open" name="chevron-up" :size="11" />
+            <AppIcon v-else name="chevron-down" :size="11" />
+          </template>
+        </button>
 
       <Teleport to="body">
         <Transition name="hub-pop">
@@ -273,11 +315,16 @@ onBeforeUnmount(() => {
         </div>
         </Transition>
       </Teleport>
-    </div>
+      </div>
+    </Transition>
 
     <!--
       一起听徽标：两个头像 + 回形针，和全屏播放页 TopActions 是同一套视觉。
       它不进上面的下拉——那是一组「设备」，而这是一个「房间」。
+
+      动画见下方 `.hub-together` 的注释：两个头像从中间分开、回形针随后接上。
+      和胶囊那套「圆点 → 展开」是两条独立的线，因为结构不同——
+      胶囊有一个可作锚点的圆点，徽标没有。
     -->
     <span v-if="inRoom" class="hub-together-wrap" @mouseenter="showTip" @mouseleave="hideTip">
       <button
@@ -408,7 +455,7 @@ onBeforeUnmount(() => {
           </span>
         </span>
         </Transition>
-      </Teleport>
+        </Teleport>
     </span>
 
     <!-- 借用会员的确认框：和一起听页面用的是同一个组件，措辞只该有一套。 -->
@@ -418,6 +465,7 @@ onBeforeUnmount(() => {
       @confirm="confirmShare"
     />
   </div>
+  </Transition>
 </template>
 
 <style scoped>
@@ -446,6 +494,232 @@ onBeforeUnmount(() => {
 .hub-cast {
   position: relative;
   display: inline-flex;
+}
+
+/* ==================== 入场动画：圆点 → 胶囊 ==================== */
+
+/*
+ * 外层 hub 的过渡：只做「让内层动画有机会播完」这件事。
+ *
+ * 为什么需要它：`visible` 变 false 时整个 hub 被卸载，内层胶囊的
+ * leave 动画还没跑完父节点就没了——用户看到的是硬切。
+ *
+ * 所以外层给一个足够长的「空过渡」：`opacity` 只在最后 60% 才降，
+ * 前面那段时间留给内层的收起动画。`duration` 必须 ≥ 内层 leave 总时长
+ * （340ms），这里取 360ms。
+ *
+ * 进场几乎不做任何事（`opacity: 1` 立刻到位），因为进场该由内层的
+ * 「圆点 → 胶囊」来表达，外层再淡入会显得重复。
+ */
+.hub-fade-enter-active {
+  transition: none;
+}
+
+.hub-fade-leave-active {
+  transition: opacity 140ms var(--ease) 220ms;
+}
+
+.hub-fade-leave-to {
+  opacity: 0;
+}
+
+/*
+ * 节拍（enter 共 420ms）：
+ *
+ *   0ms     圆点淡入 + 从 0.4 放大到 1（180ms，轻微过冲）
+ *   70ms    胶囊从圆点位置向右展开（300ms）
+ *   170ms   图标与文字淡入（170ms）
+ *
+ * 70ms 的圆点停留是刻意的：太短看不清「有个圆点」，太长每次投送都要等。
+ *
+ * ## 曲线
+ *
+ * 展开用 `--chip-open`：`cubic-bezier(0.22, 1.1, 0.36, 1)`。
+ * 末端略微过冲（1.1 的控制点）再回落，给「展开」一点惯性——
+ * 幅度很小，不会像弹簧那样跳。
+ *
+ * 收起用 `--chip-close`：`cubic-bezier(0.4, 0, 0.7, 0.4)`，纯加速收进去。
+ * 收起该干脆，拖着反而烦。
+ */
+.hub-cast {
+  --chip-open: cubic-bezier(0.22, 1.1, 0.36, 1);
+  --chip-close: cubic-bezier(0.4, 0, 0.7, 0.4);
+  --chip-radius: 13px;
+  /*
+   * 展开起点：等于胶囊高度 26px，让第一帧是一个**正圆**。
+   *
+   * 圆点在 `padding-left: 10px` 处、宽 6px，占据 10~16px，圆心在 13px。
+   * 若把锚点设成 13px（圆心位置），圆点会被裁掉右半边——第一帧看到的
+   * 是半个圆，不是「一个圆圈」。
+   *
+   * 取 26px 则第一帧是 26×26 + `round 13px` = 正圆，圆心 13px 正好落在
+   * 圆心，圆点完整可见，外圈那 2px 呼吸光晕也在范围内。
+   */
+  --chip-anchor: 26px;
+}
+
+/*
+ * 动画期间裁掉溢出：`clip-path` 只管视觉，按钮的 `border` 和
+ * `box-shadow` 画在裁切区外，不裁会看到「幽灵边框」。
+ */
+.chip-enter-active .output-chip,
+.chip-leave-active .output-chip,
+.hub-cast .output-chip {
+  overflow: hidden;
+}
+
+/*
+ * **入场动画直接挂在基础规则上，不依赖 `-enter-active` 类。**
+ *
+ * 之前写在 `.chip-enter-active .output-chip` 里，结果一次都没播。
+ * 原因是这个组件的挂载时机和 `<Transition>` 的类名约定对不上：
+ *
+ * - `visible`（外层 `v-if`）和 `showChip`（内层 `v-if`）几乎等价，
+ *   两者在同一次渲染里一起变 true，内层 `<Transition>` 根本没观察到
+ *   「从无到有」的过程；
+ * - 加 `appear` 之后 Vue 用的是 `-appear-from/active/to` 这套类名，
+ *   而不是 `-enter-*`，写在 `-enter-active` 上的规则依然匹配不到。
+ *
+ * 换个思路：CSS 动画在元素**被创建**时本来就会自动播放一次。胶囊是
+ * `v-if` 出来的，挂载即新建，所以把动画写在 `.output-chip` 自己身上
+ * 就够了，不需要任何过渡类名参与。
+ *
+ * 这样还顺带解决「只有一起听 → 开始投送」这种中途出现的情况：
+ * 胶囊元素同样是新建的，动画照样播。
+ */
+.output-chip {
+  animation: chip-open 300ms cubic-bezier(0.22, 1.1, 0.36, 1) 70ms both;
+}
+
+/*
+ * 离场仍然走 `<Transition>`：`visible` 变 false 时元素要等动画播完才
+ * 移除，这必须有过渡类名来告诉 Vue「还要多久」。
+ *
+ * 用**独立的 `chip-close` 关键帧**而不是给 `chip-open` 加 `reverse`：
+ * 同名动画只改 `animation-direction` 不一定重新触发，容易变成瞬间跳变。
+ */
+.chip-leave-active .output-chip {
+  animation: chip-close 200ms cubic-bezier(0.4, 0, 0.7, 0.4) both;
+}
+
+/*
+ * **关键帧里不要用 `var()`。**
+ *
+ * `@keyframes` 中的自定义属性在部分 Chromium 版本上不会被重新求值——
+ * 动画会静默失效（不报错，就是不播）。这是实测踩到的坑：把
+ * `inset(0 calc(100% - var(--chip-anchor)) ...)` 换成固定值后立刻正常。
+ *
+ * 所以这里把 26px / 13px 直接写死。改 `padding-left` 时要同步改这里，
+ * 但那个值本来也不会变（胶囊高度 26px、圆角 13px 都是设计定值）。
+ */
+@keyframes chip-open {
+  from {
+    clip-path: inset(0 calc(100% - 26px) 0 0 round 13px);
+  }
+  to {
+    clip-path: inset(0 0 0 0 round 13px);
+  }
+}
+
+@keyframes chip-close {
+  from {
+    clip-path: inset(0 0 0 0 round 13px);
+  }
+  to {
+    clip-path: inset(0 calc(100% - 26px) 0 0 round 13px);
+  }
+}
+
+/*
+ * 圆点：入场时自己先浮现。同样挂在基础规则上，理由见上面 `.output-chip`。
+ *
+ * 它就在胶囊最左端，而 `clip-path` 的起点恰好保留了那一块，
+ * 所以能完整显示。
+ *
+ * **必须同时声明 `breathe`**：`.output-dot` 原本有
+ * `animation: breathe 2s infinite`，这里的规则会整个覆盖 `animation`
+ * 简写，漏掉就再也不呼吸了。
+ *
+ * `breathe` 延迟 420ms 启动：入场那 400ms 里它既在放大又在缩放光晕，
+ * 同时跑看起来在抖。
+ */
+.output-chip .output-dot {
+  animation:
+    chip-dot-in 180ms cubic-bezier(0.22, 1.1, 0.36, 1) both,
+    breathe 2s ease-in-out 420ms infinite;
+}
+
+@keyframes chip-dot-in {
+  from {
+    opacity: 0;
+    transform: scale(0.4);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+/*
+ * 图标与文字：延迟淡入 + 极轻微纵向位移。
+ *
+ * 不用横向位移——胶囊正在横向展开，文字再横向动会显得很乱。
+ * 纵向 2px 的「浮上来」刚好够读出层次。
+ *
+ * `:not(.output-dot)` 把圆点排除在外，它有自己的一套。
+ */
+.output-chip > :not(.output-dot) {
+  animation: chip-content-in 170ms var(--ease) 170ms both;
+}
+
+.chip-leave-active .output-chip > :not(.output-dot) {
+  animation: chip-content-out 110ms var(--ease) both;
+}
+
+@keyframes chip-content-in {
+  from {
+    opacity: 0;
+    transform: translateY(2px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes chip-content-out {
+  from {
+    opacity: 1;
+    transform: none;
+  }
+  to {
+    opacity: 0;
+    transform: translateY(2px);
+  }
+}
+
+/*
+ * 减少动效：只保留淡入淡出，不做展开、不做缩放。
+ *
+ * `base.css` 的全局规则会把 `animation-duration` 压到 0.01ms，那会让
+ * `chip-open` 直接跳到终态——视觉上等于没有展开，这是对的。
+ *
+ * 但全局规则**不碰 `animation-delay`**，于是文字会等 170ms 才「瞬间」
+ * 出现，中间那段是 `opacity: 0`——看起来像胶囊先出现、文字晚一拍才蹦
+ * 出来。所以这里把延迟也清零，让所有动画在同一帧完成。
+ */
+@media (prefers-reduced-motion: reduce) {
+  .output-chip,
+  .chip-leave-active .output-chip,
+  .output-chip > :not(.output-dot),
+  .chip-leave-active .output-chip > :not(.output-dot),
+  .output-chip .output-dot {
+    animation-delay: 0ms !important;
+  }
+
+  .output-chip .output-dot {
+    animation: breathe 2s ease-in-out infinite;
+  }
 }
 
 .output-chip {
@@ -720,11 +994,124 @@ onBeforeUnmount(() => {
   border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
   border-radius: 13px;
   background: color-mix(in srgb, var(--accent) 10%, var(--surface-hover));
+  /*
+   * 入场动画挂在基础规则上，不依赖 `-enter-active` 类。
+   *
+   * 理由和 `.output-chip` 完全一样（见那里的长注释）：这个组件的外层
+   * `v-if` 会和内层 `v-if` 在同一次渲染里一起变 true，`<Transition>`
+   * 观察不到「从无到有」，`-enter-active` 根本不会被加上。
+   *
+   * 徽标是 `v-if="inRoom"` 出来的，挂载即新建，CSS 动画会自动播一次。
+   *
+   * ## 为什么和胶囊不是同一套动画
+   *
+   * 胶囊有 `.output-dot` 可以当展开锚点，所以做「圆点 → 向右展开」。
+   * 徽标没有这样的锚点——它是「头像 + 回形针 + 头像」三个并列元素。
+   *
+   * 所以给它一套符合自身语义的：**两个头像从中间向两侧分开，回形针
+   * 随后在中间接上**。这个动作直接对应「两个人连起来了」，比单纯淡入
+   * 更有表达力，而且和胶囊的「展开」在节奏上是同一族（都是横向生长）。
+   */
+  /*
+   * 填充模式是 `backwards` 而不是 `both`。
+   *
+   * `both` 会让动画结束后**永久**保留最后一帧的 `transform: none`，
+   * 而运行中/填充中的动画声明优先级高于普通声明——于是下面
+   * `.hub-together:active { transform: scale(0.97) }` 被永久压住，
+   * 按下没有反馈。
+   *
+   * `backwards` 只在动画开始前填充（那段 0% 状态用于避免闪一帧原尺寸），
+   * 结束后释放 `transform`，`:active` / `:hover` 恢复正常。
+   *
+   * 同理，下面头像和回形针也都用 `backwards`。
+   */
+  animation: together-in 380ms cubic-bezier(0.22, 1.1, 0.36, 1) backwards;
+  /*
+   * `transition` 和 `animation` 同时存在没问题：前者管 `:hover` / `:active`
+   * 的属性变化，后者管入场。两者作用于不同属性（transition 里没有
+   * `opacity`，animation 里没有 `background`），不会互相干扰。
+   */
   transition:
     border-color var(--dur-fast) var(--ease),
     background var(--dur-fast) var(--ease),
     box-shadow var(--dur-fast) var(--ease),
     transform var(--dur-fast) var(--ease);
+}
+
+@keyframes together-in {
+  0% {
+    opacity: 0;
+    /* 从略窄一点展开，配合下面头像的位移 */
+    transform: scaleX(0.82) scaleY(0.9);
+  }
+  40% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/*
+ * 两个头像：从中间向两侧分开。
+ *
+ * `.is-me` 是第一个（本机），向左走；最后一个（对方）向右走。
+ * 用 `translateX` 而不是 `margin`——不触发布局，且能和父级的
+ * `scaleX` 叠加出「撑开」的感觉。
+ *
+ * 位移量 6px：徽标整体才 26px 高、两个 20px 头像并排，位移再大就会
+ * 明显看到两个头像「飞进来」，反而显得松散。
+ */
+.hub-together .hub-avatar:first-child {
+  animation: together-split-left 380ms cubic-bezier(0.22, 1.1, 0.36, 1) backwards;
+}
+
+.hub-together .hub-avatar:last-child {
+  animation: together-split-right 380ms cubic-bezier(0.22, 1.1, 0.36, 1) backwards;
+}
+
+@keyframes together-split-left {
+  from {
+    opacity: 0;
+    transform: translateX(6px) scale(0.7);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes together-split-right {
+  from {
+    opacity: 0;
+    transform: translateX(-6px) scale(0.7);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/*
+ * 回形针最后接上：延迟 180ms，正好在两个头像分开到一半之后。
+ *
+ * 这个顺序是有意的——先看到「两个人」，再看到「连起来」，
+ * 读起来是一个完整的句子。
+ */
+.hub-together .hub-clip {
+  animation: together-clip-in 220ms cubic-bezier(0.22, 1.1, 0.36, 1) 180ms backwards;
+}
+
+@keyframes together-clip-in {
+  from {
+    opacity: 0;
+    transform: rotate(-90deg) scale(0.5);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
 }
 
 .hub-together:hover {
