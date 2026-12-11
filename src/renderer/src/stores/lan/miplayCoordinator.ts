@@ -24,6 +24,14 @@ export const useMiPlayCoordinator = defineStore('miplay-coordinator', () => {
   let lastPlaying = false;
 
   /**
+   * 本机 `<audio>` 是不是**我们**静音的。
+   *
+   * 接管投送要静音本机（声音只从设备出），退出时要还回去。但独立播放从不
+   * 静音 —— 无条件 `muted = false` 会把用户自己按的静音键一起解掉。
+   */
+  let mutedByCast = false;
+
+  /**
    * 是否有一轮预热正在跑。
    *
    * 见预热 watcher 里的说明：`audioCache` 会被反复写成 `'full'`，
@@ -57,8 +65,19 @@ export const useMiPlayCoordinator = defineStore('miplay-coordinator', () => {
      *
      * `player.duration` 是 `<audio>` 元素解析出来的真实时长
      * （`player.ts:594/598`），比元数据可靠得多。
+     *
+     * **独立播放时不能读它。** 那时本机 `<audio>` 里是用户自己在听的另一首歌
+     * （投送的那首根本没进播放器），照读会把**桌面端那首的时长**推给电视：
+     * 用户投一首 3:17 的歌，电视卡片上显示 3:34 —— 正好是本机在放的那首。
+     * 进度条按 3:34 画，走到 3:17 就播完了，条还差一截。
+     *
+     * 独立播放没有 `<audio>` 可用，只能退回投送曲目的元数据时长。它确实不如
+     * 实测值准（`checkFinished` 的注释里也提到元数据会偏几百毫秒），但那是
+     * **同一首歌**的误差，不会串到别的曲目上；而且主进程判播完用的是「已送出
+     * 内容的末端」而不是这个值，偏一点也不影响收尾。
      */
-    const realSeconds = player.duration;
+    const solo = miplay.standalone;
+    const realSeconds = solo ? 0 : player.duration;
     const durationMs =
       Number.isFinite(realSeconds) && realSeconds > 0
         ? Math.round(realSeconds * 1000)
@@ -348,9 +367,14 @@ export const useMiPlayCoordinator = defineStore('miplay-coordinator', () => {
   }
 
   async function pushMediaInfo(id: string): Promise<void> {
-    if (!player.current) return;
+    /*
+     * 独立播放时元数据取投送的那一首，不是播放器当前那一首 ——
+     * 两者这时本来就不是同一首歌（本机可能还在放用户自己的歌）。
+     */
+    const track = miplay.standalone?.track ?? player.current;
+    if (!track) return;
     try {
-      const info = await buildMediaInfo(player.current);
+      const info = await buildMediaInfo(track);
       await window.sakura.miplay.setMediaInfo(id, info);
     } catch (e) {
       console.warn('[MiPlay] setMediaInfo failed:', e);
@@ -393,7 +417,13 @@ export const useMiPlayCoordinator = defineStore('miplay-coordinator', () => {
      * 并取新 token，不需要外部先 stop。缓存也就保住了。
      */
     miplay.setAudioRestarter((ids, startMs) => {
-      const src = currentAudioSrc();
+      /*
+       * 独立播放时源是投送的那一首，不是本机 `<audio>` 里那首。
+       *
+       * 卡片上拖进度条 → `miplay.seek()` → 这里重启管线。取错源的话，
+       * 用户拖的是电视上那首的进度，重新编码的却是本机正在听的歌。
+       */
+      const src = miplay.standalone?.src ?? currentAudioSrc();
       if (!src) {
         console.warn('[MiPlay] 重启音频管线时没有可用音频源');
         return;
@@ -402,6 +432,18 @@ export const useMiPlayCoordinator = defineStore('miplay-coordinator', () => {
       void capture.start(ids, src, { startS: startMs / 1000 }).catch((e) => {
         console.error('[MiPlay] 重启音频管线失败:', e);
       });
+    });
+
+    /*
+     * 让 miplay store 能挂起 / 恢复编码循环。
+     *
+     * 接管模式下这件事由下面 `player.playing` 的 watcher 做（用户按的是底栏）。
+     * 独立播放时底栏管不到设备，卡片上的播放 / 暂停得自己叫停管线 ——
+     * 不挂起来的话，AU 会一直往一个没人消费的队列里灌。
+     */
+    miplay.setCapturePauser((paused) => {
+      if (paused) capture.suspend();
+      else capture.resume();
     });
 
     /*
@@ -422,13 +464,40 @@ export const useMiPlayCoordinator = defineStore('miplay-coordinator', () => {
         const had = !!prevJoined;
 
         if (ids.length > 0 && !had) {
-          // 本机静音，声音只从设备出
-          player.audioElement().muted = true;
+          /*
+           * 独立播放（曲目右键「投送到设备」）和接管的唯一分岔点。
+           *
+           * `solo` 有值意味着：设备只放这一首，本机播放器继续放它自己的歌。
+           * 于是下面三件事全都要反过来 ——
+           *   1. **不静音本机**（只有接管才需要，那时两边放的是同一首）；
+           *   2. 源取会话里记下的地址，而不是本机 `<audio>.src`；
+           *   3. 起点是 0，不是本机播到的位置。
+           */
+          const solo = miplay.standalone;
+
+          // 本机静音，声音只从设备出（接管模式才需要）
+          if (!solo) {
+            player.audioElement().muted = true;
+            mutedByCast = true;
+          } else if (mutedByCast) {
+            /*
+             * 上一轮接管留下的静音要还回去。
+             *
+             * 正常顺序是「退出接管 → 本机恢复 → 起独立播放」，但两步挨得
+             * 太近时 `activeIds` 的变化可能被合并成一次（空 → 新设备），
+             * 收尾那一支就没机会跑，本机会一直静音 —— 用户自己的歌没声音。
+             *
+             * 还原成**用户自己的静音状态**而不是一律 `false`：用户按过静音
+             * 键的话，这里解开等于替他放声音。
+             */
+            player.audioElement().muted = player.muted;
+            mutedByCast = false;
+          }
 
           // 元数据逐台推
           await Promise.all(ids.map((id) => pushMediaInfo(id)));
 
-          const src = currentAudioSrc();
+          const src = solo?.src ?? currentAudioSrc();
           console.log('[MiPlay] active for', ids.join(', '), 'audioSrc =', src ?? '(none)');
           if (src) {
             /*
@@ -437,9 +506,13 @@ export const useMiPlayCoordinator = defineStore('miplay-coordinator', () => {
              * 本机进度条却在 60 秒，两边永远对不上。
              *
              * **所有设备发同一个 startMs**——多设备同步的基础。
+             *
+             * 独立播放没有「接着本机进度」这回事：`castStandalone` 已经把
+             * 设备锚到 0 了，这里再按本机进度重锚就成了「电视从别人的歌
+             * 第 60 秒开始放」。
              */
-            const startS = player.audioElement().currentTime || 0;
-            if (startS > 0.5) {
+            const startS = solo ? 0 : player.audioElement().currentTime || 0;
+            if (!solo && startS > 0.5) {
               console.log(`[MiPlay] 从中途投送，起始位置 ${startS.toFixed(1)}s`);
               const at = Math.round(startS * 1000);
               await Promise.all(
@@ -465,8 +538,17 @@ export const useMiPlayCoordinator = defineStore('miplay-coordinator', () => {
           }
         } else if (ids.length === 0 && had) {
           await capture.stop();
-          player.audioElement().muted = false;
-          console.log('[MiPlay] released, local unmuted');
+          /*
+           * 只恢复**自己静音过**的那次。
+           *
+           * 独立播放从不静音本机，无条件 `muted = false` 会把用户自己按的
+           * 静音键也一起解掉 —— 退出投送后声音突然冒出来。
+           */
+          if (mutedByCast) {
+            player.audioElement().muted = false;
+            mutedByCast = false;
+            console.log('[MiPlay] released, local unmuted');
+          }
         } else if (ids.length > 0 && had) {
           /*
            * 投放中设备集合变了（加一台 / 掉一台）。
@@ -480,7 +562,14 @@ export const useMiPlayCoordinator = defineStore('miplay-coordinator', () => {
           const added = ids.filter((id) => !prevIds.includes(id));
           if (added.length > 0) {
             console.log('[MiPlay] 投放中新增设备:', added.join(', '));
-            const startS = player.audioElement().currentTime || 0;
+            /*
+             * 起点按模式取。
+             *
+             * 接管模式下新设备要「接上本机播到的地方」；独立播放时本机
+             * 放的是另一首歌，拿它的 `currentTime` 去锚等于让电视从
+             * 一首不相干的歌的第 N 秒开始放。独立播放的起点永远是 0。
+             */
+            const startS = miplay.standalone ? 0 : player.audioElement().currentTime || 0;
             const at = Math.round(startS * 1000);
             await Promise.all(
               added.map(async (id) => {
@@ -501,9 +590,10 @@ export const useMiPlayCoordinator = defineStore('miplay-coordinator', () => {
            */
           const alive = capture.setTargets(ids);
           if (!alive) {
-            const src = currentAudioSrc();
+            // 独立播放时源是投送的那一首（见 `setAudioRestarter` 的说明）。
+            const src = miplay.standalone?.src ?? currentAudioSrc();
             if (src) {
-              const startS = player.audioElement().currentTime || 0;
+              const startS = miplay.standalone ? 0 : player.audioElement().currentTime || 0;
               console.log('[MiPlay] 管线已停但目标恢复，重启管线');
               void capture.start(ids, src, { startS }).catch((e) => {
                 console.error('[MiPlay] 重启音频管线失败:', e);
@@ -519,6 +609,11 @@ export const useMiPlayCoordinator = defineStore('miplay-coordinator', () => {
       () => player.playing,
       async (playing) => {
         if (miplay.activeIds.length === 0) return;
+        /*
+         * 独立播放时本机的播放键和这台设备没有关系 —— 用户按底栏是在放
+         * 自己的歌。跟着一起挂起 / 恢复，等于「本机暂停，电视也停了」。
+         */
+        if (miplay.standalone) return;
         if (playing) {
           if (!lastPlaying) {
             capture.resume();
@@ -565,6 +660,8 @@ export const useMiPlayCoordinator = defineStore('miplay-coordinator', () => {
       async () => {
         const ids = [...miplay.activeIds];
         if (ids.length === 0) return;
+        // 独立播放的元数据是投送的那首，本机切歌不该把它改掉。
+        if (miplay.standalone) return;
         try {
           await Promise.all(ids.map((id) => pushMediaInfo(id)));
         } catch { /* ignore */ }
@@ -595,6 +692,8 @@ export const useMiPlayCoordinator = defineStore('miplay-coordinator', () => {
       async (lrc) => {
         const ids = [...miplay.activeIds];
         if (ids.length === 0) return;
+        // 同上：独立播放时设备上那首歌的歌词与本机当前这首无关。
+        if (miplay.standalone) return;
         // 歌词被清空（切歌瞬间）时不必推——真正的新歌词随后会到
         if (!lrc) return;
         try {

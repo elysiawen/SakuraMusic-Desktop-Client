@@ -1,5 +1,7 @@
 import type { Component } from 'vue';
 import { computed, ref, type ComputedRef } from 'vue';
+import type { DesktopConfig, MiPlayRenderer } from '@shared/ipc';
+import type { UnifiedTrack } from '@/api/types';
 import DlnaDeviceCard from '@/components/lan/DlnaDeviceCard.vue';
 import MiPlayDeviceCard from '@/components/lan/MiPlayDeviceCard.vue';
 import { useDlnaStore } from '@/stores/lan/dlna';
@@ -27,9 +29,11 @@ export interface LanPlaybackState {
   durationSeconds: number;
 }
 
-/** 一台局域网设备。各协议的具体字段不同，视图只用到 id 和渲染用不到的元数据。 */
+/** 一台局域网设备。各协议的具体字段不同，视图只用到 id 与显示名。 */
 export interface LanDevice {
   id: string;
+  /** 协议层的名字。给用户看的那个可能还要过一道 `nameOf`。 */
+  name: string;
 }
 
 /**
@@ -68,6 +72,33 @@ export interface LanProtocol<TDevice extends LanDevice = LanDevice> {
   readonly activeState: LanPlaybackState | null;
   /** 设备卡片组件，接收 `renderer` 属性。 */
   card: Component;
+  /**
+   * 把本机当前这首投到这台设备，返回是否真的建起了会话。
+   *
+   * 局域网设备没有「放哪一首」这个概念 —— 它只是播放器的一个输出端，
+   * 所以投送前必须先让这首成为 `player.current`（见 `useCastTargets`）。
+   */
+  castCurrent: (id: string) => Promise<boolean>;
+  /**
+   * 独立播一首：设备只放这一首，**不接管本机播放器**。
+   *
+   * 两个协议都实现了，但方式不同：
+   *
+   * - **DLNA**：把地址交给设备，它自己拉流，天然互不干扰；
+   * - **妙播**：本机编码推流，但管线是「拿一个地址整首解码再编码」，
+   *   不依赖 `<audio>` 正在放什么，所以同样能只推这一首 —— 协调层进
+   *   `standalone` 模式，源、起点、元数据全部改从会话里取。
+   *
+   * 留空的协议会退回「接管播放器」（`castCurrent`）。
+   */
+  castTrack?: (id: string, track: UnifiedTrack) => Promise<boolean>;
+  /**
+   * 设备在菜单里显示的名字。
+   *
+   * 和 `device.name` 不总是一回事：MiPlay 的 mDNS 名是 `SoundFlow-Pad`
+   * 这种协议层标识，用户认得的是米家里起的「客厅电视」。
+   */
+  nameOf: (device: LanDevice) => string;
 
   /** 同步开关。 */
   setEnabled: (next: boolean) => void;
@@ -133,6 +164,14 @@ export function useLanProtocols(options: LanProtocolsOptions = {}): {
   errorText: ComputedRef<string>;
   /** 扫描所有已启用的协议（并发）。 */
   scanAll: () => Promise<void>;
+  /**
+   * 按配置启用协议，并把已启用的扫一轮。
+   *
+   * 设备页挂载时调，「投送到设备」菜单展开时也调 —— 两处必须走同一套，
+   * 否则菜单里会出现「设置里明明开着、却一台设备都列不出来」。
+   * 重复调用是安全的：开关幂等，`ensureScanned` 扫过就跳过。
+   */
+  loadFromConfig: () => Promise<void>;
   /** 离开页面时停掉所有协议的轮询。 */
   disposeAll: () => void;
   /** 把输入交给第一个匹配的已启用协议。 */
@@ -201,6 +240,29 @@ export function useLanProtocols(options: LanProtocolsOptions = {}): {
         return { state, positionSeconds: st.positionSeconds ?? 0, durationSeconds: st.durationSeconds ?? 0 };
       },
       card: MiPlayDeviceCard,
+      /*
+       * 妙播的 `castCurrent` 不返回结果，只负责发起：握手要两三秒，中途
+       * 任何一步失败它自己会弹提示。这里用 `activeIds` 判断会话有没有真建起来，
+       * 好让调用方拿到一个和 DLNA 一致的布尔值。
+       */
+      castCurrent: async (id) => {
+        await miplay.castCurrent(id);
+        return miplay.activeIds.includes(id);
+      },
+      /*
+       * 妙播也能「独立播一首」：管线拿一个地址自己 fetch + 解码编码推流，
+       * 不依赖本机 `<audio>` 在放什么（见 `useMiPlayCapture` 开头）。
+       * 只是协调层要进 standalone 模式，别的地方不能顺手改。
+       */
+      castTrack: (id, track) => miplay.castStandalone(id, track),
+      nameOf: (device) => {
+        const renderer = device as MiPlayRenderer;
+        // 端口扫描兜底时名字就是 IP，当名字用没有意义。
+        const isIpLike = /^\d{1,3}(\.\d{1,3}){3}$/.test(renderer.name);
+        return (
+          renderer.miName || (isIpLike ? '' : renderer.name) || renderer.model || renderer.host
+        );
+      },
       setEnabled: (next) => miplay.setEnabled(next),
       scan: () => miplay.scan(),
       ensureScanned: () => miplay.ensureScanned(),
@@ -243,6 +305,13 @@ export function useLanProtocols(options: LanProtocolsOptions = {}): {
         return id ? (dlna.nowPlaying[id] ?? null) : null;
       },
       card: DlnaDeviceCard,
+      castCurrent: (id) => dlna.castCurrent(id),
+      /*
+       * DLNA 是设备自己拉流，所以能做到「只放这一首、不接管播放器」。
+       * 妙播那边没这一项 —— 它是本机编码推流，音频必须由播放器供。
+       */
+      castTrack: (id, track) => dlna.castStandalone(id, track),
+      nameOf: (device) => device.name || device.id,
       setEnabled: (next) => dlna.setEnabled(next),
       scan: () => dlna.scan(),
       ensureScanned: () => dlna.ensureScanned(),
@@ -305,6 +374,17 @@ export function useLanProtocols(options: LanProtocolsOptions = {}): {
    */
   async function scanAll(): Promise<void> {
     await Promise.all(active.value.map((item) => item.scan()));
+  }
+
+  async function loadFromConfig(): Promise<void> {
+    const config = await window.sakura.getConfig().catch(() => null);
+    for (const protocol of protocols) {
+      // 配置字段按 `<key>Enabled` 约定命名，加协议时这里一行都不用改。
+      const flag = config?.[`${protocol.key}Enabled` as keyof DesktopConfig] === true;
+      protocol.setEnabled(flag);
+    }
+    // 各协议并发扫，互不等待：任一超时不该拖住其它。
+    await Promise.all(active.value.map((item) => item.ensureScanned()));
   }
 
   /**
@@ -379,6 +459,7 @@ export function useLanProtocols(options: LanProtocolsOptions = {}): {
     castingProtocol,
     errorText,
     scanAll,
+    loadFromConfig,
     disposeAll,
     addManually,
     manualHint,

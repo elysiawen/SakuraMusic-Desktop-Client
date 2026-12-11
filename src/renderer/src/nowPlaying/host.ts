@@ -1,12 +1,12 @@
 import type { Quality } from '@/api/types';
 import { nowPlayingModeDef } from '@/components/nowPlaying/nowPlayingModes';
 import { useTransport } from '@/composables/useTransport';
+import { useCastSessions } from '@/composables/useCastSessions';
 import { router } from '@/router';
 import { useDevicesStore } from '@/stores/devices';
 import { usePlayerStore } from '@/stores/player';
 import { useRoomStore } from '@/stores/room';
 import { useUiStore } from '@/stores/ui';
-import { isGroupOutput } from '@/stores/lan/fanout';
 import type { NowPlayingOutputSnapshot, NowPlayingSnapshot } from './types';
 
 /**
@@ -23,6 +23,8 @@ export function initNowPlayingHost(): void {
   const devices = useDevicesStore();
   const transport = useTransport();
   const ui = useUiStore();
+  /** 跟随 + 单次两条投送路的统一清单（胶囊与弹窗镜像都读它）。 */
+  const castSessions = useCastSessions();
 
   /** 独立播放窗口是否开着：决定快照要不要持续推、封面点击往哪走。 */
   let attached = false;
@@ -34,17 +36,19 @@ export function initNowPlayingHost(): void {
    * 弹出窗口是独立渲染进程，`player.remote` 和 `devices` store 都过不去
    * （前者是带方法的输出对象，不可序列化）。所以在这里算成纯数据推过去，
    * 那边只管显示。
+   *
+   * 清单本身由 `useCastSessions` 统一算：它同时包含「跟随本机播放」和
+   * 「单次投送一首」两条路，弹窗那边不需要知道这个区别是怎么来的，
+   * 只按 `mode` 分组显示即可。
    */
   function outputSnapshot(): NowPlayingOutputSnapshot {
-    const output = player.remote;
-    let cast: { id: string; label: string }[] = [];
-    if (output) {
-      cast = isGroupOutput(output)
-        ? output.children
-            .filter((child) => child.alive !== false)
-            .map((child) => ({ id: child.id, label: child.label }))
-        : output.targets.map((id) => ({ id, label: output.label }));
-    }
+    const cast = castSessions.sessions.value.map((item) => ({
+      id: item.id,
+      label: item.label,
+      mode: item.mode,
+      source: item.source,
+      title: item.title,
+    }));
 
     const followingId = devices.following;
     const following = followingId
@@ -233,7 +237,7 @@ export function initNowPlayingHost(): void {
          * 执行完下面统一 `push()`，弹窗那边下一拍就看不到这台了。
          */
         if (!command.target) {
-          if (player.remote) void player.detachRemote(true);
+          if (castSessions.sessions.value.length > 0) void castSessions.releaseAll();
           for (const follower of outputSnapshot().followers) {
             const device = devices.others.find((item) => item.deviceId === follower.id);
             if (device) void devices.cancelFollow(device);
@@ -242,7 +246,11 @@ export function initNowPlayingHost(): void {
           break;
         }
         if (command.target.kind === 'cast') {
-          void player.removeRemoteTarget(command.target.id);
+          /*
+           * 弹窗只传 id，不传「这是跟随还是单次」——它看不到也不该关心。
+           * `release` 按 id 现在落在哪个 store 里自己路由。
+           */
+          void castSessions.release(command.target.id);
         } else if (command.target.kind === 'follower') {
           const device = devices.others.find((item) => item.deviceId === command.target?.id);
           if (device) void devices.cancelFollow(device);

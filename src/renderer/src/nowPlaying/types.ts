@@ -30,8 +30,24 @@ export interface NowPlayingRoomSnapshot {
  * 所以主窗口算好之后推过来。这里只放能序列化的结果，不放 store 对象本身。
  */
 export interface NowPlayingOutputSnapshot {
-  /** 正在投送的设备（id + 显示名）。空数组 = 没在投送。 */
-  cast: { id: string; label: string }[];
+  /**
+   * 正在投送的设备（id + 显示名 + 投送方式）。空数组 = 没在投送。
+   *
+   * `mode` 是**必须带**的：胶囊要把「跟随本机播放」和「单次投送一首」
+   * 分开显示（文案、下拉分组、断开语义都不同），弹窗那边只看得到这份
+   * 快照，不带给它就只能当成跟随，单次投送在弹窗里会显示成错的语义。
+   */
+  cast: {
+    id: string;
+    label: string;
+    /** `follow` = 设备跟着本机放；`single` = 只放投过来的那一首。 */
+    mode: 'follow' | 'single';
+    /** 协议名（`DLNA` / `妙播`），做下拉副标题。 */
+    source?: string;
+    /** 单次投送时设备正在放的那一首。 */
+    title?: string;
+  }[];
+
   /**
    * 本机正在跟随的设备 id（`null` = 没在跟随）。
    *

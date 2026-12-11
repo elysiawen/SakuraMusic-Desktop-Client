@@ -200,7 +200,18 @@ export function initNowPlayingRemote(): void {
         prev.followers.length !== next.followers.length ||
         prev.following?.id !== next.following?.id ||
         prev.cast.some(
-          (item, i) => item.id !== next.cast[i]?.id || item.label !== next.cast[i]?.label,
+          (item, i) =>
+            item.id !== next.cast[i]?.id ||
+            item.label !== next.cast[i]?.label ||
+            /*
+             * `mode` 必须比：同一台设备从「跟随」切成「单次」（或反过来）
+             * 时 id 和名字都不变，只比这两个字段的话镜像不换引用，
+             * 弹窗那边会一直按旧语义分组显示。
+             *
+             * `title` 同理：单次投送换一首歌时名字不变、歌名变了。
+             */
+            item.mode !== next.cast[i]?.mode ||
+            item.title !== next.cast[i]?.title,
         ) ||
         prev.followers.some(
           (item, i) => item.id !== next.followers[i]?.id || item.label !== next.followers[i]?.label,

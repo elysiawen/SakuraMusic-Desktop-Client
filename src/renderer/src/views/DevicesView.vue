@@ -189,20 +189,12 @@ async function commitManualAdd(text: string): Promise<void> {
  *
  * 关着的时候连扫描都不发起：SSDP 3 秒、mDNS 2.5 秒的窗口
  * 在完全用不到的场景下白占网络。
+ *
+ * 具体规则在注册表里（`loadFromConfig`）：曲目右键菜单的「投送到设备」
+ * 也要列同一批设备，两处各写一份配置读取必然会漂移。
  */
 async function initLan(): Promise<void> {
-  const config = await window.sakura.getConfig().catch(() => null);
-
-  for (const protocol of lan.protocols) {
-    // 配置字段按 `<key>Enabled` 约定命名，加协议时不用改这里。
-    const flag = config?.[`${protocol.key}Enabled` as keyof typeof config] === true;
-    protocol.setEnabled(flag);
-  }
-
-  // 各协议并发扫，互不等待：任一超时不该拖住其它。
-  await Promise.all(
-    lan.protocols.filter((protocol) => protocol.enabled).map((p) => p.ensureScanned()),
-  );
+  await lan.loadFromConfig();
 }
 
 /* ---------------- 心跳：把「时间在走」变成可被追踪的依赖 ---------------- */

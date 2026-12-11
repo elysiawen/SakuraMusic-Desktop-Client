@@ -12,6 +12,7 @@ import { useToast } from '@/composables/useToast';
 import { EvidenceBook } from './evidence';
 import { createFanoutOutput, isGroupOutput } from './fanout';
 import type { RemoteOutput, RemoteStatus } from './output';
+import type { LanCastingTrack } from './deviceCard';
 import { createLanPoller, createScanGate } from './polling';
 import {
   busyOwner,
@@ -156,8 +157,46 @@ export const useDlnaStore = defineStore('dlna', () => {
 
   /** 主设备 id：第一个选中的那台。没在投时为 null。 */
   const activeId = computed<string | null>(() => activeIds.value[0] ?? null);
-  /** 正在投放的曲目（本地记录，设备侧回读只给标题）。 */
-  const castingTrack = ref<{ title: string; artists: string; cover: string | null } | null>(null);
+
+  /**
+   * 各设备「正在放的那首」，key 是 rendererId。
+   *
+   * 以前是一个全局对象（`castingTrack`），因为那时一个协议同一时间只有
+   * 一组投送、整组放的必然是同一首。现在两种模式可以并存 —— A 在单次
+   * 投一首歌、B 跟着本机放 —— 全局对象会把 B 那首的标题 / 封面 / 时长
+   * 一起写到 A 的卡片上。用户看到的就是「我投 B 的时候，A 的状态也跟着
+   * 变成桌面端这首了」，而且 A 的进度条总长会突然变成 B 那首的长度。
+   *
+   * 设备各放各的，状态就该各记各的。
+   */
+  const castingTracks = ref<Record<string, LanCastingTrack>>({});
+
+  /** 某台设备正在放的那首；没投过是 null。 */
+  function castingTrackOf(rendererId: string): LanCastingTrack | null {
+    return castingTracks.value[rendererId] ?? null;
+  }
+
+  /**
+   * 主设备正在放的那首。
+   *
+   * 留给「这个协议整体在放什么」这类只需要一首的地方用。**卡片不要用它**，
+   * 卡片一律走 `castingTrackOf(id)`，否则又会串台。
+   */
+  const castingTrack = computed<LanCastingTrack | null>(() =>
+    activeId.value ? castingTrackOf(activeId.value) : null,
+  );
+
+  /**
+   * 不能被扫描结果抹掉的设备：正在投放的、以及正被本机接管的。
+   *
+   * 见 `scan()` 里那段说明——组播是有损的，再扫一次可能就找不到一台
+   * 正在正常播放的电视。
+   */
+  const pinnedIds = computed<Set<string>>(() => {
+    const ids = new Set<string>(activeIds.value);
+    for (const id of player.remote?.targets ?? []) ids.add(id);
+    return ids;
+  });
 
   /** 各设备的实时状态，key 是 rendererId。 */
   const nowPlaying = ref<Record<string, DlnaNowPlaying>>({});
@@ -198,14 +237,39 @@ export const useDlnaStore = defineStore('dlna', () => {
 
   /** 有没有任何一台正在投送中（界面按钮的禁用状态用）。 */
   const casting = computed(() => castingIds.value.size > 0 || pendingIds.value.size > 0);
-  /** 正在投送到的设备上，上一次投送是否走了代理（FLAC 的已知问题）。 */
-  const lastRoute = ref<'direct' | 'proxy' | null>(null);
+  /**
+   * 各设备上一次投送走的路线（直连 / 代理），key 是 rendererId。
+   *
+   * 和 `castingTracks` 同理：全局一个值的话，「A 单次投送 + B 跟随本机」
+   * 并存时，B 走代理那条「这首走的是服务器中转」的提示会挂到 A 的卡片上。
+   */
+  const lastRoutes = ref<Record<string, 'direct' | 'proxy'>>({});
+
+  /** 某台设备上一次投送走的是直连还是代理；没投过是 null。 */
+  function lastRouteOf(rendererId: string): 'direct' | 'proxy' | null {
+    return lastRoutes.value[rendererId] ?? null;
+  }
+
+  /** 主设备的投送路线。卡片请用 `lastRouteOf(id)`。 */
+  const lastRoute = computed<'direct' | 'proxy' | null>(() =>
+    activeId.value ? lastRouteOf(activeId.value) : null,
+  );
 
   /** 同步开关状态；由 DevicesView 在配置变化时调用。 */
   function setEnabled(next: boolean): void {
     if (enabled.value === next) return;
     enabled.value = next;
     if (!next) {
+      /*
+       * **先拍一张快照，再解除接管。**
+       *
+       * `detachRemote` 会**同步**把 `player.remote` 置空（它不等设备回包），
+       * 之后再读 `targets` 只会拿到空数组，下面「哪些设备还没被停过」
+       * 就算错了——接管中的那几台会被当成独立播放的，收到第二条 Stop。
+       */
+      const owned = [...(player.remote?.targets ?? [])];
+      const solo = [...activeIds.value].filter((item) => !owned.includes(item));
+
       /*
        * 关掉时如果这些设备正接管播放器，必须先解除接管：
        * 否则 `player.remote` 还指着它们，控制条停在远端模式，
@@ -214,8 +278,24 @@ export const useDlnaStore = defineStore('dlna', () => {
        * 判断用 `targets` 而不是 `id`：多台设备合成一个输出时，
        * `remote.id` 是合成值，拿它和单台 id 比永远不相等。
        */
-      if (player.remote?.targets.some((id) => activeIds.value.includes(id))) {
+      if (owned.some((id) => activeIds.value.includes(id))) {
         void player.detachRemote(false);
+      }
+
+      /*
+       * 独立播放的那几台要自己发 stop。
+       *
+       * `detachRemote` 只收接管组里的设备。下面紧接着就 `activeIds = []`、
+       * `renderers = []` 了 —— 从那之后没有任何东西记得这几台，轮询也停了，
+       * 电视会一直响到用户自己去关电源。
+       *
+       * 只停「不在接管组里」的：接管中的那几台已经被 `detachRemote` 停过一次，
+       * 再发一遍就是同一条 Stop 发两次（部分机型会回 701 错误）。
+       */
+      if (solo.length > 0) {
+        void Promise.all(
+          solo.map((item) => api().stop(item).catch(() => { /* 设备可能已掉线 */ })),
+        );
       }
 
       // 关掉：停轮询、清列表、退出投放状态。
@@ -225,8 +305,8 @@ export const useDlnaStore = defineStore('dlna', () => {
       nowPlaying.value = {};
       volumes.value = {};
       activeIds.value = [];
-      castingTrack.value = null;
-      lastRoute.value = null;
+      castingTracks.value = {};
+      lastRoutes.value = {};
       scanned.value = false;
       book.clear();
       lastPosition.clear();
@@ -312,11 +392,26 @@ export const useDlnaStore = defineStore('dlna', () => {
        * 设备的两个不同 id 上。
        */
       const seen = new Set<string>();
-      renderers.value = found.filter((item) => {
+      const fresh = found.filter((item) => {
         if (seen.has(item.id)) return false;
         seen.add(item.id);
         return true;
       });
+      /*
+       * **正在投放的设备不能被这次扫描抹掉。**
+       *
+       * 组播是有损的：同一台电视再扫一次可能不回 SSDP 响应（刚休眠、
+       * 丢了一个包、路由器开了客户端隔离）。整批替换会把它从列表里
+       * 删掉，可投放其实还在正常跑 —— 用户从曲目右键投过去，再回到
+       * 设备页，看到的是一张空列表，连「退出投放」的入口都找不到。
+       *
+       * 所以按旧数据保留：它这次没回包不代表它不在了，下一轮真的回来了
+       * 会自然被 `fresh` 里的新数据覆盖。
+       */
+      const kept = renderers.value.filter(
+        (item) => pinnedIds.value.has(item.id) && !seen.has(item.id),
+      );
+      renderers.value = kept.length > 0 ? [...fresh, ...kept] : fresh;
       localAddresses.value = addresses;
       scanned.value = true;
 
@@ -326,8 +421,13 @@ export const useDlnaStore = defineStore('dlna', () => {
        * 这一步不能省：音量轮询的 `targets` 读的就是 `renderers`，
        * 列表空的时候它每轮都跳过。扫描是唯一会填充列表的地方，
        * 所以启动点放在这里最可靠——不管用户是先开面板还是先投设备。
+       *
+       * 判据用 `renderers` 而不是 `found`：离开设备页时 `dispose()` 会把
+       * 音量轮询停掉，回来时如果这轮恰好没扫到任何设备（组播丢包），
+       * 光看 `found` 就不会重启，卡片上的音量从此停在破折号上。
+       * 而正在投放的那几台被 `pinnedIds` 保留了下来，列表并不空。
        */
-      if (found.length > 0) volumePoller.start();
+      if (renderers.value.length > 0) volumePoller.start();
 
       /*
        * 扫完顺手取一次监听状态：1900 被占用时列表必然是空的，但那是
@@ -530,12 +630,19 @@ export const useDlnaStore = defineStore('dlna', () => {
       if (!activeIds.value.includes(rendererId)) {
         activeIds.value = [...activeIds.value, rendererId];
       }
-      castingTrack.value = {
+      /*
+       * 按设备记。整组投送时每台的 `castTrack` 会各调一次，写同一个
+       * 全局对象的话最后写的那台覆盖前面的——但那时整组放的是同一首，
+       * 看不出问题；一旦有设备在单次投送（放的是别的歌），就会串台。
+       */
+      castingTracks.value[rendererId] = {
         title: input.title,
         artists: input.artist,
         cover: input.cover,
+        // 设备不报总时长时，卡片上的进度条靠它画。
+        durationMs: input.durationMs,
       };
-      lastRoute.value = result.route;
+      lastRoutes.value[rendererId] = result.route;
 
       // 设备声明不支持这个容器时仍然投了——提醒一句，不然用户只会看到「没声音」。
       if (!result.mimeSupported) {
@@ -559,8 +666,57 @@ export const useDlnaStore = defineStore('dlna', () => {
     }
   }
 
-  /* ---------------- 状态轮询 ---------------- */
+  /**
+   * 独立播一首：设备自己取流、自己放，**不接管本机播放器**。
+   *
+   * 和 [castCurrent] 只差「接管」两个字，但界面上是两套东西：
+   *
+   * - `castCurrent` 让设备成为播放器的输出端 —— 之后切歌、暂停、进度都由
+   *   底栏说了算，卡片上那条进度条反而要藏起来（见 `showProgress`），
+   *   否则同一份数据画两遍；
+   * - 这里只把一首歌的地址交给设备，本机播放器完全不参与。于是卡片上
+   *   出现它自己的进度条，播放/暂停/拖动也只影响这台设备。
+   *
+   * 什么时候用哪条：设备页点「投放」= 接管（`castCurrent`）；
+   * 曲目右键「投送到设备」= 独立播这一首（这里）。
+   *
+   * **两条路可以并存**：跟随组的设备继续跟着本机放，同时另一台单次投
+   * 一首自己的歌。设备各拉各的流，DLNA 天然支持。
+   *
+   * 唯一的限制是**单次只有一台**：`activeId`、卡片上那套「正在放」、
+   * 退出投放的粒度都是按一台设计的。所以投送新设备前要把同协议**别的
+   * 单次会话**收干净；跟随组一台都不动。
+   */
+  async function castStandalone(rendererId: string, track: UnifiedTrack): Promise<boolean> {
+    // 这台设备可能正被妙播占着（小米电视三个协议都支持），先问一句再抢。
+    if (!(await confirmTakeovers('dlna', [rendererId]))) return false;
 
+    /*
+     * 这台如果正在**接管播放器**，把它从接管组里**单独**摘出来。
+     *
+     * 用 `removeRemoteTarget` 而不是 `detachRemote`：后者会把整组都断掉，
+     * 而用户只是想让这一台改放另一首歌，别的跟随设备不该被牵连。
+     */
+    if (player.remote?.targets.includes(rendererId)) {
+      await player.removeRemoteTarget(rendererId);
+    }
+
+    /*
+     * 收掉同协议**别的单次会话**（跟随组跳过）。
+     *
+     * 注意读 `activeIds` 要在上面那步之后：`removeRemoteTarget` 已经
+     * 把这台从集合里摘掉了，摘之前读会把刚处理过的那台又算一遍。
+     */
+    const following = player.remote?.targets ?? [];
+    for (const other of [...activeIds.value]) {
+      if (other === rendererId || following.includes(other)) continue;
+      await release(other);
+    }
+
+    return castTrack(rendererId, track);
+  }
+
+  /* ---------------- 状态轮询 ---------------- */
   /**
    * 每台设备上一次看到的进度，用来判断「声音到底在不在走」。
    *
@@ -619,6 +775,19 @@ export const useDlnaStore = defineStore('dlna', () => {
     return state;
   }
 
+  /**
+   * 这台设备是不是正在**接管本机播放器**。
+   *
+   * 接管时「这一首放完了」是交给 `player` 消费的（`outputFor().stopped`
+   * 读的就是同一份证据，播放器据此切下一首），我们不能抢先收摊。
+   *
+   * 不接管 = 独立播放（曲目右键「投送到设备」）：没有队列、没有下一首，
+   * 放完就该退出投送，见 `refresh()` 末尾。
+   */
+  function ownedByPlayer(rendererId: string): boolean {
+    return player.remote?.targets.includes(rendererId) === true;
+  }
+
   async function refresh(rendererId: string): Promise<void> {
     try {
       const [state, volume] = await Promise.all([
@@ -626,13 +795,14 @@ export const useDlnaStore = defineStore('dlna', () => {
         api().getVolume(rendererId).catch(() => null),
       ]);
       const corrected = inferPlayback(rendererId, state);
-      // 先记证据再发布状态：`output.stopped` 读的就是这份证据。
-      book.note(rendererId, {
+      const sample = {
         state: corrected.state,
         positionSeconds: corrected.positionSeconds,
         durationSeconds: corrected.durationSeconds,
         errored: corrected.transportStatus === 'ERROR_OCCURRED',
-      });
+      };
+      // 先记证据再发布状态：`output.stopped` 读的就是这份证据。
+      book.note(rendererId, sample);
       /*
        * **直接改属性，不要整体替换对象。**
        *
@@ -652,6 +822,34 @@ export const useDlnaStore = defineStore('dlna', () => {
       nowPlaying.value[rendererId] = corrected;
       if (hasVolume(volume)) applyDeviceVolume(rendererId, volume);
       poller.succeed(rendererId);
+
+      /*
+       * **独立播放：这一首放完就退出投送，不自动切下一首。**
+       *
+       * 接管模式由 `player` 读 `outputFor().stopped` 决定切歌，那条路不用管。
+       * 独立播放时播放器完全没参与，也没有「下一首」这回事——用户点的是
+       * 「把这一首投过去」，放完就该收摊：停掉设备、卡片回到空闲，
+       * 本机继续放自己的歌。
+       *
+       * 不收尾的话设备会停在最后一帧，卡片一直显示「播放中」，
+       * 只能靠用户自己点退出。
+       *
+       * **要求 `samples >= 3` 才认。** 刚 `SetAVTransportURI` 的头一两轮里，
+       * 有些渲染器还在报**上一首**的进度和时长（`RelTime` 没归零）。
+       * 那种样本在「上一首刚好播到尾部」时会凑出一条完整的「播完」证据
+       * （进度到过尾部 + 状态 STOPPED），新歌一投上去就被当场收掉。
+       * `book.note` 里的陈旧样本过滤只挡「进度超过本曲时长」这一种，
+       * 挡不住这种——多等两轮就完全避开了（一首歌几分钟，不差这三秒）。
+       */
+      const evidence = book.get(rendererId);
+      if (
+        (evidence?.samples ?? 0) >= 3 &&
+        !ownedByPlayer(rendererId) &&
+        book.ended(rendererId, sample)
+      ) {
+        console.log(`[DLNA] 独立播放已播完，退出投送: ${rendererId}`);
+        void release(rendererId);
+      }
     } catch {
       poller.fail(rendererId);
     }
@@ -684,6 +882,8 @@ export const useDlnaStore = defineStore('dlna', () => {
     activeIds.value = activeIds.value.filter((id) => id !== rendererId);
     book.forget(rendererId);
     lastPosition.delete(rendererId);
+    // 这台记的那首也一并清掉：不清的话下次投同一台时卡片会闪一下旧歌名。
+    delete castingTracks.value[rendererId];
 
     /*
      * 把设备从 player 正在用的 fanout 组里摘掉。
@@ -709,8 +909,8 @@ export const useDlnaStore = defineStore('dlna', () => {
     }
 
     if (activeIds.value.length === 0) {
-      castingTrack.value = null;
-      lastRoute.value = null;
+      castingTracks.value = {};
+      lastRoutes.value = {};
       stopPolling();
     }
     if (!silent) toast.error(`「${name}」没有响应，已从投放中移除`);
@@ -875,6 +1075,26 @@ export const useDlnaStore = defineStore('dlna', () => {
     else await play();
   }
 
+  /**
+   * 只切换**这一台**的播放 / 暂停。
+   *
+   * 单次投送的卡片走这里，不走 `toggle()`：`toggle()` 会 `broadcastPer`
+   * 到全部 `activeIds`，而那时组里可能还挂着跟随本机的设备——按 A 的
+   * 暂停键，B 也跟着停了。
+   *
+   * 判定用这台自己的状态，不是主设备的。
+   */
+  async function toggleFor(rendererId: string): Promise<void> {
+    const playing = nowPlaying.value[rendererId]?.state === 'PLAYING';
+    try {
+      if (playing) await api().pause(rendererId);
+      else await api().play(rendererId);
+      await refresh(rendererId);
+    } catch (cause) {
+      toast.error(describe(cause));
+    }
+  }
+
   async function stop(): Promise<void> {
     await broadcastPer(async (id) => {
       await api().stop(id);
@@ -904,23 +1124,46 @@ export const useDlnaStore = defineStore('dlna', () => {
    * @param id 只退这一台；不传则退出全部
    */
   async function release(id?: string): Promise<void> {
+    /*
+     * **不传 id = 逐台退，不是「合成一次全退」。**
+     *
+     * 以前这里把「全退」直接映射成 `stopPolling()` + `detachRemote(false)`。
+     * 那时一个协议同一时间只有一组投送，这个等价成立。现在可以
+     * 「A 单次投送 + B 跟随本机」并存，而 `detachRemote` **只收组里的设备**：
+     *
+     *   - B 停了、退出了接管；
+     *   - A 还留在 `activeIds` 里，可轮询已经被停掉 —— 没人再问它的状态，
+     *     设备其实还在响，卡片永远停在最后一帧，也没有任何入口能停它。
+     *
+     * 逐台走下面那条路径就不会有这个问题：每台都按「它在不在接管组里」
+     * 各自选路（接管中的交给 `player`，独立播放的自己发 stop）。
+     */
+    if (id === undefined) {
+      for (const item of [...activeIds.value]) {
+        // 单台收尾失败不能中断其余：全退这件事本身仍然要尽力做完。
+        try {
+          await release(item);
+        } catch { /* 忽略 */ }
+      }
+      return;
+    }
+
     const all = [...activeIds.value];
     if (all.length === 0) return;
     // 指定了 id 但它不在投放列表里 → 什么都不做（见 miplay.release 的说明）
-    if (id !== undefined && !all.includes(id)) return;
-    const ids = id ? all.filter((item) => item === id) : all;
-    if (ids.length === 0) return;
+    if (!all.includes(id)) return;
+    const ids = [id];
     const remaining = all.filter((item) => !ids.includes(item));
-    const single = id !== undefined && remaining.length > 0;
+    const single = remaining.length > 0;
 
     /*
-     * 正在接管播放器时交给 `player` 收尾，**收完直接返回**。
+     * 这台正在接管播放器时交给 `player` 收尾，**收完直接返回**。
      *
      * 两条子路径都由 player 侧完整处理了「停设备 + 清状态」：
      *
-     *   - 只退一台 → `removeRemoteTarget` → `child.release()`
+     *   - 还有别的设备在投 → `removeRemoteTarget` → `child.release()`
      *     （`outputFor().release()` 里已经发 stop、摘 activeIds、删 statuses）
-     *   - 全退     → `detachRemote` → `fanout.release()` → 每台 `child.release()`
+     *   - 它是最后一台     → `detachRemote` → `fanout.release()` → 每台 `child.release()`
      *
      * 之前这里收完还往下走，又发了一遍 `api().stop()`
      * ——同一台设备收到两条 Stop。而且 `activeIds.value = remaining`
@@ -945,14 +1188,21 @@ export const useDlnaStore = defineStore('dlna', () => {
       return;
     }
 
-    stopPolling();
-
+    /*
+     * **只有全退才停表。**
+     *
+     * 以前这里无条件 `stopPolling()`：那时一个协议同一时间只有一组投送，
+     * 退一台就等于全退。现在可以「A 单次投送 + B 跟随本机」并存，
+     * 退掉 A 时把表停了，B 的进度/状态就再也不更新了。
+     */
     activeIds.value = remaining;
     if (remaining.length === 0) {
-      castingTrack.value = null;
-      lastRoute.value = null;
+      stopPolling();
+      lastRoutes.value = {};
     }
     for (const item of ids) {
+      delete castingTracks.value[item];
+      delete lastRoutes.value[item];
       book.forget(item);
       lastPosition.delete(item);
     }
@@ -1270,9 +1520,11 @@ export const useDlnaStore = defineStore('dlna', () => {
         activeIds.value = activeIds.value.filter((id) => id !== rendererId);
         if (activeIds.value.length === 0) {
           stopPolling();
-          castingTrack.value = null;
-          lastRoute.value = null;
+          castingTracks.value = {};
+          lastRoutes.value = {};
         }
+        delete castingTracks.value[rendererId];
+        delete lastRoutes.value[rendererId];
         book.forget(rendererId);
         lastPosition.delete(rendererId);
         // 清掉这台的状态缓存，避免下次再投同一台时界面闪一下旧值。
@@ -1414,6 +1666,8 @@ export const useDlnaStore = defineStore('dlna', () => {
     activeRenderers,
     activeState,
     castingTrack,
+    /** 某台设备正在放的那首（卡片必须用它，别用上面那个全局的）。 */
+    castingTrackOf,
     castingIds,
     /**
      * 正在投送中的设备 id（点了投放、还在连）。
@@ -1425,6 +1679,8 @@ export const useDlnaStore = defineStore('dlna', () => {
     casting,
     isCasting,
     lastRoute,
+    /** 某台设备上一次投送走的直连还是代理（卡片必须用它）。 */
+    lastRouteOf,
     volumes,
     nowPlaying,
     hasDevices,
@@ -1437,6 +1693,7 @@ export const useDlnaStore = defineStore('dlna', () => {
     // 投送
     castCurrent,
     castTrack,
+    castStandalone,
     release,
     refresh,
 
@@ -1444,8 +1701,12 @@ export const useDlnaStore = defineStore('dlna', () => {
     play,
     pause,
     toggle,
+    /** 只切换某一台（单次投送的卡片用，不会波及跟随组）。 */
+    toggleFor,
     stop,
     seek,
+    /** 只对某一台定位（卡片用）。 */
+    seekOn,
 
     // 音量
     readVolume,

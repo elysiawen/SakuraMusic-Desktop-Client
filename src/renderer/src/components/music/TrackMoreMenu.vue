@@ -9,6 +9,7 @@ import {
   type UnifiedTrack,
 } from '@/api/types';
 import { QUALITY_ORDER } from '@/utils/track';
+import { useCastTargets, type CastTarget } from '@/composables/useCastTargets';
 import { useToast } from '@/composables/useToast';
 import { useTransport } from '@/composables/useTransport';
 import { useLibraryStore } from '@/stores/library';
@@ -44,13 +45,29 @@ const library = useLibraryStore();
 const offline = useOfflineStore();
 const toast = useToast();
 
+/**
+ * 投送目标（账号设备 + 局域网设备）与投送动作。
+ *
+ * 局域网那半边的协议开关、扫描都交给它，菜单只负责把清单画出来 ——
+ * 用户没打开过设备页时这里也要能扫到电视，见 `refresh`。
+ */
+const {
+  groups: castGroups,
+  count: castCount,
+  loading: castLoading,
+  lanEnabled: castLanEnabled,
+  busyKey: castBusyKey,
+  refresh: refreshCastTargets,
+  cast: castToTarget,
+} = useCastTargets();
+
 const MARGIN = 8;
 const SUBMENU_WIDTH = 210;
 const SUBMENU_MAX_HEIGHT = 300;
 
 const menuRef = ref<HTMLElement | null>(null);
-/** 两个二级菜单共用一套展开状态，鼠标从一项挪到另一项时直接切换。 */
-const activeSubmenu = ref<'playlist' | 'quality' | null>(null);
+/** 三个二级菜单共用一套展开状态，鼠标从一项挪到另一项时直接切换。 */
+const activeSubmenu = ref<'playlist' | 'quality' | 'cast' | null>(null);
 /** 第一帧先藏起来，量完再显示，免得菜单先在 (x, y) 闪一下再跳到夹好的位置。 */
 const style = ref<Record<string, string>>({
   left: `${props.x}px`,
@@ -86,12 +103,14 @@ function place(): void {
 /** 二级菜单：hover 展开，留一点延时让鼠标能跨过主菜单与子菜单之间那点间隙。 */
 let submenuTimer: number | undefined;
 
-function openSubmenu(name: 'playlist' | 'quality'): void {
+function openSubmenu(name: 'playlist' | 'quality' | 'cast'): void {
   if (submenuTimer !== undefined) {
     window.clearTimeout(submenuTimer);
     submenuTimer = undefined;
   }
   activeSubmenu.value = name;
+  // 设备清单是懒加载的：没人看这个菜单时不该发组播、不该读配置。
+  if (name === 'cast') void refreshCastTargets();
 }
 
 function scheduleCloseSubmenu(): void {
@@ -113,6 +132,16 @@ function close(): void {
 function playNext(): void {
   transport.playNext(props.track);
   close();
+}
+
+/**
+ * 投送这首歌。
+ *
+ * 成功才收菜单：失败时留在原地，用户可以直接换一台再试，不用重新右键。
+ * 局域网设备建会话要两三秒，这段时间菜单里的那一行会显示「投送中…」。
+ */
+async function castTo(target: CastTarget): Promise<void> {
+  if (await castToTarget(props.track, target)) close();
 }
 
 async function toggleFavorite(): Promise<void> {
@@ -232,6 +261,62 @@ async function addToPlaylist(id: string, name: string): Promise<void> {
       下一首播放
     </button>
 
+    <!--
+      投送到设备：账号设备（Sakura 网络设备）与局域网设备（DLNA / 妙播）放在
+      同一个二级菜单里，用副标题区分。分两个子菜单反而要多 hover 一次，
+      而用户点这里时心里想的是「放那台上去」，不是「走哪个协议」。
+    -->
+    <div
+      class="menu-item has-submenu"
+      :class="{ 'is-open': activeSubmenu === 'cast' }"
+      @mouseenter="openSubmenu('cast')"
+      @mouseleave="scheduleCloseSubmenu"
+      @click.stop="openSubmenu('cast')"
+    >
+      <AppIcon name="cast" :size="13" />
+      <span class="menu-name">投送到设备</span>
+      <AppIcon name="chevron-right" :size="12" class="submenu-caret" />
+
+      <div
+        class="submenu popover cast-submenu"
+        :class="{ 'flip-x': flipX, 'flip-y': flipY }"
+        @mouseenter="openSubmenu('cast')"
+        @mouseleave="scheduleCloseSubmenu"
+      >
+        <p class="submenu-title">在这台设备上播放</p>
+        <p v-if="castLoading && castCount === 0" class="menu-empty">正在查找设备…</p>
+        <p v-else-if="castCount === 0" class="menu-empty">没有可用的设备</p>
+        <!--
+          按来源分组，组间一条横线：Sakura 账号设备 / 妙播 / DLNA。
+          每行右侧的副标题已经标了它属于哪一组，所以不再另加组标题。
+        -->
+        <template v-for="(group, index) in castGroups" :key="group.key">
+          <div v-if="index > 0" class="menu-sep" role="separator" />
+          <button
+            v-for="target in group.targets"
+            :key="target.key"
+            type="button"
+            class="menu-item"
+            :disabled="castBusyKey !== null"
+            @click.stop="castTo(target)"
+          >
+            <AppIcon :name="target.icon" :size="13" />
+            <span class="menu-name">{{ target.name }}</span>
+            <small class="cast-hint">
+              {{ castBusyKey === target.key ? '投送中…' : target.hint }}
+            </small>
+          </button>
+        </template>
+        <p class="menu-note">
+          {{
+            castLanEnabled
+              ? '投送只让设备放这一首，不接管本机播放；进度与音量在设备页的卡片上调。'
+              : '账号设备经网络同步；在设置里启用 DLNA / 小米妙播后，可投到局域网里的电视与音箱。'
+          }}
+        </p>
+      </div>
+    </div>
+
     <button type="button" class="menu-item" @click.stop="toggleFavorite">
       <AppIcon name="heart" :size="13" :filled="library.isFavorite(track)" />
       {{ library.isFavorite(track) ? '取消收藏' : '收藏' }}
@@ -290,26 +375,6 @@ async function addToPlaylist(id: string, name: string): Promise<void> {
       </div>
     </div>
 
-    <button
-      v-if="offline.has(track.key)"
-      type="button"
-      class="menu-item danger"
-      @click.stop="askRemoveDownload"
-    >
-      <AppIcon name="close" :size="13" />
-      删除本地下载
-    </button>
-
-    <button
-      v-if="removable"
-      type="button"
-      class="menu-item danger"
-      @click.stop="removeFromPlaylist"
-    >
-      <AppIcon name="close" :size="13" />
-      从歌单移除
-    </button>
-
     <!--
       二级菜单：歌单不再平铺在一级里。hover 展开，点一下也能展开（触屏/触控板）。
       翻边方向由 place() 按视口算好。
@@ -344,6 +409,40 @@ async function addToPlaylist(id: string, name: string): Promise<void> {
         </button>
       </div>
     </div>
+
+    <!--
+      危险区：会丢东西的动作一律压到最底下、标红、和上面隔开。
+
+      混在「下一首播放」「收藏」中间时，手滑点错的代价是删掉本地文件或
+      把歌从歌单里移走 —— 这两件都得重新来一遍。位置固定在最下方，
+      肌肉记忆才会是「最下面那个别乱点」，而不是「第三个是下载」。
+
+      分隔线只在真有危险项时出现：两个 v-if 都不成立时留一条悬空的线，
+      反而会让人以为下面还有东西没加载出来。
+    -->
+    <template v-if="offline.has(track.key) || removable">
+      <div class="menu-sep" role="separator" />
+
+      <button
+        v-if="offline.has(track.key)"
+        type="button"
+        class="menu-item danger"
+        @click.stop="askRemoveDownload"
+      >
+        <AppIcon name="close" :size="13" />
+        删除本地下载
+      </button>
+
+      <button
+        v-if="removable"
+        type="button"
+        class="menu-item danger"
+        @click.stop="removeFromPlaylist"
+      >
+        <AppIcon name="close" :size="13" />
+        从歌单移除
+      </button>
+    </template>
   </div>
 </template>
 
@@ -383,8 +482,27 @@ async function addToPlaylist(id: string, name: string): Promise<void> {
   cursor: default;
 }
 
+/*
+ * 危险动作：跟着主题的 `--danger` 走。
+ *
+ * 原来写死 `#e0453a`，深色主题下压在深底上几乎看不清，而且和旁边
+ * 已经用 `--danger`（深色下是 #ff6b81）的按钮不是一个红。
+ */
 .menu-item.danger {
-  color: #e0453a;
+  color: var(--danger);
+}
+
+/* hover 只染一层很淡的红：危险项要「看得见」，但不该比正常项更吸引点击。 */
+.menu-item.danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+  color: var(--danger);
+}
+
+/* 危险区和上面正常动作之间的分隔线。 */
+.menu-sep {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--border);
 }
 
 .menu-name {
@@ -475,6 +593,19 @@ async function addToPlaylist(id: string, name: string): Promise<void> {
 .quality-submenu {
   width: 210px;
   max-height: 300px;
+}
+
+.cast-submenu {
+  width: 220px;
+  max-height: 280px;
+}
+
+/* 副标题（设备形态 / 协议名）贴在右侧，主名字仍然可以省略号截断。 */
+.cast-hint {
+  margin-left: auto;
+  flex: none;
+  color: var(--text-faint);
+  font-size: 9px;
 }
 
 .submenu-title {

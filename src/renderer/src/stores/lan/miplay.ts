@@ -5,6 +5,7 @@ import { useToast } from '@/composables/useToast';
 import { usePlayerStore } from '@/stores/player';
 import type { RemoteOutput, RemoteStatus } from './output';
 import type { UnifiedTrack } from '@/api/types';
+import { createLanPoller } from './polling';
 import {
   busyOwner,
   confirmTakeover,
@@ -152,6 +153,19 @@ export const useMiPlayStore = defineStore('miplay', () => {
       activeIds.value = activeIds.value.filter((item) => item !== id);
     }
     delete statuses.value[id];
+
+    /*
+     * 独立播放的设备断开了 → 把标记也清掉。
+     *
+     * 不清的话 `standalone` 会一直留着：协调层所有「跟播放器联动」的
+     * watcher 都在它非空时提前返回，本机之后按播放 / 切歌全都不会作用到
+     * 任何设备上，而设备列表其实是空的。同时轮询表也失去了目标
+     * （`targets()` 读 `activeIds`），白留一个 1 秒的定时器。
+     */
+    if (activeIds.value.length === 0 && standalone.value) {
+      standalone.value = null;
+      statusPoller.stop();
+    }
   });
 
   /**
@@ -197,13 +211,95 @@ export const useMiPlayStore = defineStore('miplay', () => {
 
   /** registry 接口：正在投送的那首。 */
   const player = usePlayerStore();
+
+  /**
+   * 不能被扫描结果抹掉的设备：正在投送的、以及正被本机接管的。
+   *
+   * 见 `scan()` 里那段说明——mDNS 和端口扫描都是有损的，再扫一次可能
+   * 就找不到一台正在正常推流的电视。
+   */
+  const pinnedIds = computed<Set<string>>(() => {
+    const ids = new Set<string>(activeIds.value);
+    for (const id of player.remote?.targets ?? []) ids.add(id);
+    return ids;
+  });
+
+  /**
+   * 独立播放的会话（null = 没有）。
+   *
+   * 「独立播放」= 曲目右键「投送到设备」那条路：设备只放这一首，本机播放器
+   * 完全不参与。有值时整条管线不再跟播放器走 —— 源、起点、元数据都取这里的，
+   * coordinator 里所有 `player.*` 的 watcher 也全部让路。
+   *
+   * 为什么做得成：管线本身**不是**从 `<audio>` 实时采集的，而是拿一个 URL
+   * 自己 fetch + `decodeAudioData` 整首解码（见 `useMiPlayCapture` 开头）。
+   * 它需要的只是一个地址，和播放器在放什么没有关系。真正绑着播放器的是
+   * 协调层（静音、起始进度、切歌 / 暂停联动），那些在 standalone 模式下跳过。
+   */
+  const standalone = ref<{ track: UnifiedTrack; src: string } | null>(null);
+
+  /**
+   * 独立播放时的状态轮询。
+   *
+   * 接管模式下状态是 `player` 的远端轮询顺带读的（`outputFor().refresh()`），
+   * 独立播放没有那条线，卡片上的进度就没人更新了 —— 所以自己开一张表。
+   * `targets()` 在非独立播放时返回空数组，不会和 player 的轮询抢着问设备。
+   */
+  const statusPoller = createLanPoller({
+    intervalMs: 1_000,
+    maxFailures: 3,
+    restartOnStart: true,
+    targets: () => (standalone.value ? [...activeIds.value] : []),
+    tick: async (id) => {
+      const next = await window.sakura.miplay.status(id);
+      if (!next) {
+        statusPoller.fail(id);
+        return;
+      }
+      statuses.value[id] = next;
+      statusPoller.succeed(id);
+
+      /*
+       * **独立播放：这一首放完就退出投送，不自动切下一首。**
+       *
+       * 接管模式下 `finished` 是交给 `player` 的切歌信号（`outputFor().stopped`
+       * 读它），播放器据此走 `next()`。独立播放时播放器根本没参与，也没有
+       * 「下一首」这回事——用户点的是「把这一首投过去」，放完就该收摊，
+       * 设备回到空闲，本机继续放自己的歌。
+       *
+       * 不主动收尾的话，会话会一直挂在主进程里：电视停在最后一帧、卡片
+       * 停在「播放中」、编码管线虽然已经送完 AU 但目标列表还在，直到用户
+       * 自己去点退出。
+       *
+       * 判据用 `finished` 而不是 `phase === 'stopped'`：自然播完时主进程
+       * 只置 `finished`，`phase` 仍是 `streaming`（见 `session.ts` 的
+       * `checkFinished`）；`stopped` 是 socket 层断开或 `release()` 才会有的。
+       */
+      if (standalone.value && next.finished === true) {
+        console.log('[MiPlay] 独立播放已播完，退出投送:', id);
+        void release(id);
+      }
+    },
+    onGiveUp: (id) => {
+      console.warn('[MiPlay] 独立播放的设备失去响应:', id);
+      activeIds.value = activeIds.value.filter((item) => item !== id);
+      delete statuses.value[id];
+      if (activeIds.value.length === 0) {
+        standalone.value = null;
+        statusPoller.stop();
+      }
+    },
+  });
+
   const castingTrack = computed(() => {
-    const current = player.current;
+    const current = standalone.value?.track ?? player.current;
     if (!current) return null;
     return {
       title: current.title,
       artists: current.artists?.map((a) => a.name).join('、') ?? '',
       cover: current.album?.cover ?? null,
+      // 设备不报总时长时，卡片上的进度条靠它画。
+      durationMs: current.durationMs,
     };
   });
 
@@ -291,7 +387,21 @@ export const useMiPlayStore = defineStore('miplay', () => {
         window.sakura.miplay.discover(2500),
         window.sakura.miplay.localAddresses(),
       ]);
-      renderers.value = found;
+      /*
+       * **正在投送的设备不能被这次扫描抹掉。**
+       *
+       * mDNS 应答和 8899 端口探测都是有损的：同一台电视再扫一次可能
+       * 不回包（刚息屏、丢了一个 UDP、路由器开了客户端隔离）。整批替换
+       * 会把它从列表里删掉，可推流其实还在正常跑 —— 用户从曲目右键投
+       * 过去，再回到设备页，看到的是一张空列表，连「退出投送」都点不到。
+       *
+       * 按旧数据保留：这次没回包不代表它不在了，下一轮真回来了会被
+       * `found` 里的新数据覆盖。
+       */
+      const kept = renderers.value.filter(
+        (item) => pinnedIds.value.has(item.id) && !found.some((next) => next.id === item.id),
+      );
+      renderers.value = kept.length > 0 ? [...found, ...kept] : found;
       localAddresses.value = addrs;
       error.value = '';
       scanned.value = true;
@@ -339,6 +449,19 @@ export const useMiPlayStore = defineStore('miplay', () => {
 
   function setAudioRestarter(fn: (ids: string[], startMs: number) => void): void {
     restartAudio = fn;
+  }
+
+  /**
+   * 挂起 / 恢复编码循环的回调，由 coordinator 注册。
+   *
+   * 接管模式下这件事由 `player.playing` 的 watcher 做（用户按的是底栏）。
+   * 独立播放时底栏管不到设备，卡片上的播放 / 暂停得自己叫停管线，
+   * 所以把同一个动作也开一个口子给 store 用。
+   */
+  let capturePauser: ((paused: boolean) => void) | null = null;
+
+  function setCapturePauser(fn: (paused: boolean) => void): void {
+    capturePauser = fn;
   }
 
   /*
@@ -478,6 +601,80 @@ export const useMiPlayStore = defineStore('miplay', () => {
   }
 
   /**
+   * 给「独立播放」解析一个音频地址。
+   *
+   * **不能借 `player.ensureAudioSource()`**：那个会把地址写进本机 `<audio>`、
+   * 顺手把 `playing` 置真、还会把元素静音 —— 独立播放的全部意义就是不碰
+   * 播放器，走一遍那个等于偷偷把用户的现场换掉了。
+   *
+   * 所以走 `player.resolveSourceFor()`：它和 `start()` 共用同一个纯函数
+   * （`resolvePlaybackSource`），离线优先、一起听共享会员、直连 / 代理偏好
+   * 全都一致，只是不落地到元素上。这样不会出现「本机能放、投送说没有音源」。
+   */
+  async function resolveSrcFor(track: UnifiedTrack): Promise<string | undefined> {
+    try {
+      return (await player.resolveSourceFor(track)).url;
+    } catch (cause) {
+      console.warn('[MiPlay] 解析独立播放地址失败:', cause);
+      return undefined;
+    }
+  }
+
+  /**
+   * 独立播一首：设备只放这一首，**不接管本机播放器**。
+   *
+   * 和设备页「投放」（`castCurrent` → `attachRemote`）的区别：
+   *
+   * - 接管：设备是播放器的输出端，底栏切到这首，切歌 / 暂停 / 进度都由
+   *   底栏说了算，卡片只显示不控制；
+   * - 独立：管线拿一个地址自己推，播放器继续放它自己的歌。卡片上出现
+   *   自己的进度条，播放 / 暂停 / 拖动只影响这台设备。
+   *
+   * **同一时间只服务一台设备**：`activeIds` 是「一组一起播」的语义，
+   * 卡片上的传输控制是整组下发的，两台各放各的歌会互相打架。
+   */
+  async function castStandalone(id: string, track: UnifiedTrack): Promise<boolean> {
+    // 这台可能正被 DLNA 占着（小米电视三个协议都支持），先问一句再抢。
+    if (!(await confirmTakeovers('miplay', [id]))) return false;
+
+    // 收掉现有会话：接管中的先退出接管，别的独立播放设备也停掉。
+    if (player.remote?.targets.some((item) => activeIds.value.includes(item))) {
+      await player.detachRemote(false);
+    }
+    for (const other of activeIds.value.filter((item) => item !== id)) {
+      await release(other);
+    }
+    if (activeIds.value.includes(id)) await release(id);
+
+    const src = await resolveSrcFor(track);
+    if (!src) {
+      toast.error('这首歌没有可用的音频来源');
+      return false;
+    }
+
+    /*
+     * **先立标记，再改 `activeIds`。**
+     *
+     * coordinator 监听 `activeIds` 的跃迁来起管线，它靠 `standalone`
+     * 决定用哪个源、要不要静音本机。反过来写的话，那一轮会用播放器
+     * 当前那首歌的地址起管线 —— 电视放出来的是用户本机在听的歌。
+     */
+    standalone.value = { track, src };
+    try {
+      await cast(id, src);
+      // 从 0 开始：独立播放没有「接着本机进度」这回事。
+      await window.sakura.miplay.seekToStart(id, 0);
+    } catch {
+      standalone.value = null;
+      return false;
+    }
+
+    activeIds.value = [id];
+    statusPoller.start();
+    return true;
+  }
+
+  /**
    * 投放中途追加一台设备。
    *
    * 和 `castCurrent` 的区别：**不重启音频管线**。
@@ -507,6 +704,24 @@ export const useMiPlayStore = defineStore('miplay', () => {
 
   async function addTarget(id: string): Promise<boolean> {
     if (activeIds.value.includes(id)) return true;
+
+    /*
+     * **独立播放中不能「追加」。**
+     *
+     * 追加的语义是「加入这条正在推的流」，而独立播放推的是**另一首歌**
+     * （不是本机当前这首）—— 加进去的话，新设备会收到单次投送那首，
+     * 同时 `attachRemote` 会把 `standalone` 清掉、把整组切回本机这首，
+     * 原来那台单次的设备就被一起拽进跟随组了。
+     *
+     * 用户看到的正是：「A 在单独投一首，我去点 B 的投放，结果 A 也变成
+     * 跟着桌面端放了」。
+     *
+     * 走 `castCurrent` 才对：它会把单次会话收掉，再按跟随组重建。
+     */
+    if (standalone.value) {
+      await castCurrent([id]);
+      return activeIds.value.includes(id);
+    }
 
     // 冷启动时地址还没解析，先补一次（见 `castCurrent` 里的说明）。
     const src = currentAudioSrc() ?? (await player.ensureAudioSource());
@@ -741,6 +956,45 @@ export const useMiPlayStore = defineStore('miplay', () => {
       const ready = await confirmTakeovers('miplay', ids);
       if (!ready) return;
 
+      /*
+       * **收掉不在这次投放里的旧会话。**
+       *
+       * 典型场景：A 正在「单次投送」一首歌，用户在设备页点 B 的「投放」
+       * （= 跟随本机）。妙播只有**一条编码管线**，一次只能编码一个音源，
+       * 单次那首和「跟着本机放」在物理上没法同时推给两台设备。
+       *
+       * 不收的话更糟：下面 `activeIds.value = ids` 会把 A 覆盖掉，
+       * 卡片显示「空闲」，可主进程里 A 的会话还挂着继续收流——
+       * 界面和实际完全对不上。
+       *
+       * DLNA 不需要这一步（设备自己拉流，两种模式可以并存）。
+       */
+      const stale = activeIds.value.filter(
+        (item) => !ids.includes(item) && !(player.remote?.targets.includes(item) ?? false),
+      );
+      if (stale.length > 0) {
+        if (standalone.value) {
+          toast.info('妙播同一时间只能推一路，已停止其它设备的单次投送');
+        }
+        for (const item of stale) await release(item);
+      }
+
+      /*
+       * **走到这里就一定是「跟随」模式，独立播放的标记必须清掉。**
+       *
+       * 通常上面那一步已经清了（单次那台不在这次投放里，会被 `release`
+       * 收到 `activeIds` 为空）。但有一种漏网：用户对**同一台**设备点投放，
+       * `ids` 里就包含它，`stale` 是空的，标记留了下来。
+       *
+       * 留着的话协调层所有 `player.*` 的 watcher 继续提前返回 ——
+       * 底栏的播放 / 暂停 / 切歌对这台设备完全不起作用，
+       * 而卡片上写的是「跟随播放」。
+       */
+      if (standalone.value) {
+        standalone.value = null;
+        statusPoller.stop();
+      }
+
       console.log('[MiPlay] casting to', ids.join(', '), 'audioSrc =', src);
 
     const outputs = ids.map((id) => outputFor(id));
@@ -904,6 +1158,18 @@ export const useMiPlayStore = defineStore('miplay', () => {
     if (remaining.length === 0) resetSharedAnchor();
 
     /*
+     * 独立播放退干净了就清标记 + 停自己的状态轮询。
+     *
+     * 放在改完 `activeIds` 之后：coordinator 的 watcher 是异步的，
+     * 这一整段同步代码跑完它才执行，那时 `standalone` 已经是 null，
+     * 它据此知道「这次收尾不用恢复本机静音」（本来就没静音过）。
+     */
+    if (remaining.length === 0 && standalone.value) {
+      standalone.value = null;
+      statusPoller.stop();
+    }
+
+    /*
      * 交给 `player` 收尾的条件：**要退的那些设备里，有被 player 接管的**。
      *
      * 不能只判 `player.remote` 存不存在。`release('A')` 在 remote 只含 B
@@ -993,6 +1259,18 @@ export const useMiPlayStore = defineStore('miplay', () => {
        */
       async playTrack(track: UnifiedTrack, startSeconds: number): Promise<boolean> {
         void track;
+        /*
+         * 播放器开始驱动这台设备了 → 不再是「独立播放」。
+         *
+         * 这里是接管路径的唯一入口（`attachRemote` → `outputFor().playTrack`）。
+         * 不清标记的话，协调层会继续跳过所有播放器联动（静音、切歌、暂停），
+         * 而 `player.remote` 又已经挂上了 —— 两边各按各的理解跑，
+         * 表现是「接管了但底栏按暂停，电视不停」。
+         */
+        if (standalone.value) {
+          standalone.value = null;
+          statusPoller.stop();
+        }
         try {
           /*
            * 会话不在就建。
@@ -1226,7 +1504,8 @@ export const useMiPlayStore = defineStore('miplay', () => {
       },
 
       get stopped(): boolean {
-        const state = statuses.value[deviceId];        if (!state) return true;
+        const state = statuses.value[deviceId];
+        if (!state) return true;
         /*
          * 三种「停了」：
          *   1. 会话已经停了 / 出错；
@@ -1349,6 +1628,42 @@ export const useMiPlayStore = defineStore('miplay', () => {
 
   async function toggle(): Promise<void> {
     if (activeIds.value.length === 0) return;
+
+    /*
+     * 独立播放：设备的状态就是真相，播放器完全不参与。
+     *
+     * 不能走下面的 `player.toggle()` —— 那会去按本机的播放键，而本机放的
+     * 是用户自己的另一首歌。暂停时也要把编码循环挂起来（`capture.suspend`），
+     * 否则 AU 会一直往一个没人消费的队列里灌，等到恢复时先播一堆旧帧。
+     */
+    if (standalone.value) {
+      const id = activeIds.value[0];
+      if (!id) return;
+      const status = statuses.value[id];
+      // 暂停时 phase 仍是 'streaming'，得看 paused 才知道真在不在放。
+      const playing = status?.phase === 'streaming' && status.paused !== true;
+      if (playing) {
+        await pausePlayback();
+        capturePauser?.(true);
+      } else {
+        await resumePlayback();
+        capturePauser?.(false);
+      }
+      /*
+       * **立刻回读这一台的状态。**
+       *
+       * `pausePlayback` / `resumePlayback` 只发指令、不动 `statuses`，
+       * 卡片上的状态词和图标要等下一轮 `statusPoller`（1 秒）才变。
+       * 更糟的是连点两下：第二下读到的还是暂停前的旧状态，判定成
+       * 「还在放」→ 又发一次 pause，看起来像按钮失灵。
+       */
+      try {
+        const next = await window.sakura.miplay.status(id);
+        if (next) statuses.value[id] = next;
+      } catch { /* 会话可能刚好断了 */ }
+      return;
+    }
+
     if (player.playing) await pausePlayback();
     else await resumePlayback();
     player.toggle();
@@ -1571,8 +1886,13 @@ export const useMiPlayStore = defineStore('miplay', () => {
     addByAddress,
     cast,
     castCurrent,
+    /** 独立播一首：设备只放这首，不接管播放器（曲目右键「投送到设备」）。 */
+    castStandalone,
+    /** 独立播放的会话；null = 没有。 */
+    standalone,
     addTarget,
     setAudioRestarter,
+    setCapturePauser,
     outputFor,
     release,
     toggle,

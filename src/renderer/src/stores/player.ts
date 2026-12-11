@@ -38,6 +38,7 @@ import {
   emptyIntent,
   judgeIntent,
 } from './player/volumeIntent';
+import { resolvePlaybackSource, type PlaybackSource } from './player/resolveSource';
 
 export type { PlayMode, RadioState, RepeatMode, RouteMode, SharedSourceProvider, SharedStream };
 export { PLAY_QUALITIES };
@@ -1839,6 +1840,40 @@ export const usePlayerStore = defineStore('player', () => {
   }
 
   /**
+   * 解析某一首的播放地址，**不动播放器状态**。
+   *
+   * 给「投送到设备」这类需要一条地址、又不想碰本机播放的地方用。策略与
+   * `start()` 完全一致（离线优先、一起听共享、直连 / 代理偏好），区别只是
+   * 结果不落到 `<audio>` 上 —— 不换 src、不改 `playing`、不静音。
+   *
+   * 和 [ensureAudioSource] 的分工：那个是「让本机准备好这首」，会把地址
+   * 写进元素、顺手置 `playing`；这个只是问一句「这首歌该用哪条地址」。
+   *
+   * @param track 要解析的曲目，不必是当前正在播的那首。
+   * @throws 这首歌没有任何可用来源时抛错，调用方自己决定怎么提示。
+   */
+  async function resolveSourceFor(
+    track: UnifiedTrack,
+    signal?: AbortSignal,
+  ): Promise<PlaybackSource> {
+    const source = pickSource(track, preferredPlatform.value);
+    if (!source) throw new Error('该歌曲没有可用的音源');
+
+    return resolvePlaybackSource({
+      track,
+      source,
+      quality: quality.value,
+      vipShareMode: vipShareModeOf(source.platform),
+      routeMode: routeMode.value[source.platform] ?? 'auto',
+      proxyOnly: proxyOnly.value.includes(source.platform),
+      shared: sharedSourceProvider?.(source.platform, track.key) ?? null,
+      offlineUrl: offline.has(track.key) ? offlineApi.streamUrl(track.key) : null,
+      offlineQuality: offline.itemOf(track.key)?.quality as Quality | undefined,
+      signal,
+    });
+  }
+
+  /**
    * 确保当前曲目的音频地址已解析到 `<audio>.src`，并返回它。
    *
    * 冷启动时 `src` 是空的：`start()` 从没跑过，地址自然没解析。
@@ -1983,134 +2018,46 @@ export const usePlayerStore = defineStore('player', () => {
 
     try {
       /*
-       * 已下载到本地就直接放本地文件：断网也能听，也省掉一次取流解析。
-       * 走 `/offline/stream/<key>` 而不是 file://，这样进度条拖动、Range 都由主进程处理。
+       * 挑地址这件事交给 `resolvePlaybackSource`：离线优先、一起听共享、
+       * 直连 / 代理偏好都在那里，和「投送到设备」共用同一套策略。
+       *
+       * 这里只负责把结果落到本机 `<audio>` 上 —— 设 src、记档位、开播。
        */
-      if (offline.has(track.key)) {
-        const element = ensureAudio();
-        element.src = offlineApi.streamUrl(track.key);
-        srcSwapped = true;
-        loadedKey = track.key;
-        element.volume = volume.value;
-        // 远端接管时本机必须静音：声音只从设备出
-        element.muted = remoteOutput ? true : muted.value;
-        usingDirect.value = false;
-        usingShared.value = false;
-        directFallback = null;
-        sharedFallback = null;
-        trial.value = false;
-        actualQuality.value =
-          (offline.itemOf(track.key)?.quality as Quality | undefined) ?? quality.value;
-
-        const offset = pendingSeek;
-        pendingSeek = 0;
-        if (offset > 0.5) element.currentTime = offset;
-        currentTime.value = offset;
-        resolvingSource = false;
-
-        // offline 里的文件都是完整下载的，直接标 full
-        audioCache.value = 'full';
-        updateMediaSession(track);
-
-        if (remoteOutput) {
-          playing.value = false;
-          const ok = await remoteOutput.playTrack(track, currentTime.value);
-          playing.value = ok;
-          if (ok) remotePlaybackToken += 1;
-          if (!ok) error.value = '推送失败';
-          return;
-        }
-        beginPlayback(element, token);
-        return;
-      }
-
-      /*
-       * 一起听会员共享：房间可能已经拿到一条「用对方会员解析出来的」同源地址。
-       * 有就优先用它（否则没会员的一方永远只能听试听），同时仍解析一次自己的地址，
-       * 作为共享地址失败时的回落。
-       */
-      const shared = sharedSourceProvider?.(source.platform, track.key) ?? null;
-      const resolved = await musicApi
-        .resolvePlay(
-          source.platform,
-          source.id,
-          quality.value,
-          track.vip,
-          vipShareModeOf(source.platform),
-          controller.signal,
-        )
-        .catch((cause: unknown) => {
-          if (shared) return null;
-          throw cause;
-        });
+      const resolved = await resolvePlaybackSource({
+        track,
+        source,
+        quality: quality.value,
+        vipShareMode: vipShareModeOf(source.platform),
+        routeMode: routeMode.value[source.platform] ?? 'auto',
+        proxyOnly: proxyOnly.value.includes(source.platform),
+        shared: sharedSourceProvider?.(source.platform, track.key) ?? null,
+        offlineUrl: offline.has(track.key) ? offlineApi.streamUrl(track.key) : null,
+        offlineQuality: offline.itemOf(track.key)?.quality as Quality | undefined,
+        signal: controller.signal,
+      });
       if (token !== loadToken) return;
 
-      if (shared) {
-        const ownMedia = resolved?.media ?? (resolved?.url ? { proxy: resolved.url } : null);
-        sharedFallback = ownMedia?.direct ?? ownMedia?.proxy ?? null;
-        usingShared.value = true;
-        usingDirect.value = false;
-        directFallback = null;
-
-        const element = ensureAudio();
-        element.src = shared.url;
-        srcSwapped = true;
-        loadedKey = track.key;
-        element.volume = volume.value;
-        // 远端接管时本机必须静音：声音只从设备出
-        element.muted = remoteOutput ? true : muted.value;
-        trial.value = shared.trial === true;
-        actualQuality.value = shared.quality ?? resolved?.actualQuality ?? quality.value;
-
-        const offset = pendingSeek;
-        pendingSeek = 0;
-        if (offset > 0.5) element.currentTime = offset;
-        currentTime.value = offset;
-        resolvingSource = false;
-
-        // 查 BFF 侧的音频缓存状态（异步，不阻塞播放；token 避免竞态）
-        probeAudioCache(source.platform, source.id, actualQuality.value, token);
-        updateMediaSession(track);
-
-        if (remoteOutput) {
-          playing.value = false;
-          const ok = await remoteOutput.playTrack(track, currentTime.value);
-          playing.value = ok;
-          if (ok) remotePlaybackToken += 1;
-          if (!ok) error.value = '推送失败';
-          return;
-        }
-        beginPlayback(element, token);
-
-        if (shared.trial) toast.info('共享的会员也拿不到完整音源，只能试听');
-        return;
-      }
-
-      if (!resolved) throw new Error('该歌曲没有可用的播放地址');
-      usingShared.value = false;
-      sharedFallback = null;
-      // 网关说这一条用的是别人分享的会员：播放条据此标「共享」。
-      sharedBy.value = resolved.sharedBy ?? null;
-
-      const media = resolved.media ?? { proxy: resolved.url };
-      if (!media.proxy && !media.direct) throw new Error('该歌曲没有可用的播放地址');
-
-      const platformMode = routeMode.value[source.platform] ?? 'auto';
-      const preferDirect = platformMode !== 'proxy' && !proxyOnly.value.includes(source.platform);
-      const chosen = preferDirect && media.direct ? media.direct : media.proxy;
-
-      usingDirect.value = Boolean(media.direct && chosen === media.direct);
-      directFallback = platformMode === 'auto' && media.direct ? media.proxy : null;
-
       const element = ensureAudio();
-      element.src = chosen;
+      element.src = resolved.url;
       srcSwapped = true;
       loadedKey = track.key;
       element.volume = volume.value;
       // 远端接管时本机必须静音：声音只从设备出
       element.muted = remoteOutput ? true : muted.value;
+
+      usingDirect.value = resolved.direct;
+      usingShared.value = resolved.shared;
+      // 网关说这一条用的是别人分享的会员：播放条据此标「共享」。
+      sharedBy.value = resolved.sharedBy;
       trial.value = resolved.trial;
-      actualQuality.value = resolved.actualQuality ?? quality.value;
+      actualQuality.value = resolved.actualQuality;
+      /*
+       * 两条退路各归各的：直连失败退回代理，共享地址失败退回自己解析的那条。
+       * 用 `resolved.direct` / `resolved.shared` 判断该记哪一条 —— 只记一条
+       * 就够了，两处同时挂会让 `error` 处理里不知道该试哪个。
+       */
+      directFallback = resolved.direct ? resolved.fallback : null;
+      sharedFallback = resolved.shared ? resolved.fallback : null;
 
       const offset = pendingSeek;
       pendingSeek = 0;
@@ -2118,7 +2065,13 @@ export const usePlayerStore = defineStore('player', () => {
       currentTime.value = offset;
       resolvingSource = false;
 
-      probeAudioCache(source.platform, source.id, actualQuality.value, token);
+      if (resolved.offline) {
+        // offline 里的文件都是完整下载的，直接标 full
+        audioCache.value = 'full';
+      } else {
+        // 查 BFF 侧的音频缓存状态（异步，不阻塞播放；token 避免竞态）
+        probeAudioCache(source.platform, source.id, actualQuality.value, token);
+      }
       updateMediaSession(track);
 
       /*
@@ -2143,7 +2096,11 @@ export const usePlayerStore = defineStore('player', () => {
       beginPlayback(element, token);
 
       if (resolved.trial) {
-        toast.info('该曲目仅能获取试听片段（受版权或会员限制）');
+        toast.info(
+          resolved.shared
+            ? '共享的会员也拿不到完整音源，只能试听'
+            : '该曲目仅能获取试听片段（受版权或会员限制）',
+        );
       }
     } catch (caught) {
       if (token !== loadToken) return;
@@ -2979,6 +2936,12 @@ export const usePlayerStore = defineStore('player', () => {
      * 返回解析后的地址；没有在放的歌、或解析失败时返回 undefined。
      */
     ensureAudioSource,
+    /**
+     * 只解析某一首的播放地址，不动播放器状态。
+     *
+     * 投送到局域网设备时用：设备要一条地址，但本机不该被这首顶掉。
+     */
+    resolveSourceFor,
     cycleMode,
     setQuality,
     setPreferredPlatform,

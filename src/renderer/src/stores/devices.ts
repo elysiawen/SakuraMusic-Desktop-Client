@@ -1013,6 +1013,35 @@ export const useDevicesStore = defineStore('devices', () => {
     return false;
   }
 
+  /**
+   * 把某一首直接投到另一台设备播放。
+   *
+   * 和 [takeOver] 是同一个 `transfer` 指令的两个方向：那边是「把你的队列
+   * 接到我这」，这边是「把我这首送到你那」。队列里只放这一首、进度归零，
+   * 对方收到后铺到自己的播放器上从 0 开始放。
+   *
+   * 本机先停：交出去之后本机还在响就是两个声音叠在一起；没交出去必须回滚，
+   * 否则用户面对的是一个「看起来投过去了、其实一片安静」的界面。
+   *
+   * 传的是**完整的** `UnifiedTrack`，不是 `toRemoteTrack` 那份瘦身摘要 ——
+   * 对方要拿它去取流，`artists` 必须是数组而不是拼好的字符串，`album` 也得
+   * 是对象。摘要只够「看」，不够「放」。
+   */
+  async function castTrackTo(device: RemoteDevice, track: UnifiedTrack): Promise<ControlResult> {
+    if (!device.deviceId || device.deviceId === selfId.value) return 'failed';
+
+    const wasPlaying = player.playing;
+    player.pause();
+    const result = await control(
+      device.deviceId,
+      'transfer',
+      { queue: [track], index: 0, position: 0, playing: true },
+      true,
+    );
+    if (result !== 'ok' && wasPlaying) player.play();
+    return result;
+  }
+
   // ---- 连接生命周期 ----
 
   async function connect(): Promise<void> {
@@ -1272,6 +1301,7 @@ export const useDevicesStore = defineStore('devices', () => {
     send,
     control,
     takeOver,
+    castTrackTo,
     requestQueue,
     controlQueue,
     follow,

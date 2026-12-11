@@ -2,9 +2,8 @@ import { computed, onBeforeUnmount, ref, watch, type ComputedRef } from 'vue';
 import { useRouter } from 'vue-router';
 import type { NowPlayingOutputSnapshot } from '@/nowPlaying/types';
 import { useDevicesStore } from '@/stores/devices';
-import { usePlayerStore } from '@/stores/player';
 import { useRoomStore } from '@/stores/room';
-import { isGroupOutput } from '@/stores/lan/fanout';
+import { useCastSessions } from '@/composables/useCastSessions';
 import type { NowPlayingCommand } from '@shared/ipc';
 
 /**
@@ -43,9 +42,10 @@ export function useOutputHub(
   autoSuppressed?: ComputedRef<boolean>,
 ) {
   const devices = useDevicesStore();
-  const player = usePlayerStore();
   const room = useRoomStore();
   const router = useRouter();
+  /** 跟随 + 单次两条投送路的统一清单，见 `useCastSessions`。 */
+  const cast = useCastSessions();
 
   /**
    * 自己是不是弹出窗口那一侧。
@@ -60,22 +60,39 @@ export function useOutputHub(
   /**
    * 正在投送的设备。
    *
-   * 单设备时 `output` 就是普通输出，只有 `label`；多设备时是 `GroupOutput`，
-   * 才有 `children` 可以逐台取名字。
+   * **两类都在里面**：`follow` 是设备成为本机播放器的输出端（设备页点「投放」），
+   * `single` 是曲目右键「投送到设备」——设备只放那一首，播放器不参与。
+   *
+   * 单次投送以前完全不在胶囊里：它不经过 `player.remote`，胶囊只读那个，
+   * 于是用户投完一首歌，除了设备卡片上多一条进度条之外毫无提示，
+   * 也找不到「退出投送」的入口。
+   *
+   * 弹窗里读镜像：那个进程没有真实输出，`player.remote` 和两个局域网
+   * store 都是空的，只能吃主窗口算好的结果。
    */
-  const castTargets = computed<{ id: string; label: string }[]>(() => {
+  const castTargets = computed(() => {
     const mirrored = mirror?.value;
-    if (mirrored) return mirrored.cast;
-
-    const output = player.remote;
-    if (!output) return [];
-    if (isGroupOutput(output)) {
-      return output.children
-        .filter((child) => child.alive !== false)
-        .map((child) => ({ id: child.id, label: child.label }));
+    if (mirrored) {
+      return mirrored.cast.map((item) => ({
+        key: `${item.mode}:${item.id}`,
+        id: item.id,
+        label: item.label,
+        mode: item.mode,
+        source: item.source ?? '',
+        title: item.title ?? '',
+      }));
     }
-    return output.targets.map((id) => ({ id, label: output.label }));
+    return cast.sessions.value;
   });
+
+  /** 跟着本机放的那几台。 */
+  const followTargets = computed(() =>
+    castTargets.value.filter((item) => item.mode === 'follow'),
+  );
+  /** 只放投过来那一首的那几台。 */
+  const singleTargets = computed(() =>
+    castTargets.value.filter((item) => item.mode === 'single'),
+  );
 
   /* ---------------- 同账号设备同步 ---------------- */
 
@@ -331,11 +348,40 @@ export function useOutputHub(
 
   /* ---------------- 汇总 ---------------- */
 
-  /** 胶囊上的一句话：数量多于一个时只说「几台」。 */
+  /**
+   * 投送那一段的文案。
+   *
+   * 要区分两种语义，否则「3 台设备投送中」看不出其中两台只是各放各的
+   * 一首歌（单次）、另一台才是跟着本机在放：
+   *
+   * - 只有跟随 → `投送到 客厅电视` / `2 台设备投送中`（老文案，别改）
+   * - 只有单次 → `单次投放到 客厅电视` / `2 台设备单次投送`
+   * - 两种都有 → `投送中 · 单次 1 · 跟随 2`
+   */
+  const castSummary = computed(() => {
+    const follow = followTargets.value;
+    const single = singleTargets.value;
+
+    if (follow.length === 0) {
+      if (single.length === 0) return '';
+      return single.length === 1
+        ? `单次投放到 ${single[0].label}`
+        : `${single.length} 台设备单次投送`;
+    }
+    if (single.length === 0) {
+      return follow.length === 1 ? `投送到 ${follow[0].label}` : `${follow.length} 台设备投送中`;
+    }
+    return `投送中 · 单次 ${single.length} · 跟随 ${follow.length}`;
+  });
+
+  /**
+   * 胶囊上的一句话：数量多于一个时只说「几台」。
+   *
+   * 投送、跟随本机、我跟随别人三件事可能同时成立，用 ` · ` 连起来。
+   */
   const summary = computed(() => {
     const parts: string[] = [];
-    if (castTargets.value.length === 1) parts.push(`投送到 ${castTargets.value[0].label}`);
-    else if (castTargets.value.length > 1) parts.push(`${castTargets.value.length} 台设备投送中`);
+    if (castSummary.value) parts.push(castSummary.value);
     if (followers.value.length === 1) parts.push(`${followers.value[0].label} 跟随中`);
     else if (followers.value.length > 1) parts.push(`${followers.value.length} 台设备跟随中`);
     if (followingDevice.value) parts.push(`正在跟随 ${followingDevice.value.label}`);
@@ -386,7 +432,7 @@ export function useOutputHub(
    * 点胶囊：全部断开。
    *
    * 三类状态各自有断开方式，都算「全部」：
-   * - 投送 → `detachRemote`（本机接着放）
+   * - 投送 → 跟随的那几台 `detachRemote`（本机接着放），单次的那几台停掉设备
    * - 跟随本机 → 逐台发 `unfollow`
    * - 本机跟随别人 → 自己停止跟随
    *
@@ -398,7 +444,7 @@ export function useOutputHub(
       sendCommand({ type: 'detachOutput' });
       return;
     }
-    if (castTargets.value.length > 0) void player.detachRemote(true);
+    if (castTargets.value.length > 0) void cast.releaseAll();
     for (const follower of followers.value) {
       const device = devices.others.find((item) => item.deviceId === follower.id);
       if (device) void devices.cancelFollow(device);
@@ -406,13 +452,19 @@ export function useOutputHub(
     if (followingDevice.value) devices.stopFollowing();
   }
 
-  /** 断开单台投送设备：还有别的设备时只停这一台。 */
+  /**
+   * 断开单台投送设备：还有别的设备时只停这一台。
+   *
+   * 不区分跟随 / 单次——`cast.release` 按「这台现在在哪个 store 里」路由，
+   * 跟随走 `removeRemoteTarget`（声音退回本机），单次走协议自己的 `release`
+   * （设备停下，本机本来就没事）。
+   */
   function detachCast(id: string): void {
     if (isMirror) {
       sendCommand({ type: 'detachOutput', target: { kind: 'cast', id } });
       return;
     }
-    void player.removeRemoteTarget(id);
+    void cast.release(id);
   }
 
   /**
@@ -486,6 +538,8 @@ export function useOutputHub(
   return {
     room,
     castTargets,
+    followTargets,
+    singleTargets,
     followingDevice,
     followers,
     inRoom,

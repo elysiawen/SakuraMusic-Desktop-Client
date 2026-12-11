@@ -51,7 +51,13 @@ const emptyHint = computed(() =>
     </template>
 
     <template #tags>
-      <span v-if="card.isActive.value" class="tag accent">投放中</span>
+      <!--
+        两种投送方式的标记。
+        不能都写「投放中」：跟随的那台断开是声音收回本机，单次的那台断开
+        只是让它停下——本机一直在放自己的歌，两者的后果完全不同。
+      -->
+      <span v-if="card.mode.value === 'follow'" class="tag accent">跟随播放</span>
+      <span v-else-if="card.mode.value === 'single'" class="tag single">单次投送</span>
     </template>
 
     <template #transport>
@@ -102,7 +108,7 @@ const emptyHint = computed(() =>
           class="slider"
           type="range"
           min="0"
-          :max="card.state.value?.durationSeconds ?? 0"
+          :max="card.totalSeconds.value"
           step="1"
           :value="card.seekValue.value"
           :style="{ '--fill': `${card.seekPercent.value}%` }"
@@ -110,7 +116,7 @@ const emptyHint = computed(() =>
           @input="card.onSeekInput"
           @change="card.onSeekCommit"
         />
-        <span class="time">{{ card.formatClock(card.state.value?.durationSeconds ?? 0) }}</span>
+        <span class="time">{{ card.formatClock(card.totalSeconds.value) }}</span>
       </div>
 
       <div class="control volume">
@@ -148,6 +154,11 @@ const emptyHint = computed(() =>
         </button>
       </div>
 
+      <div v-if="card.mode.value === 'single'" class="hint">
+        <AppIcon name="cast" :size="12" />
+        <span>只放投过来的这一首，播完自动退出；本机播放不受影响。</span>
+      </div>
+
       <div v-if="card.stalled.value" class="hint warn">
         <AppIcon name="alert" :size="12" />
         <span>{{ stallHint }}</span>
@@ -176,6 +187,17 @@ const emptyHint = computed(() =>
 .tag.accent {
   background: color-mix(in srgb, var(--accent) 18%, transparent);
   color: var(--accent);
+}
+
+/*
+ * 单次投送用第二主题色，和「跟随播放」分开。
+ *
+ * 两种标记必须看得出差别：一个是「本机的声音从这里出去」，一个是
+ * 「那台在自己放一首，和本机无关」。同色同字的标签等于没区分。
+ */
+.tag.single {
+  background: color-mix(in srgb, var(--accent-2) 18%, transparent);
+  color: var(--accent-2);
 }
 
 .play-pill {

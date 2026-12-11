@@ -55,7 +55,8 @@ const hub = useOutputHub(props.remote ? mirrorRef : undefined, suppressedRef);
 
 const {
   room,
-  castTargets,
+  followTargets,
+  singleTargets,
   followingDevice,
   followers,
   inRoom,
@@ -267,16 +268,39 @@ onBeforeUnmount(() => {
             @mouseenter="show"
             @mouseleave="hide"
           >
-        <!-- 投送中的设备：逐台可断 -->
-        <template v-if="castTargets.length">
-          <p class="eyebrow">投送中</p>
-          <div v-for="target in castTargets" :key="`cast-${target.id}`" class="output-row">
+        <!--
+          投送分两段：跟着本机放的那几台、只放投过来那一首的那几台。
+          混在一起列会让「断开」的含义变得含混——前者断开是声音收回本机，
+          后者断开只是让那台停下。
+        -->
+        <template v-if="followTargets.length">
+          <p class="eyebrow">跟随本机播放</p>
+          <div v-for="target in followTargets" :key="target.key" class="output-row">
             <span class="row-dot" />
             <span class="row-name">{{ target.label }}</span>
             <button
               type="button"
               class="row-action"
               title="断开这台"
+              @click="detachCast(target.id)"
+            >
+              <AppIcon name="close" :size="11" />
+            </button>
+          </div>
+        </template>
+
+        <template v-if="singleTargets.length">
+          <p class="eyebrow">单次投送</p>
+          <div v-for="target in singleTargets" :key="target.key" class="output-row">
+            <span class="row-dot is-single" />
+            <span class="row-copy">
+              <span class="row-name">{{ target.label }}</span>
+              <span v-if="target.title" class="row-sub">{{ target.title }}</span>
+            </span>
+            <button
+              type="button"
+              class="row-action"
+              title="退出这台的投送"
               @click="detachCast(target.id)"
             >
               <AppIcon name="close" :size="11" />
@@ -852,6 +876,40 @@ onBeforeUnmount(() => {
 
 .row-dot.is-follow {
   background: var(--accent);
+}
+
+/*
+ * 单次投送的圆点是**空心**的。
+ *
+ * 实心绿点在这套视觉里的意思是「本机的声音正从这里出去」（跟随），
+ * 而单次投送恰恰相反：本机在放自己的歌，那台设备只是被塞了一首。
+ * 空心表示「它在放，但不是你的输出端」。
+ */
+.row-dot.is-single {
+  background: transparent;
+  box-shadow: inset 0 0 0 1.5px #22c55e;
+}
+
+/* 单次那两行：设备名 + 正在放的歌名，纵向两行。 */
+.row-copy {
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  flex-direction: column;
+  gap: 1px;
+}
+
+/* 在 .row-copy 里改成按内容高度，别让基类的 `flex: 1` 把它纵向撑开。 */
+.row-copy .row-name {
+  flex: none;
+}
+
+.row-sub {
+  overflow: hidden;
+  color: var(--text-faint);
+  font-size: 10.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .row-name {

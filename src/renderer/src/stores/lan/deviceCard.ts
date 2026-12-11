@@ -32,6 +32,15 @@ export interface LanCastingTrack {
   title: string;
   artists: string;
   cover: string | null;
+  /**
+   * 这首歌有多长（毫秒）。
+   *
+   * 卡片自己画进度条时用它兜底：不少渲染器对**流地址**（而不是文件）
+   * 不报总时长，`GetPositionInfo` 的 `trackDuration` 一直是 `00:00:00`。
+   * 照着设备报的走，滑杆的 `max` 就是 0，整条进度条等于不存在 ——
+   * 而这首歌多长我们本来就知道。
+   */
+  durationMs?: number;
 }
 
 /** 一个协议要告诉卡片的全部信息。 */
@@ -127,6 +136,35 @@ export function useLanDeviceCard(adapter: () => LanCardAdapter) {
   const playing = computed(() => isActive.value && state.value?.state === 'PLAYING');
 
   /**
+   * 这首歌的总时长（秒）：优先信设备，设备不报就用本地记下的。
+   *
+   * 为什么需要兜底：DLNA 给设备的是**流地址**，不少渲染器对流的
+   * `trackDuration` 一律回 `00:00:00`，`nrTracks` 也可能是 0。照设备报的
+   * 走，进度条的 `max` 就是 0 —— 看起来像「这张卡根本没有进度条」。
+   * 而我们刚把哪首歌、多长投过去，本地是记着的。
+   *
+   * **但设备报的时长要能对上本地这首才采信。**
+   *
+   * 刚 `SetAVTransportURI` / `SetMediaInfo` 的头一两轮，设备常常还在报
+   * **上一首**的时长（`RelTime` / `TrackDuration` 都没来得及归零）。
+   * 无条件信它，卡片上就会出现「投的是 3:17 这首，进度条总长却是 3:34」
+   * ——正好是上一首（或者接管模式下桌面端正在放的那首）的长度。
+   *
+   * 判据用「和本地记录差得不多」：两者本来就该是同一首歌，差个几秒
+   * 是元数据不准（本地导入的 FLAC、上游给的近似值），差一大截就只能是
+   * 别人的时长。容忍度取 `max(5s, 10%)`——长曲的元数据偏差本来就更宽。
+   */
+  const totalSeconds = computed(() => {
+    const local = (adapter().castingTrack?.durationMs ?? 0) / 1000;
+    const reported = state.value?.durationSeconds ?? 0;
+    if (reported > 0 && (local <= 0 || Math.abs(reported - local) <= Math.max(5, local * 0.1))) {
+      return reported;
+    }
+    if (local > 0) return local;
+    return reported > 0 ? reported : 0;
+  });
+
+  /**
    * 这台设备是否正在接管本机播放器。
    *
    * 接管期间控制权归 `player`，卡片只负责转达——否则卡片和底栏
@@ -159,14 +197,31 @@ export function useLanDeviceCard(adapter: () => LanCardAdapter) {
    * 本机卡片只留一条只读条（真正的拖动在底栏）。局域网卡片跟上同一套。
    *
    * 隐藏进度不影响音量：音量是**设备自己**的属性，底栏没有，得留在卡片上。
+   *
+   * 条件里的「有没有媒体」也不全信设备：`nrTracks` 报 0 的渲染器不少
+   * （尤其是流地址）。本地记着刚投过去的那首，就说明有媒体。
    */
-  const showProgress = computed(
-    () =>
-      !ownedByPlayer() &&
-      isActive.value &&
-      state.value?.hasMedia === true &&
-      state.value.durationSeconds > 0,
-  );
+  const showProgress = computed(() => {
+    if (ownedByPlayer() || !isActive.value) return false;
+    const known = adapter().castingTrack !== null;
+    return (state.value?.hasMedia === true || known) && totalSeconds.value > 0;
+  });
+
+  /**
+   * 这台设备的投送方式：`follow` 跟着本机放、`single` 只放投过来的那一首。
+   *
+   * 两条路在界面上必须能一眼分开，因为「断开」的后果不一样：
+   * 跟随的那台断开是**声音收回本机**，单次的那台断开只是**让它停下**
+   * （本机本来就在放自己的歌）。
+   *
+   * 判据是「它在不在 `player.remote.targets` 里」——跟随 = 它是本机
+   * 播放器的输出端；在 `activeIds` 里却不在 `remote` 里，就只可能是
+   * 独立播放（曲目右键投送）。
+   */
+  const mode = computed<'follow' | 'single' | null>(() => {
+    if (!isActive.value) return null;
+    return ownedByPlayer() ? 'follow' : 'single';
+  });
 
   /**
    * 拖动中的草稿值。
@@ -231,7 +286,7 @@ export function useLanDeviceCard(adapter: () => LanCardAdapter) {
     void adapter().setVolume(value);
   }, 120);
 
-  const seekPercent = computed(() => percentOf(seekValue.value, state.value?.durationSeconds ?? 0));
+  const seekPercent = computed(() => percentOf(seekValue.value, totalSeconds.value));
 
   /** 投送中、设备报了卡住、且本地记着曲目：多半是容器不支持。 */
   const stalled = computed(() => {
@@ -376,8 +431,12 @@ export function useLanDeviceCard(adapter: () => LanCardAdapter) {
     isActive,
     state,
     playing,
+    /** 投送方式：`follow` / `single` / 没在投为 null。 */
+    mode,
     showProgress,
     seekValue,
+    /** 这首歌的总时长（秒）。设备不报时用本地记下的曲目时长兜底。 */
+    totalSeconds,
     volumeValue,
     volumeLabel,
     seekPercent,

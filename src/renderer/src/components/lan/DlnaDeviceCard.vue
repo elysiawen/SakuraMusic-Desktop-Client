@@ -33,7 +33,14 @@ const adapter = computed<LanCardAdapter>(() => {
           album: state.album,
         }
       : null,
-    castingTrack: dlna.castingTrack,
+    /*
+     * **按设备取，不能用 `dlna.castingTrack`。**
+     *
+     * 那个是「主设备正在放的那首」。一旦「A 单次投送 + B 跟随本机」并存，
+     * 它会指向 B（桌面端那首），A 的卡片就会显示桌面端的歌名、封面，
+     * 进度条总长也变成桌面端那首的长度——看起来像「投 B 把 A 也带过去了」。
+     */
+    castingTrack: dlna.castingTrackOf(id),
     volume: dlna.volumes[id]?.volume ?? null,
     muted: dlna.volumes[id]?.mute === true,
     /*
@@ -44,7 +51,8 @@ const adapter = computed<LanCardAdapter>(() => {
      * 挡掉。`pendingIds` 只覆盖「点了投放、还在连」的那段时间。
      */
     casting: dlna.pendingIds.has(id),
-    lastRoute: dlna.lastRoute,
+    // 同 `castingTrack`：按设备取，否则 A 的卡片会挂上 B 的中转提示。
+    lastRoute: dlna.lastRouteOf(id),
     stateCover: null,
     /*
      * 进度 > 0 才算卡住：刚投送的头一两秒设备本来就会报 `STOPPED`，
@@ -52,11 +60,27 @@ const adapter = computed<LanCardAdapter>(() => {
      */
     looksStalled: state?.state === 'STOPPED' && state.positionSeconds > 0,
     castCurrent: () => dlna.castCurrent(id),
-    toggle: () => dlna.toggle(),
-    seek: (seconds) => dlna.seek(seconds),
+    /*
+     * 播放 / 暂停和拖动都**只作用于这台**。
+     *
+     * 接管模式下卡片走的是 `player.toggle()` / `player.seek()`（见
+     * `useLanDeviceCard.onToggle`），根本不会调到这里；调到这里的一定是
+     * 单次投送。而单次投送可以和「跟随本机」的设备并存，用整组版本
+     * （`dlna.toggle` / `dlna.seek`）会把另一组也一起停了。
+     */
+    toggle: () => dlna.toggleFor(id),
+    seek: (seconds) => dlna.seekOn(id, seconds),
     setVolume: (value) => dlna.setVolume(id, value),
     setMuted: (muted) => dlna.setMute(id, muted),
-    release: () => dlna.release(),
+    /*
+     * **带 id。** 不带的话 `release()` 是「退出全部」，而卡片上那颗电源
+     * 只该停这一台——「A 单次投送 + B 跟随本机」并存时，按 A 的电源
+     * 会把 B 也一起停了。
+     *
+     * 接管模式下走不到这里（`useLanDeviceCard.release` 会先看
+     * `ownedByPlayer` 并交给 `player.removeRemoteTarget`）。
+     */
+    release: () => dlna.release(id),
     readVolume: () => dlna.readVolume(id),
   };
 });
