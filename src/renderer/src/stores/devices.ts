@@ -565,7 +565,14 @@ export const useDevicesStore = defineStore('devices', () => {
 
     await player.playQueue(incoming, Number.isFinite(index) ? index : 0);
     if (position > 0.5) player.seek(position);
-    toast.info('已接管对方的播放队列');
+    /*
+     * 只交一首过来的，是「投送到设备」（曲目右键那条路），不是「转移播放」。
+     *
+     * 两者走的是同一条 `transfer`，区别只在 `queue` 的长度。都提示「已接管对方的
+     * 播放队列」的话，用户看到自己桌面上只有一首歌、队列却号称被接管了，
+     * 只会以为哪里出了问题。
+     */
+    toast.info(incoming.length === 1 ? '对方把这一首投过来了' : '已接管对方的播放队列');
   }
 
   async function applyCommand(command: {
@@ -1029,6 +1036,18 @@ export const useDevicesStore = defineStore('devices', () => {
    */
   async function castTrackTo(device: RemoteDevice, track: UnifiedTrack): Promise<ControlResult> {
     if (!device.deviceId || device.deviceId === selfId.value) return 'failed';
+
+    /*
+     * 它正在跟随本机的话，先让它别再跟。
+     *
+     * 跟随是**它在追本机的状态**：投一首歌过去它照做了，但下一轮漂移检查发现
+     * 「我和本机放的不是同一首」，又把自己拽回本机那首 —— 用户看到的是
+     * 「投送了，但它跳回去了」。协议里没有「踢掉跟随者」的指令，走的是给对方
+     * 发 `unfollow`（和 `cancelFollow` 同一条）。
+     */
+    if (device.state?.following === selfId.value) {
+      await control(device.deviceId, 'unfollow');
+    }
 
     const wasPlaying = player.playing;
     player.pause();
