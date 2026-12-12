@@ -8,8 +8,6 @@ Built with Electron + Vue 3 + TypeScript + Vite + Pinia. This is a **standalone 
 
 ## Current Status
 
-Milestones **M0–M5 are implemented**; M6 (polish and release) is in progress.
-
 **Foundations**
 - Three-process Electron architecture: main process + preload + renderer
 - Local BFF (bound to `127.0.0.1` only): `/api` reverse proxy, SSE passthrough, media streaming with HTTP Range. The page itself is served from the `sakura://app` custom scheme in both dev and release

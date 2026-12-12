@@ -8,8 +8,6 @@ Sakura Music 的桌面客户端 —— Windows / macOS / Linux。
 
 ## 当前进度
 
-里程碑 **M0–M5 已完成**；M6（打磨与发布）进行中。
-
 **基础设施**
 - Electron 三进程架构：主进程 + preload + 渲染进程
 - 本地 BFF（只绑定 `127.0.0.1`）：`/api` 反向代理、SSE 透传、支持 HTTP Range 的媒体流；页面本身在 dev / release 下都由 `sakura://app` 自定义协议提供

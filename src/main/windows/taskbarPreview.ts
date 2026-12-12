@@ -517,13 +517,47 @@ function ensureIcons(sources: TaskbarPreviewImage['icons']): boolean {
 
 /* --------------------------------- 对外接口 --------------------------------- */
 
-/** 主窗口建好后调用一次：挂消息钩子、建 COM 对象、打开 iconic 缩略图。 */
+/** 主窗口建好后调用一次：等窗口显示之后再挂钩子、建 COM 对象。 */
 export function initTaskbarPreview(
   window: BrowserWindow,
   options: { enabled: boolean; onCommand: (command: TaskbarPreviewCommand) => void },
 ): void {
   logTaskbarPreview(`INIT v3 platform=${process.platform} enabled=${options.enabled}`);
   if (process.platform !== 'win32') return;
+
+  /*
+   * 原生初始化（require('koffi') 首次约 50ms，加 4 个系统 DLL 与 COM）原本卡在
+   * 「建窗 -> 首帧」之间，是双击到窗口出现那段路上还能省掉的同步开销。
+   * 推迟到窗口显示之后：
+   *   - ready-to-show 的监听器是同一轮同步执行的，本函数注册得比
+   *     windows/main.ts 里 show() 的那个晚，钩子装好时消息循环还没开始派发
+   *     TaskbarButtonCreated，按钮不会丢；
+   *   - 万一没触发 ready-to-show，超时兜底照常绑上。
+   */
+  let started = false;
+  let fallback: ReturnType<typeof setTimeout> | undefined;
+
+  const start = (): void => {
+    if (started) return;
+    started = true;
+    if (fallback !== undefined) clearTimeout(fallback);
+    if (window.isDestroyed()) return;
+    bindTaskbar(window, options);
+  };
+
+  if (window.isVisible()) {
+    start();
+    return;
+  }
+  window.once('ready-to-show', start);
+  fallback = setTimeout(start, 5000);
+}
+
+/** 真正的绑定：加载原生 API、建 COM 对象、挂窗口消息钩子、套用开关。 */
+function bindTaskbar(
+  window: BrowserWindow,
+  options: { enabled: boolean; onCommand: (command: TaskbarPreviewCommand) => void },
+): void {
   const api = loadNative();
   if (!api) {
     logTaskbarPreview('INIT loadNative failed');

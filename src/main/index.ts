@@ -200,9 +200,10 @@ if (!hasLock) {
       return;
     }
 
-    // 只删上次异常退出留下的 .part/.tmp，不参与窗口创建：放到下一个 tick，
-    // 别让封面缓存目录的 readdirSync 挡住冷启动关键路径。
-    setImmediate(cleanupTempFiles);
+    // 只删上次异常退出留下的 .part/.tmp，不参与窗口创建。
+    // 但这一步要对 audio/cover 两个缓存目录做同步 readdirSync（实测 500 + 3300
+    // 个文件约 60ms），排在窗口出现前会直接拖慢「双击到首屏」，所以压到首帧之后。
+    setTimeout(cleanupTempFiles, 3000);
     // 用户可能手动删过下载文件：后台分批校验一次，不挡首屏。
     setImmediate(pruneMissingFiles);
     installMenu();
