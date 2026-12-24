@@ -75,6 +75,17 @@ Windows only. Hovering the taskbar icon shows a self-drawn 320×200 card (cover,
 - Verifying requires a real Windows session: DWM only sends `WM_DWMSENDICONICTHUMBNAIL` while the thumbnail is actually visible.
 - macOS / Linux keep the system title bar and have no thumbnail toolbar; this feature is skipped entirely.
 
+## OBS Overlay
+
+A local overlay server renders the current track as a transparent web page designed for **OBS browser sources** (works in any tool that can embed a URL). Toggle it in `Settings → Desktop → OBS Overlay`.
+
+- The server binds to `127.0.0.1` only (default port 17890, configurable 1025–65535). Point an OBS browser source at `http://127.0.0.1:17890/overlay` — transparent background, cover / title / artist / album / progress bar, updating live over SSE. `?preview=1` shows sample content when nothing is playing.
+- A visual customization page lives at `http://127.0.0.1:17890/` (open it from the settings entry): real-time preview, six built-in presets (frosted card / bottom subtitle bar / minimal text / vinyl / poster / neon stage), plus per-field controls for layout, position, offsets, colors, blur, radius, scale, fonts, enter/exit animations, spinning cover, hide-on-pause and more.
+- Two editing modes: **simple** (form controls + optional extra CSS) and **advanced** (form disabled entirely, pure hand-written CSS starting from a full runnable template, with built-in effect presets). Both support user-saved presets. Saving broadcasts to every connected overlay page first — OBS restyles immediately — then persists to disk.
+- The accent color follows the player theme by default; the page receives a live `--theme` variable so advanced CSS can key off it.
+- Routes: `/overlay` (OBS page), `/` (customize page), `/events` (SSE: state / config), `/api/config` (GET / POST), `/api/meta` (defaults + presets), `/state` (playback snapshot JSON), `/cover` (current track cover through the existing cover cache).
+- Security: loopback-only binding; `Host` header validation blocks DNS rebinding; config POST requires `application/json` with a same-host `Origin` (a plain cross-site form POST can't reach it); both pages ship a strict CSP; state and config are re-sanitized through a whitelist before use. `/cover` only serves the current track's cover — it is not a generic proxy.
+
 ## Local Data & Storage
 
 Main-process metadata lives in a single SQLite database, `sakura.db`, under Electron's `userData` directory. It uses Electron's built-in `node:sqlite` (WAL mode) — no native modules, rebuilds or `asarUnpack` needed — and on POSIX the file is created with `0600` permissions. Content itself is kept as files; renderer UI preferences still use `localStorage`.
@@ -137,6 +148,7 @@ python scripts/make-icon.py     # requires Pillow and NumPy
 - Session cookies are encrypted with `safeStorage` and stored in the main-process SQLite database; `Set-Cookie` headers are never forwarded to the renderer
 - CSP lives in `index.html` as a meta tag (the same file in dev and release): scripts restricted to same-origin, audio restricted to same-origin + blob
 - Self-signed certs are enabled explicitly per server; TLS verification is never disabled globally
+- The OBS overlay server also binds to loopback only: `Host` validation (DNS rebinding), JSON-only POST with same-host `Origin`, strict CSP on its pages, and whitelist sanitization of all state / config input
 - Third-party platform credentials are stored encrypted on the gateway only; the client never sees or persists the raw cookie
 
 ## Smoke Tests
@@ -174,6 +186,7 @@ node scripts/cdp-flow.mjs
 src/
   main/        Main process: BFF, config, session, IPC, offline download + desktop lyric / now-playing windows
     lan/       DLNA IPC handler (SOAP calls, renderer discovery via SSDP)
+    overlay/   OBS overlay server: SSE playback snapshot, customize page, appearance config
     db/        Local SQLite: kv (config / credentials), offline index, response + media cache metadata
     windows/   Window creation, rounded corners, Windows taskbar thumbnail preview
   preload/     Minimal desktop capabilities exposed via contextBridge

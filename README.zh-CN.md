@@ -75,6 +75,17 @@ Sakura Music 的桌面客户端 —— Windows / macOS / Linux。
 - 验证需要真实的 Windows 会话：只有缩略图真正可见时 DWM 才会发送 `WM_DWMSENDICONICTHUMBNAIL`。
 - macOS / Linux 保留系统标题栏，没有缩略图工具栏；该功能完全跳过。
 
+## OBS 叠加层
+
+本地叠加层服务把当前播放内容渲染成一个透明网页，专为 **OBS 浏览器源**设计（任何能嵌网页的工具都能用）。在 `设置 → 桌面 → OBS 叠加层` 中开启。
+
+- 服务只监听 `127.0.0.1`（默认端口 17890，可配置为 1025–65535）。把 OBS 浏览器源指向 `http://127.0.0.1:17890/overlay` 即可 —— 透明背景，显示封面 / 歌名 / 歌手 / 专辑 / 进度条，经 SSE 实时更新。`?preview=1` 在无播放时显示示例内容。
+- 可视化自定义页在 `http://127.0.0.1:17890/`（设置页可一键打开）：实时预览，内置六套预设（毛玻璃卡片 / 底部字幕条 / 极简文字 / 黑胶唱片 / 竖版海报 / 霓虹舞台），以及排列方向、对齐位置、偏移、配色、模糊、圆角、缩放、字体、出入场动画、封面旋转、暂停隐藏等逐项控件。
+- 两种编辑模式：**简单**（表单控件 + 可选追加 CSS）与**高级**（表单整体停用，纯手写 CSS，默认填入一份完整可运行的模板作为起点，另有内置效果预设）。两种模式都支持保存自己的预设。保存时先广播给所有已连接的叠加页面 —— OBS 立即换样式 —— 再落盘。
+- 强调色默认跟随播放器主题；页面会收到实时写入的 `--theme` 变量，高级 CSS 可以直接引用。
+- 路由：`/overlay`（OBS 页）、`/`（自定义页）、`/events`（SSE：state / config）、`/api/config`（GET / POST）、`/api/meta`（默认值 + 预设）、`/state`（播放快照 JSON）、`/cover`（当前曲目封面，复用已有封面缓存）。
+- 安全：仅绑定回环地址；校验 `Host` 头防 DNS rebinding；配置 POST 仅接受 `application/json` 且 `Origin` 必须为本机（跨站表单 POST 打不进来）；两个页面都带严格 CSP；state 与配置在使用前都经白名单清洗。`/cover` 只服务当前曲目封面 —— 不是通用代理。
+
 ## 本地数据存储
 
 主进程的结构化数据集中在一个 SQLite 数据库 `sakura.db` 里，位于 Electron 的 `userData` 目录。使用 Electron 内置的 `node:sqlite`（WAL 模式），不需要 native 模块、rebuild 或 `asarUnpack`；POSIX 下库文件权限为 `0600`。内容本身仍以文件保存；渲染进程的界面偏好使用 `localStorage`。
@@ -137,6 +148,7 @@ python scripts/make-icon.py     # 需要 Pillow 与 NumPy
 - 会话 Cookie 由 `safeStorage` 加密后存入主进程的 SQLite 数据库；`Set-Cookie` 响应头永远不会转发给渲染进程
 - CSP 以 meta 标签写在 `index.html` 里（dev / release 同一份文件）：脚本限制为同源，音频限制为同源 + blob
 - 自签名证书按服务器显式启用；从不全局关闭 TLS 校验
+- OBS 叠加层服务同样只绑定回环地址：`Host` 校验（防 DNS rebinding）、POST 仅接受 JSON 且 `Origin` 必须为本机、页面带严格 CSP、所有 state / 配置输入经白名单清洗
 - 第三方平台凭据只加密保存在服务端，桌面端不落盘；渲染进程拿不到原始 cookie
 
 ## 冒烟测试
@@ -174,6 +186,7 @@ node scripts/cdp-flow.mjs
 src/
   main/        主进程：BFF、配置、会话、IPC、离线下载与桌面歌词 / 播放窗口
     lan/       DLNA IPC 处理器（SOAP 调用、SSDP 发现渲染设备）
+    overlay/   OBS 叠加层服务：SSE 播放快照、自定义页、外观配置
     db/        本地 SQLite：kv（配置 / 凭据）、离线索引、响应与媒体缓存元数据
     windows/   窗口创建、圆角、Windows 任务栏缩略图预览
   preload/     通过 contextBridge 暴露的最小桌面能力
