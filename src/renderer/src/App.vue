@@ -3,6 +3,7 @@ import { onBeforeUnmount, onMounted } from 'vue';
 import { useRouter } from 'vue-router';
 import ToastHost from '@/components/common/ToastHost.vue';
 import { useDesktopLyricSync } from '@/composables/useDesktopLyricSync';
+import { useOverlaySync } from '@/composables/useOverlaySync';
 import { useTaskbarPreview } from '@/composables/useTaskbarPreview';
 import { useTrayMenuSync } from '@/composables/useTrayMenuSync';
 import { useAuthStore } from '@/stores/auth';
@@ -16,6 +17,8 @@ const player = usePlayerStore();
 useDesktopLyricSync();
 // Windows 任务栏缩略图预览：卡片素材与缩略图按钮命令，非 Windows 内部直接返回。
 useTaskbarPreview();
+// OBS 叠加层：推当前播放快照（主进程按开关决定是否对外提供页面）。
+useOverlaySync();
 // 自绘托盘菜单：推播放快照、执行菜单发来的动作。
 useTrayMenuSync();
 

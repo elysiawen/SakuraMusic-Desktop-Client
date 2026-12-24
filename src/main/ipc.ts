@@ -36,6 +36,7 @@ import {
   pushNowPlayingState,
 } from './nowPlayingWindow';
 import { logTaskbarPreview, setTaskbarPreviewImage } from './windows/taskbarPreview';
+import { getOverlayStatus, pushOverlayState } from './overlay/server';
 import { applyTrayWindowSize, getTrayMenuState, hideTrayMenu, pushTrayMenuState } from './trayMenu';
 import { probeServer } from './bff/gateway';
 import { clearWallpaperFiles, importWallpaper } from './wallpaper';
@@ -136,6 +137,8 @@ export function registerIpc(context: IpcContext): void {
       lyricShowTrans,
       lyricTwoLine,
       taskbarPreview,
+      obsOverlay,
+      obsOverlayPort,
       wallpaperFile,
       wallpaperBlur,
       wallpaperOpacity,
@@ -165,6 +168,8 @@ export function registerIpc(context: IpcContext): void {
       lyricShowTrans,
       lyricTwoLine,
       taskbarPreview,
+      obsOverlay,
+      obsOverlayPort,
       wallpaperFile,
       wallpaperBlur,
       wallpaperOpacity,
@@ -259,6 +264,14 @@ export function registerIpc(context: IpcContext): void {
   });
 
   // ---- 自绘托盘菜单 ----
+
+  // ---- OBS 叠加层 ----
+
+  ipcMain.on('overlay:push-state', (_event, state: unknown): void => {
+    pushOverlayState(state);
+  });
+
+  ipcMain.handle('overlay:status', () => getOverlayStatus());
 
   ipcMain.on('tray:push-state', (_event, state: TrayMenuState): void => {
     if (!state || typeof state !== 'object') return;

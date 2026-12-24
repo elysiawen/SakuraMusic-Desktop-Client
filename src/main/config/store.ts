@@ -3,6 +3,7 @@ import { hostname } from 'node:os';
 import { join } from 'node:path';
 import { app } from 'electron';
 import type { DesktopConfig, WindowBounds } from '@shared/ipc';
+import { defaultOverlayConfig, sanitizeOverlayConfig } from '@shared/overlay';
 import { getKv, setKv } from '../db/kv';
 import { normalizeBaseUrl } from './url';
 
@@ -64,6 +65,10 @@ function defaultConfig(): DesktopConfig {
     mainWindowMaximized: false,
     nowPlayingBounds: null,
     taskbarPreview: true,
+    // OBS 叠加层默认关闭：只给需要直播叠加的用户按需开启。
+    obsOverlay: false,
+    obsOverlayPort: 17890,
+    obsOverlayConfig: defaultOverlayConfig(),
     // 默认没有背景图：新装用户看到的就是干净的白底/深色底。
     wallpaperFile: null,
     // 给一点模糊和遮罩：用户随手选一张照片也不至于让文字糊成一片。
@@ -190,6 +195,15 @@ function sanitize(input: Partial<DesktopConfig> | null | undefined): DesktopConf
     nowPlayingBounds: bounds(raw.nowPlayingBounds),
     // 缺省为开：配置记录里没这个字段时也要默认启用。
     taskbarPreview: raw.taskbarPreview !== false,
+    obsOverlay: raw.obsOverlay === true,
+    // 端口收敛到 1025–65535：1024 及以下是系统/特权端口，随机值回落到默认端口。
+    obsOverlayPort: (() => {
+      const port = Number(raw.obsOverlayPort);
+      return Number.isInteger(port) && port >= 1025 && port <= 65535
+        ? port
+        : fallback.obsOverlayPort;
+    })(),
+    obsOverlayConfig: sanitizeOverlayConfig(raw.obsOverlayConfig),
     /*
      * 背景图文件名：只收单层文件名。
      *

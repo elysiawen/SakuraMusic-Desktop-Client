@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { computed, ref, watch } from 'vue';
 import ColorPickerDialog from '@/components/common/ColorPickerDialog.vue';
 import SettingOptions from '@/components/settings/SettingOptions.vue';
 import SettingRow from '@/components/settings/SettingRow.vue';
@@ -8,6 +8,7 @@ import SettingSlider from '@/components/settings/SettingSlider.vue';
 import SettingSwitch from '@/components/settings/SettingSwitch.vue';
 import { QUALITY_LABEL } from '@/api/types';
 import { useSettings } from '@/composables/useSettings';
+import { useToast } from '@/composables/useToast';
 import { useOfflineStore, type DownloadQuality } from '@/stores/offline';
 import { PLAY_QUALITIES } from '@/stores/player';
 import { PALETTES, useThemeStore } from '@/stores/theme';
@@ -20,6 +21,7 @@ import { useUiStore } from '@/stores/ui';
  * 与账号无关，所以全都只写本地配置。
  */
 const { config, saving, patch } = useSettings();
+const toast = useToast();
 const offline = useOfflineStore();
 const theme = useThemeStore();
 const ui = useUiStore();
@@ -40,6 +42,57 @@ function toggleDesktopLyric(next: boolean): void {
 
 function toggleTaskbarPreview(next: boolean): void {
   void patch({ taskbarPreview: next }, next ? '任务栏预览已开启' : '任务栏预览已关闭');
+}
+
+/* ---------------- OBS 叠加层 ---------------- */
+
+/** 端口草稿：和设备名一样，点「保存」时才写盘。 */
+const overlayPortDraft = ref('');
+
+watch(
+  () => config.value?.obsOverlayPort,
+  (port) => {
+    if (port !== undefined) overlayPortDraft.value = String(port);
+  },
+  { immediate: true },
+);
+
+const overlayPort = computed(() => config.value?.obsOverlayPort ?? 17890);
+const overlayUrl = computed(() => `http://127.0.0.1:${overlayPort.value}/overlay`);
+
+/** 在系统浏览器里打开可视化自定义页（由主进程的叠加层服务提供）。 */
+function openOverlayCustomize(): void {
+  void window.sakura.openExternal(`http://127.0.0.1:${overlayPort.value}/`);
+}
+
+async function toggleObsOverlay(next: boolean): Promise<void> {
+  await patch({ obsOverlay: next }, next ? 'OBS 叠加层已开启' : 'OBS 叠加层已关闭');
+  if (!next) return;
+  // 端口被占用等启动失败要明确告诉用户，否则 OBS 里会一直加载不出来。
+  const status = await window.sakura.overlay.status().catch(() => null);
+  if (status?.error) toast.error(`叠加层服务未启动：${status.error}`);
+}
+
+async function saveOverlayPort(): Promise<void> {
+  const port = Number(overlayPortDraft.value);
+  if (!Number.isInteger(port) || port < 1025 || port > 65535) {
+    toast.error('端口需为 1025–65535 之间的整数');
+    return;
+  }
+  await patch({ obsOverlayPort: port }, `OBS 叠加层端口：${port}`);
+  if (config.value?.obsOverlay) {
+    const status = await window.sakura.overlay.status().catch(() => null);
+    if (status?.error) toast.error(`叠加层服务未启动：${status.error}`);
+  }
+}
+
+async function copyOverlayUrl(): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(overlayUrl.value);
+    toast.success('叠加层地址已复制');
+  } catch {
+    toast.error('复制失败，请手动复制地址');
+  }
 }
 
 function toggleLyricLocked(next: boolean): void {
@@ -183,6 +236,56 @@ function openDownloadDir(): void {
         :disabled="saving"
         @change="toggleTaskbarPreview"
       />
+
+      <SettingSwitch
+        title="OBS 叠加层"
+        desc="在 OBS 添加「浏览器源」显示当前歌曲；只监听本机 127.0.0.1，不对外网开放"
+        :checked="config?.obsOverlay ?? false"
+        :disabled="saving"
+        @change="toggleObsOverlay"
+      />
+
+      <template v-if="config?.obsOverlay">
+        <SettingRow
+          stack
+          title="叠加层地址"
+          desc="OBS → 添加来源 → 浏览器源，粘贴下面地址即可；页面背景透明，宽高按需调整"
+        >
+          <div class="inline overlay-url-row">
+            <input
+              class="text-input overlay-url"
+              :value="overlayUrl"
+              readonly
+              @focus="($event.target as HTMLInputElement).select()"
+            />
+            <button type="button" class="mini primary" @click="copyOverlayUrl">复制</button>
+          </div>
+        </SettingRow>
+
+        <SettingRow
+          title="自定义外观"
+          desc="在浏览器里打开可视化编辑器，实时预览并调整布局、配色、字体与显示内容，支持多套预设组合"
+        >
+          <button type="button" class="mini primary" @click="openOverlayCustomize">
+            打开编辑器
+          </button>
+        </SettingRow>
+
+        <SettingRow title="监听端口" desc="1025–65535；修改后需同步更新 OBS 浏览器源里的地址">
+          <div class="inline">
+            <input
+              v-model="overlayPortDraft"
+              class="text-input overlay-port"
+              inputmode="numeric"
+              maxlength="5"
+              :disabled="saving"
+            />
+            <button type="button" class="mini" :disabled="saving" @click="saveOverlayPort">
+              保存
+            </button>
+          </div>
+        </SettingRow>
+      </template>
 
       <!-- 桌面歌词关掉时，下面这些细节设置没有意义，一并收起。 -->
       <template v-if="config?.desktopLyric">
@@ -336,5 +439,21 @@ function openDownloadDir(): void {
   flex: none;
   border-radius: 50%;
   background: conic-gradient(#ff6b6b, #ffd166, #8bd17c, #8be9fd, #9aa8ff, #d5b8ff, #ff6b6b);
+}
+
+.overlay-url-row {
+  width: 100%;
+}
+
+.overlay-url-row .text-input.overlay-url {
+  flex: 1;
+  width: auto;
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.inline .text-input.overlay-port {
+  width: 100px;
 }
 </style>

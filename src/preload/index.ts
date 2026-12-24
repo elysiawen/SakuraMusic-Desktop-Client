@@ -16,6 +16,8 @@ import type {
   MiPlayRenderer,
   MiPlayRuntimeStatus,
   NowPlayingCommand,
+  OverlayState,
+  OverlayStatus,
   TaskbarPreviewCommand,
   TaskbarPreviewImage,
   TrayCommand,
@@ -336,6 +338,13 @@ const api: DesktopApi = {
     ack: (line: string): void => {
       ipcRenderer.send('taskbar-preview:ack', line);
     },
+  },
+
+  overlay: {
+    pushState: (state: OverlayState): void => {
+      ipcRenderer.send('overlay:push-state', state);
+    },
+    status: (): Promise<OverlayStatus> => ipcRenderer.invoke('overlay:status'),
   },
 
   tray: {

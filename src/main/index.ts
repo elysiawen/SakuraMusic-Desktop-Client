@@ -15,6 +15,7 @@ import { registerIpc } from './ipc';
 import { disposeDlna, registerDlnaIpc, setDlnaEnabled } from './lan/dlna/ipc';
 import { disposeMiPlay, registerMiPlayIpc, setMiPlayEnabled } from './lan/miplay/ipc';
 import { closeNowPlayingWindow, initNowPlayingWindow } from './nowPlayingWindow';
+import { closeOverlayServer, syncOverlayServer } from './overlay/server';
 import { registerAppProtocol, registerAppScheme } from './protocol';
 import {
   destroyTrayMenu,
@@ -124,6 +125,8 @@ if (!hasLock) {
     setDlnaEnabled(config.dlnaEnabled);
     // MiPlay 开关走同一套闸门：关掉时所有通道返回空值，活跃会话停掉
     setMiPlayEnabled(config.miplayEnabled);
+    // OBS 叠加层：开关或端口变化时启停/重启本机 HTTP 服务。
+    syncOverlayServer(config.obsOverlay, config.obsOverlayPort);
     for (const win of BrowserWindow.getAllWindows()) {
       if (!win.isDestroyed()) win.webContents.send('lyric:prefs', config);
     }
@@ -212,6 +215,7 @@ if (!hasLock) {
     // 每套协议各自注册：没有上层总闸，全关就是彻底停用，任一开启就只启那一套。
     registerDlnaIpc(getConfig().dlnaEnabled);
     registerMiPlayIpc(getConfig().miplayEnabled);
+    syncOverlayServer(getConfig().obsOverlay, getConfig().obsOverlayPort);
 
     try {
       bff = await startBff({ dev: devServerUrl !== null });
@@ -266,6 +270,7 @@ if (!hasLock) {
   // 关掉 SSDP 的组播监听，别在退出时留着一个占着 1900 端口的 socket。
   app.on('will-quit', disposeDlna);
   app.on('will-quit', disposeMiPlay);
+  app.on('will-quit', closeOverlayServer);
 
   app.on('window-all-closed', () => {
     if (process.platform !== 'darwin') app.quit();

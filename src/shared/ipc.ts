@@ -5,6 +5,7 @@
  */
 
 import type { CacheKind, CacheStats } from './cache';
+import type { OverlayConfig } from './overlay';
 
 /** 窗口普通状态下的位置与尺寸（DIP）；null 表示还没记录过。 */
 export interface WindowBounds {
@@ -91,6 +92,12 @@ export interface DesktopConfig {
   nowPlayingBounds: WindowBounds | null;
   /** Windows 任务栏预览：自绘封面卡片 + 缩略图控制按钮。其它平台忽略。 */
   taskbarPreview: boolean;
+  /** OBS 叠加层：开启后在本机 127.0.0.1 提供叠加页面供 OBS 浏览器源使用。 */
+  obsOverlay: boolean;
+  /** OBS 叠加层监听端口（1025–65535）。 */
+  obsOverlayPort: number;
+  /** OBS 叠加层外观配置（由浏览器自定义页维护，设置页只保留开关与端口）。 */
+  obsOverlayConfig: OverlayConfig;
   /**
    * 自定义背景图文件名（不含目录，存在 userData/wallpapers 下）。
    *
@@ -208,6 +215,8 @@ export interface DesktopConfigPatch {
   lyricShowTrans?: boolean;
   lyricTwoLine?: boolean;
   taskbarPreview?: boolean;
+  obsOverlay?: boolean;
+  obsOverlayPort?: number;
   wallpaperFile?: string | null;
   wallpaperBlur?: number;
   wallpaperOpacity?: number;
@@ -614,6 +623,45 @@ export interface TrayApi {
   hide: () => void;
 }
 
+/**
+ * OBS 叠加层的播放快照。
+ *
+ * 叠加页面拿到后按 `position + (Date.now() - sentAt)` 本地外推进度，
+ * 所以只在切歌、播放状态变化、seek、漂移超阈值时推。
+ */
+export interface OverlayState {
+  hasTrack: boolean;
+  title: string;
+  artist: string;
+  album: string;
+  /** 原始封面地址（仅 http/https）；null 表示无封面。 */
+  cover: string | null;
+  playing: boolean;
+  /** 快照发出时的播放位置（秒）。 */
+  position: number;
+  /** 曲目总时长（秒）；0 表示未知。 */
+  duration: number;
+  /** 快照发出的时间戳（Date.now()）。 */
+  sentAt: number;
+  /** 主题主色，形如 #5b8cff。 */
+  themeColor: string;
+}
+
+export interface OverlayStatus {
+  running: boolean;
+  port: number;
+  /** 可直接填进 OBS 浏览器源的地址。 */
+  url: string;
+  error?: string;
+}
+
+export interface OverlayApi {
+  /** 主窗口 → 主进程：推一帧播放快照。 */
+  pushState: (state: OverlayState) => void;
+  /** 当前叠加层服务状态（是否在监听、端口、地址）。 */
+  status: () => Promise<OverlayStatus>;
+}
+
 /** 选背景图的结果：成功时带上新配置，失败时只有原因（配置原样返回）。 */
 export interface WallpaperChooseResult {
   config: DesktopConfig;
@@ -647,6 +695,8 @@ export interface DesktopApi {
   /** 弹出式播放窗口（独立播放窗口）的窗口间通道。 */
   nowPlaying: NowPlayingApi;
   taskbarPreview: TaskbarPreviewApi;
+  /** OBS 叠加层（本机 HTTP 页面 + SSE）。 */
+  overlay: OverlayApi;
   /** 自绘托盘菜单的窗口间通道。 */
   tray: TrayApi;
 }
