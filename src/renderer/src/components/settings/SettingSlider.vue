@@ -21,8 +21,10 @@ withDefaults(
     /** 右侧读数，调用方拼好单位（`22px` / `84%`）。 */
     display: string;
     disabled?: boolean;
+    /** 从属行：左侧带一道竖线，表示挂在上面那条开关下面。 */
+    sub?: boolean;
   }>(),
-  { desc: '', step: 1, disabled: false },
+  { desc: '', step: 1, disabled: false, sub: false },
 );
 
 const emit = defineEmits<{
@@ -38,7 +40,7 @@ function valueOf(event: Event): number {
 </script>
 
 <template>
-  <div class="row stack">
+  <div class="row stack" :class="{ sub }">
     <div class="row-copy">
       <strong>{{ title }}</strong>
       <small v-if="$slots.desc"><slot name="desc" /></small>

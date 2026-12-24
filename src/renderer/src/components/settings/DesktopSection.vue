@@ -228,68 +228,10 @@ function openDownloadDir(): void {
         @change="toggleDesktopLyric"
       />
 
-      <SettingSwitch
-        v-if="isWindows"
-        title="任务栏预览"
-        desc="鼠标悬到任务栏图标上时，显示封面卡片与上一首 / 播放 / 下一首按钮"
-        :checked="config?.taskbarPreview ?? true"
-        :disabled="saving"
-        @change="toggleTaskbarPreview"
-      />
-
-      <SettingSwitch
-        title="OBS 叠加层"
-        desc="在 OBS 添加「浏览器源」显示当前歌曲；只监听本机 127.0.0.1，不对外网开放"
-        :checked="config?.obsOverlay ?? false"
-        :disabled="saving"
-        @change="toggleObsOverlay"
-      />
-
-      <template v-if="config?.obsOverlay">
-        <SettingRow
-          stack
-          title="叠加层地址"
-          desc="OBS → 添加来源 → 浏览器源，粘贴下面地址即可；页面背景透明，宽高按需调整"
-        >
-          <div class="inline overlay-url-row">
-            <input
-              class="text-input overlay-url"
-              :value="overlayUrl"
-              readonly
-              @focus="($event.target as HTMLInputElement).select()"
-            />
-            <button type="button" class="mini primary" @click="copyOverlayUrl">复制</button>
-          </div>
-        </SettingRow>
-
-        <SettingRow
-          title="自定义外观"
-          desc="在浏览器里打开可视化编辑器，实时预览并调整布局、配色、字体与显示内容，支持多套预设组合"
-        >
-          <button type="button" class="mini primary" @click="openOverlayCustomize">
-            打开编辑器
-          </button>
-        </SettingRow>
-
-        <SettingRow title="监听端口" desc="1025–65535；修改后需同步更新 OBS 浏览器源里的地址">
-          <div class="inline">
-            <input
-              v-model="overlayPortDraft"
-              class="text-input overlay-port"
-              inputmode="numeric"
-              maxlength="5"
-              :disabled="saving"
-            />
-            <button type="button" class="mini" :disabled="saving" @click="saveOverlayPort">
-              保存
-            </button>
-          </div>
-        </SettingRow>
-      </template>
-
       <!-- 桌面歌词关掉时，下面这些细节设置没有意义，一并收起。 -->
       <template v-if="config?.desktopLyric">
         <SettingSwitch
+          sub
           title="锁定桌面歌词"
           desc="锁定后鼠标穿透、不再遮挡操作；可从托盘菜单或这里解锁"
           :checked="config?.lyricLocked ?? false"
@@ -298,6 +240,7 @@ function openDownloadDir(): void {
         />
 
         <SettingSwitch
+          sub
           title="双行显示"
           desc="同时显示当前句和下一句；关闭后只显示当前句"
           :checked="config?.lyricTwoLine ?? false"
@@ -306,6 +249,7 @@ function openDownloadDir(): void {
         />
 
         <SettingSlider
+          sub
           title="歌词字号"
           desc="16–50px；桌面歌词的悬停工具条里也能直接调整"
           :value="lyricFont"
@@ -319,6 +263,7 @@ function openDownloadDir(): void {
         />
 
         <SettingSlider
+          sub
           title="歌词透明度"
           desc="20%–100%，只影响歌词文字，不影响桌面上的其它内容"
           :value="Math.round(lyricOpacity * 100)"
@@ -332,6 +277,7 @@ function openDownloadDir(): void {
         />
 
         <SettingRow
+          sub
           stack
           title="歌词颜色"
           desc="预设与标题栏配色一致；跟随主题会随配色切换"
@@ -374,12 +320,74 @@ function openDownloadDir(): void {
         </SettingRow>
 
         <SettingSwitch
+          sub
           title="显示歌词翻译"
           desc="歌曲带翻译时在原词下方小字显示"
           :checked="config?.lyricShowTrans ?? true"
           :disabled="saving"
           @change="toggleLyricTrans"
         />
+      </template>
+
+      <SettingSwitch
+        v-if="isWindows"
+        title="任务栏预览"
+        desc="鼠标悬到任务栏图标上时，显示封面卡片与上一首 / 播放 / 下一首按钮"
+        :checked="config?.taskbarPreview ?? true"
+        :disabled="saving"
+        @change="toggleTaskbarPreview"
+      />
+
+      <SettingSwitch
+        title="OBS 叠加层"
+        desc="在 OBS 添加「浏览器源」显示当前歌曲；只监听本机 127.0.0.1，不对外网开放"
+        :checked="config?.obsOverlay ?? false"
+        :disabled="saving"
+        @change="toggleObsOverlay"
+      />
+
+      <template v-if="config?.obsOverlay">
+        <SettingRow
+          sub
+          stack
+          title="叠加层地址"
+          desc="OBS → 添加来源 → 浏览器源，粘贴下面地址即可；页面背景透明，宽高按需调整"
+        >
+          <div class="inline overlay-url-row">
+            <input
+              class="text-input overlay-url"
+              :value="overlayUrl"
+              readonly
+              @focus="($event.target as HTMLInputElement).select()"
+            />
+            <button type="button" class="mini primary" @click="copyOverlayUrl">复制</button>
+          </div>
+        </SettingRow>
+
+        <SettingRow
+          sub
+          title="自定义外观"
+          desc="在浏览器里打开可视化编辑器，实时预览并调整布局、配色、字体与显示内容，支持多套预设组合"
+        >
+          <button type="button" class="mini primary" @click="openOverlayCustomize">
+            打开编辑器
+          </button>
+        </SettingRow>
+
+        <SettingRow sub title="监听端口" desc="1025–65535；修改后需同步更新 OBS 浏览器源里的地址">
+          <div class="inline">
+            <input
+              v-model="overlayPortDraft"
+              class="text-input overlay-port"
+              inputmode="numeric"
+              maxlength="5"
+              :disabled="saving"
+            />
+            <button type="button" class="mini" :disabled="saving" @click="saveOverlayPort">
+              保存
+            </button>
+          </div>
+        </SettingRow>
       </template>
 
       <SettingOptions

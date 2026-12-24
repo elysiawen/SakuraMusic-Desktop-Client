@@ -14,8 +14,10 @@ withDefaults(
     checked: boolean;
     /** 禁用（保存中、或依赖项没开）。 */
     disabled?: boolean;
+    /** 从属行：左侧带一道竖线，表示挂在上面那条开关下面。 */
+    sub?: boolean;
   }>(),
-  { desc: '', disabled: false },
+  { desc: '', disabled: false, sub: false },
 );
 
 const emit = defineEmits<{ change: [value: boolean] }>();
@@ -26,7 +28,7 @@ function onChange(event: Event): void {
 </script>
 
 <template>
-  <div class="row">
+  <div class="row" :class="{ sub }">
     <div class="row-copy">
       <strong>{{ title }}</strong>
       <small v-if="$slots.desc"><slot name="desc" /></small>

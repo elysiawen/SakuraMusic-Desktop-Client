@@ -117,6 +117,18 @@
   gap: 18px;
   padding: 14px 18px;
   transition: background var(--dur) var(--ease);
+  /* 开关切换会插入/移除子行，禁止选中文字避免整块内容被拖选高亮。 */
+  user-select: none;
+}
+
+/* 行内可编辑控件和路径仍允许选中复制。 */
+.settings-view .row input,
+.settings-view .row textarea,
+.settings-view .row .path,
+.account-view .row input,
+.account-view .row textarea,
+.account-view .row .path {
+  user-select: text;
 }
 
 .settings-view .panel > .row + .row,

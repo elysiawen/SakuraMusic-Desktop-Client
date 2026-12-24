@@ -121,12 +121,24 @@ function supportedCapabilities(platform: Platform): Capability[] {
   background: transparent;
 }
 
+/* 能力项是从属行：和设置页的 sub 行一致，左侧缩进并带一道竖线。 */
 .caps {
+  position: relative;
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
   gap: 2px 20px;
-  padding: 0 18px 14px;
+  padding: 0 18px 14px 34px;
   transition: opacity var(--dur) var(--ease);
+}
+
+.caps::before {
+  position: absolute;
+  top: 0;
+  bottom: 14px;
+  left: 20px;
+  width: 1px;
+  background: var(--border-strong);
+  content: '';
 }
 
 .caps.muted {
