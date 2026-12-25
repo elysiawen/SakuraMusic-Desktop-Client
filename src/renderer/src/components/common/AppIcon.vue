@@ -165,6 +165,7 @@ const ICONS: Record<string, string[]> = {
   power: ['M12 3v9', 'M6.6 6.6a8 8 0 1 0 10.8 0'],
   server: ['M4 4h16v6H4z', 'M4 14h16v6H4z', 'M8 7h.01', 'M8 17h.01'],
   wifi: ['M5 12.5a10 10 0 0 1 14 0', 'M8.5 16a5 5 0 0 1 7 0', 'M12 19.5h.01'],
+  wifiOff: ['M5 12.5a10 10 0 0 1 14 0', 'M8.5 16a5 5 0 0 1 7 0', 'M12 19.5h.01', 'M3 3l18 18'],
   shield: ['M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z'],
   folder: ['M3 7h6l2 2h10v10H3z'],
   download: ['M12 3v12', 'M7 10l5 5 5-5', 'M5 21h14'],

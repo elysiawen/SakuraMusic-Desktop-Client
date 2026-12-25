@@ -5,6 +5,7 @@ import AppIcon from '@/components/common/AppIcon.vue';
 import ColorPickerDialog from '@/components/common/ColorPickerDialog.vue';
 import OutputHub from './OutputHub.vue';
 import { usePopoverDragGuard } from '@/composables/usePopoverDragGuard';
+import { useToast } from '@/composables/useToast';
 import { useAuthStore } from '@/stores/auth';
 import { useHomeStore } from '@/stores/home';
 import { PALETTES, useThemeStore, type ThemeMode } from '@/stores/theme';
@@ -18,6 +19,7 @@ const wallpaper = useWallpaperStore();
 const auth = useAuthStore();
 const home = useHomeStore();
 const ui = useUiStore();
+const toast = useToast();
 const route = useRoute();
 const router = useRouter();
 
@@ -95,7 +97,11 @@ function focusSearchInput(): void {
   searchInput.value?.select();
 }
 
-const nickname = computed(() => auth.user?.nickname || auth.user?.username || '未登录');
+const nickname = computed(() => {
+  if (auth.user) return auth.user.nickname || auth.user.username;
+  // 离线模式下显示「离线」：网关够不着时「未登录」会误导用户去点登录。
+  return auth.offline ? '离线' : '未登录';
+});
 const avatar = computed(() => cachedImage(auth.user?.avatar));
 const initial = computed(() => nickname.value.trim().slice(0, 1) || 'S');
 
@@ -133,6 +139,11 @@ async function submitSearch(): Promise<void> {
 }
 
 function openAccount(): void {
+  // 账户信息要走网关：离线时点了只提醒，不做导航。
+  if (auth.offline) {
+    toast.error('当前处于离线模式，请上线后再使用这些功能。');
+    return;
+  }
   void router.push({ name: 'account' });
 }
 
@@ -320,12 +331,12 @@ onBeforeUnmount(() => {
     <OutputHub :auto-suppressed="ui.lyricsOpen" />
 
     <div class="titlebar-actions no-drag">
-      <!-- 账户：头像 + 昵称，点进去是设置里的账户信息 -->
+      <!-- 账户：头像 + 昵称，点进去是设置里的账户信息；离线时置灰并提醒 -->
       <button
         class="account"
         type="button"
         :title="nickname"
-        :class="{ 'is-active': route.name === 'account' }"
+        :class="{ 'is-active': route.name === 'account', 'is-offline': auth.offline }"
         @click="openAccount"
       >
         <span class="account-avatar">
@@ -719,6 +730,16 @@ onBeforeUnmount(() => {
 
 .account:hover {
   background: var(--surface-hover);
+}
+
+/* 离线模式：账户入口变灰，点击只弹提示（见 openAccount）。 */
+.account.is-offline {
+  color: var(--text-faint);
+  cursor: not-allowed;
+}
+
+.account.is-offline:hover {
+  background: transparent;
 }
 
 /*

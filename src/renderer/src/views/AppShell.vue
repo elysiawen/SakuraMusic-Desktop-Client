@@ -8,7 +8,10 @@ import { nowPlayingModeDef } from '@/components/nowPlaying/nowPlayingModes';
 import { initNowPlayingHost } from '@/nowPlaying/host';
 import PlayerBar from '@/components/layout/PlayerBar.vue';
 import TitleBar from '@/components/layout/TitleBar.vue';
+import AppIcon from '@/components/common/AppIcon.vue';
+import { useToast } from '@/composables/useToast';
 import { useTransport } from '@/composables/useTransport';
+import { useAuthStore } from '@/stores/auth';
 import { useDevicesStore } from '@/stores/devices';
 import { useLibraryStore } from '@/stores/library';
 import { useOfflineStore } from '@/stores/offline';
@@ -29,8 +32,48 @@ const devices = useDevicesStore();
 const preferences = usePreferencesStore();
 const room = useRoomStore();
 const ui = useUiStore();
+const auth = useAuthStore();
+const toast = useToast();
 const route = useRoute();
 const router = useRouter();
+
+/** 离线模式状态条点击：手动重连一次；仍然失败就明确告诉用户。 */
+async function retryConnect(): Promise<void> {
+  // 重连进行中不重复触发，避免连点弹出「重连失败」的误导提示。
+  if (auth.probing) return;
+  const connected = await auth.retryConnect();
+  if (!connected) {
+    toast.error('重连失败，仍处于离线模式');
+    return;
+  }
+  // 网关通了但会话已失效（/me 返回 user: null）：去登录页重新登录。
+  if (!auth.isAuthenticated && route.name !== 'login') {
+    void router.replace({ name: 'login', query: { redirect: route.fullPath } });
+  }
+}
+
+/**
+ * 重连成功后的补拉。
+ *
+ * 离线冷启动时侧栏的本地库（歌单 / 收藏 / 历史）和云端偏好都拉取失败、被静默吞掉，
+ * 而壳子一直挂载不会重新触发 onMounted —— 不补这一次，重连后歌单会一直是空的。
+ * 设备 / 房间 SSE 在离线启动时因为 `!auth.isAuthenticated` 被 `devices.connect()` 直接跳过，
+ * 同样要在这里补连，否则一起听与多设备会一直处于未连接状态。
+ */
+function refreshAfterReconnect(): void {
+  void library.loadPlaylists().catch(() => undefined);
+  void library.loadFavorites().catch(() => undefined);
+  void library.loadHistory().catch(() => undefined);
+  void preferences.initialize();
+  void devices.connect();
+}
+
+watch(
+  () => auth.offline,
+  (offline, previous) => {
+    if (previous && !offline && auth.isAuthenticated) refreshAfterReconnect();
+  },
+);
 
 /**
  * 所有页面共用 .app-content 这一个滚动容器，RouterView 只是它的子节点。
@@ -206,6 +249,26 @@ onBeforeUnmount(() => {
 
       <div class="app-main">
         <TitleBar />
+        <!--
+          离线模式状态条：网关不可达时仍可用，只有本地下载内容能播。
+          点一下手动重连一次；不做自动重连，重连成功这条会自己消失。
+        -->
+        <Transition name="offline-bar">
+          <button
+            v-if="auth.offline"
+            class="offline-bar"
+            type="button"
+            :disabled="auth.probing"
+            :title="auth.probing ? '正在重连…' : '点击重试重连'"
+            @click="retryConnect"
+          >
+            <AppIcon name="wifiOff" :size="13" :class="{ spinning: auth.probing }" />
+            <span>离线模式</span>
+            <span class="offline-bar-hint">
+              {{ auth.probing ? '正在重连…' : '点击重试重连' }}
+            </span>
+          </button>
+        </Transition>
         <main ref="contentRef" class="app-content">
           <RouterView v-slot="{ Component }">
             <!--
@@ -282,6 +345,63 @@ onBeforeUnmount(() => {
   overflow-x: hidden;
   overflow-y: auto;
   padding: 24px 32px 44px;
+}
+
+/* 离线模式状态条：贴在顶栏下方的可点击按钮，不参与内容滚动。 */
+.offline-bar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  padding: 6px 16px;
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
+  background: color-mix(in srgb, var(--warning) 10%, transparent);
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 650;
+  transition: background var(--dur) var(--ease);
+}
+
+.offline-bar:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--warning) 18%, transparent);
+  color: var(--text);
+}
+
+/* 重连进行中：按钮不可再点，手型收回默认。 */
+.offline-bar:disabled {
+  cursor: default;
+}
+
+/* 重连提示用警示色与主体文字拉开层次；重连中图标转起来。 */
+.offline-bar-hint {
+  color: var(--warning);
+}
+
+.offline-bar .spinning {
+  animation: offline-spin 0.9s linear infinite;
+}
+
+@keyframes offline-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.offline-bar-enter-active,
+.offline-bar-leave-active {
+  transition:
+    height 0.2s var(--ease),
+    opacity 0.2s var(--ease);
+  overflow: hidden;
+}
+
+.offline-bar-enter-from,
+.offline-bar-leave-to {
+  height: 0;
+  padding-top: 0;
+  padding-bottom: 0;
+  opacity: 0;
 }
 
 @media (max-width: 1120px) {

@@ -8,6 +8,7 @@ import PlaylistMoreMenu from '@/components/library/PlaylistMoreMenu.vue';
 import type { Playlist } from '@/api/types';
 import { usePopoverDragGuard } from '@/composables/usePopoverDragGuard';
 import { useToast } from '@/composables/useToast';
+import { useAuthStore } from '@/stores/auth';
 import { useLibraryStore } from '@/stores/library';
 import { useOfflineStore } from '@/stores/offline';
 import { usePlayerStore } from '@/stores/player';
@@ -43,6 +44,12 @@ const room = useRoomStore();
 const library = useLibraryStore();
 const offline = useOfflineStore();
 const player = usePlayerStore();
+const auth = useAuthStore();
+
+/** 离线提示：发现 / 音乐库 / 一起听都要网关，断网时点了只提醒不放行。 */
+function notifyOffline(): void {
+  toast.error('当前处于离线模式，请上线后再使用这些功能。');
+}
 
 type LibraryTab = 'favorites' | 'history' | 'downloads';
 
@@ -95,6 +102,11 @@ const isMac = window.sakura.platform === 'darwin';
 const activeName = computed(() => String(route.name ?? ''));
 
 function go(item: NavItem): void {
+  // 发现 / 音乐库 / 一起听都依赖网关：离线时置灰并提醒，不做导航。
+  if (auth.offline) {
+    notifyOffline();
+    return;
+  }
   if (item.to) {
     void router.push(item.to);
     return;
@@ -230,7 +242,7 @@ function isActiveShortcut(tab: LibraryTab): boolean {
         :key="item.name"
         type="button"
         class="nav-item"
-        :class="{ active: activeName === item.name, upcoming: !item.to }"
+        :class="{ active: activeName === item.name, upcoming: !item.to, 'is-offline': auth.offline }"
         :aria-current="activeName === item.name ? 'page' : undefined"
         @click="go(item)"
       >
@@ -517,6 +529,20 @@ function isActiveShortcut(tab: LibraryTab): boolean {
 }
 
 .nav-item.upcoming {
+  color: var(--text-faint);
+}
+
+/*
+ * 离线模式：发现 / 音乐库 / 一起听整组变灰。
+ * 不用 disabled —— 按钮要留在点击流里弹提示，而不是变成死控件。
+ */
+.nav-item.is-offline {
+  color: var(--text-faint);
+  cursor: not-allowed;
+}
+
+.nav-item.is-offline:hover {
+  background: transparent;
   color: var(--text-faint);
 }
 

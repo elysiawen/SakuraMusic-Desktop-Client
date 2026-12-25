@@ -36,6 +36,8 @@ function onAuthExpired(): void {
   }
 }
 
+// 离线模式不做自动重连：重连入口在主壳顶部的「离线模式」状态条，由用户点击触发。
+
 onMounted(() => window.addEventListener('sakura:auth-expired', onAuthExpired));
 onBeforeUnmount(() => window.removeEventListener('sakura:auth-expired', onAuthExpired));
 </script>

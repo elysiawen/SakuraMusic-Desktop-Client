@@ -114,6 +114,12 @@ router.beforeEach(async (to) => {
   }
 
   if (!to.meta.public && !auth.isAuthenticated) {
+    // 启动时网关不可达：照常进入应用，本地下载库可以离线播放。
+    // 要联网的入口统一落回「本地和下载」，其余页面各自的错误态自己兜。
+    if (auth.offline) {
+      const offlineBlocked = new Set(['home', 'library', 'together', 'account']);
+      return offlineBlocked.has(String(to.name ?? '')) ? { name: 'downloads' } : true;
+    }
     return { name: 'login', query: to.fullPath === '/' ? {} : { redirect: to.fullPath } };
   }
 
