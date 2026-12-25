@@ -418,8 +418,14 @@ function isActiveShortcut(tab: LibraryTab): boolean {
   padding: 18px 18px 6px;
 }
 
+/*
+ * macOS 的红绿灯由系统画在左上角（trafficLightPosition: 18,16），
+ * 品牌行不再和红绿灯挤同一行，改为让出顶部高度、落在红绿灯下方。
+ */
 .brand.is-mac {
-  padding-left: 88px;
+  height: auto;
+  margin-bottom: 10px;
+  padding: 38px 18px 6px;
 }
 
 /*

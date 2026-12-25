@@ -99,6 +99,10 @@ export const usePlayerStore = defineStore('player', () => {
   let directFallback: string | null = null;
   let persistTimer: number | undefined;
   let mediaSessionReady = false;
+  /** MediaSession 封面缓存：封面原地址 → data URL 版本，避免重复下载与编码。 */
+  const artworkCache = new Map<string, SessionArtwork>();
+  /** 每次更新 metadata 递增；异步封面回来时用来丢弃过期的结果。 */
+  let artworkToken = 0;
   /**
    * 房间期间暂停个人现场落盘。
    *
@@ -557,22 +561,84 @@ export const usePlayerStore = defineStore('player', () => {
     }
   }
 
+  interface SessionArtwork {
+    src: string;
+    type: string;
+    sizes: string;
+  }
+
+  const MAX_ARTWORK_CACHE = 8;
+
+  function blobToDataUrl(blob: Blob): Promise<string> {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result ?? ''));
+      reader.onerror = () => reject(reader.error ?? new Error('read failed'));
+      reader.readAsDataURL(blob);
+    });
+  }
+
+  /**
+   * 把封面转成 data URL 再交给 MediaSession。
+   *
+   * 系统媒体面板（macOS 控制中心 / Now Playing）的封面由浏览器进程自己拉取，
+   * 走不到页面注册的 `sakura://` 自定义协议，直接用 `/media/cover` 相对地址会拿不到图；
+   * 在渲染层先取好、编码成 data URL 就能稳定显示。
+   */
+  async function loadSessionArtwork(url: string): Promise<SessionArtwork | null> {
+    const cached = artworkCache.get(url);
+    if (cached) return cached;
+    try {
+      const response = await fetch(cachedImage(url));
+      if (!response.ok) return null;
+      const blob = await response.blob();
+      if (!blob.type.startsWith('image/')) return null;
+      const bitmap = await createImageBitmap(blob).catch(() => null);
+      const sizes = bitmap ? `${bitmap.width}x${bitmap.height}` : '512x512';
+      bitmap?.close();
+      const artwork: SessionArtwork = {
+        src: await blobToDataUrl(blob),
+        type: blob.type,
+        sizes,
+      };
+      if (artworkCache.size >= MAX_ARTWORK_CACHE) {
+        const oldest = artworkCache.keys().next().value;
+        if (oldest !== undefined) artworkCache.delete(oldest);
+      }
+      artworkCache.set(url, artwork);
+      return artwork;
+    } catch {
+      return null;
+    }
+  }
+
   function updateMediaSession(track: UnifiedTrack | null): void {
     if (!('mediaSession' in navigator)) return;
     setupMediaSession();
+    const token = ++artworkToken;
     if (!track) {
       navigator.mediaSession.metadata = null;
       return;
     }
-    navigator.mediaSession.metadata = new MediaMetadata({
+    const info = {
       title: track.title,
       artist: track.artists.map((item) => item.name).join(' / '),
       album: track.album.name,
-      artwork: track.album.cover
-        ? [{ src: cachedImage(track.album.cover), sizes: '300x300' }]
-        : [],
-    });
+    };
+    navigator.mediaSession.metadata = new MediaMetadata(info);
     updatePositionState();
+
+    const cover = track.album.cover;
+    if (!cover) return;
+    void loadSessionArtwork(cover).then((artwork) => {
+      // 加载期间已经切歌或停止：丢弃过期结果，避免旧封面盖到新歌上。
+      if (!artwork || token !== artworkToken) return;
+      navigator.mediaSession.metadata = new MediaMetadata({
+        ...info,
+        artwork: [{ src: artwork.src, sizes: artwork.sizes, type: artwork.type }],
+      });
+      updatePositionState();
+    });
   }
 
   function ensureAudio(): HTMLAudioElement {
