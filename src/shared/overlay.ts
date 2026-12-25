@@ -27,8 +27,24 @@ export type OverlayTextLayout = 'stack' | 'inline';
 /** 文字分隔符。 */
 export type OverlayTextSeparator = 'dot' | 'dash' | 'slash' | 'bar' | 'space' | 'none';
 
-/** 切歌 / 显隐时的出入场动画效果；`none` 表示不做动画。 */
-export type OverlayAnimation = 'none' | 'rise' | 'fade' | 'slide' | 'zoom' | 'blur' | 'flip';
+/** 切歌 / 显隐时的出入场动画类型（大类）；`none` 表示不做动画。 */
+export type OverlayAnimation =
+  | 'none'
+  | 'float'
+  | 'fade'
+  | 'slide'
+  | 'zoom'
+  | 'bounce'
+  | 'swing'
+  | 'rotate'
+  | 'blur'
+  | 'flip';
+
+/**
+ * 动作方向：入场从该侧进入，离场回到该侧。
+ * 只有浮入 / 滑动 / 弹跳 / 翻转支持方向，其余动画会忽略这个字段。
+ */
+export type OverlayAnimationDirection = 'left' | 'right' | 'top' | 'bottom';
 
 /**
  * 编辑模式，两种模式互不混用：
@@ -76,6 +92,8 @@ export interface OverlayConfig {
   textGap: number;
   /** 出入场动画效果（切歌时先按旧内容退场，再换新内容入场）。 */
   animation: OverlayAnimation;
+  /** 动作方向：从哪一侧进出；仅浮入 / 滑动 / 弹跳 / 翻转生效。 */
+  animationDirection: OverlayAnimationDirection;
   /** 整体缩放（0.6~2），按比例作用于字号、封面与间距。 */
   scale: number;
   font: OverlayFont;
@@ -327,7 +345,8 @@ export function defaultOverlayConfig(): OverlayConfig {
     textLayout: 'stack',
     textSeparator: 'dot',
     textGap: 10,
-    animation: 'rise',
+    animation: 'float',
+    animationDirection: 'bottom',
     scale: 1,
     font: 'system',
     titleSize: 19,
@@ -377,6 +396,8 @@ export const OVERLAY_PRESETS: OverlayPreset[] = [
       artistSize: 12,
       textLayout: 'inline',
       textSeparator: 'dash',
+      animation: 'slide',
+      animationDirection: 'bottom',
     }),
   },
   {
@@ -447,6 +468,7 @@ export const OVERLAY_PRESETS: OverlayPreset[] = [
       artistSize: 13,
       font: 'rounded',
       scale: 1.05,
+      animation: 'swing',
     }),
   },
 ];
@@ -519,10 +541,33 @@ function sanitizeConfig(raw: unknown, allowPresets: boolean): OverlayConfig {
     ? (input.textShadow as OverlayTextShadow)
     : fallback.textShadow;
 
-  const animations: OverlayAnimation[] = ['none', 'rise', 'fade', 'slide', 'zoom', 'blur', 'flip'];
-  const animation = animations.includes(input.animation as OverlayAnimation)
-    ? (input.animation as OverlayAnimation)
+  const animations: OverlayAnimation[] = [
+    'none',
+    'float',
+    'fade',
+    'slide',
+    'zoom',
+    'bounce',
+    'swing',
+    'rotate',
+    'blur',
+    'flip',
+  ];
+  const rawAnimation = String(input.animation ?? '');
+  const animation: OverlayAnimation = animations.includes(rawAnimation as OverlayAnimation)
+    ? (rawAnimation as OverlayAnimation)
     : fallback.animation;
+
+  const directions: OverlayAnimationDirection[] = ['left', 'right', 'top', 'bottom'];
+  // 没有方向字段的配置：横滑保持原来「从右侧进入」的手感，其余用默认方向。
+  const fallbackDirection: OverlayAnimationDirection =
+    animation === 'slide' ? 'right' : fallback.animationDirection;
+  const rawDirection = input.animationDirection;
+  const animationDirection: OverlayAnimationDirection = directions.includes(
+    rawDirection as OverlayAnimationDirection,
+  )
+    ? (rawDirection as OverlayAnimationDirection)
+    : fallbackDirection;
 
   const textLayout: OverlayTextLayout = input.textLayout === 'inline' ? 'inline' : 'stack';
   const separators: OverlayTextSeparator[] = ['dot', 'dash', 'slash', 'bar', 'space', 'none'];
@@ -550,6 +595,7 @@ function sanitizeConfig(raw: unknown, allowPresets: boolean): OverlayConfig {
     textSeparator,
     textGap: Math.round(clampNumber(input.textGap, 0, 40, fallback.textGap)),
     animation,
+    animationDirection,
     scale: round2(clampNumber(input.scale, 0.6, 2, fallback.scale)),
     font,
     titleSize: Math.round(clampNumber(input.titleSize, 14, 48, fallback.titleSize)),

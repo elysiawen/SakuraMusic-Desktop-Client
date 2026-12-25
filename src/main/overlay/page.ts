@@ -59,6 +59,16 @@ export const OVERLAY_PAGE = `<!doctype html>
   body[data-position="top-right"] { align-items: flex-start; justify-content: flex-end; }
   body[data-position="center"] { align-items: center; justify-content: center; }
 
+  /*
+   * 动作方向：入场从该侧进入、离场回到该侧。
+   * 只有浮入 / 滑动 / 弹跳 / 翻转会用到这几个变量，其余动画的轨迹是固定的。
+   */
+  body { --dir-x: 0px; --dir-y: 44px; }
+  body[data-anim-dir="left"] { --dir-x: -48px; --dir-y: 0px; }
+  body[data-anim-dir="right"] { --dir-x: 48px; --dir-y: 0px; }
+  body[data-anim-dir="top"] { --dir-x: 0px; --dir-y: -44px; }
+  body[data-anim-dir="bottom"] { --dir-x: 0px; --dir-y: 44px; }
+
   .card {
     position: relative;
     left: var(--offset-x, 0px);
@@ -75,17 +85,35 @@ export const OVERLAY_PAGE = `<!doctype html>
     -webkit-backdrop-filter: blur(var(--blur));
     box-shadow: 0 10px 30px rgba(0, 0, 0, 0.32);
     color: var(--text);
-    animation: overlay-rise 0.32s cubic-bezier(0.22, 0.8, 0.3, 1);
   }
   .card[hidden] { display: none; }
   body.no-cover .card { padding: calc(12px * var(--scale)) calc(18px * var(--scale)); }
   body.no-border .card { border-color: transparent; }
   body.no-shadow .card { box-shadow: none; }
   body[data-anim="none"] .card { animation: none; }
+  /* 浮入：按方向轻轻浮入后停稳，不做持续漂浮。 */
+  body[data-anim="float"] .card {
+    animation: overlay-float-in 0.42s cubic-bezier(0.22, 0.9, 0.3, 1);
+  }
   body[data-anim="fade"] .card { animation: overlay-fade-in 0.3s ease; }
-  body[data-anim="slide"] .card { animation: overlay-slide-in 0.32s cubic-bezier(0.22, 0.8, 0.3, 1); }
+  body[data-anim="slide"] .card { animation: overlay-slide-in 0.34s cubic-bezier(0.22, 0.8, 0.3, 1); }
   body[data-anim="zoom"] .card { animation: overlay-zoom-in 0.32s cubic-bezier(0.22, 0.8, 0.3, 1); }
+  body[data-anim="bounce"] .card { animation: overlay-bounce-in 0.56s cubic-bezier(0.3, 0.9, 0.4, 1); }
+  body[data-anim="swing"] .card {
+    transform-origin: 50% 100%;
+    animation: overlay-swing-in 0.46s cubic-bezier(0.22, 0.8, 0.3, 1);
+  }
+  body[data-anim="rotate"] .card { animation: overlay-rotate-in 0.44s cubic-bezier(0.22, 0.8, 0.3, 1); }
   body[data-anim="blur"] .card { animation: overlay-blur-in 0.32s ease; }
+  /* 翻转按方向分轴：左右绕竖轴（rotateY），上下绕横轴（rotateX）。 */
+  body[data-anim="flip"] {
+    --flip-from: rotateX(-70deg);
+    --flip-to: rotateX(70deg);
+  }
+  body[data-anim="flip"][data-anim-dir="left"] { --flip-from: rotateY(-70deg); --flip-to: rotateY(70deg); }
+  body[data-anim="flip"][data-anim-dir="right"] { --flip-from: rotateY(70deg); --flip-to: rotateY(-70deg); }
+  body[data-anim="flip"][data-anim-dir="top"] { --flip-from: rotateX(70deg); --flip-to: rotateX(-70deg); }
+  body[data-anim="flip"][data-anim-dir="bottom"] { --flip-from: rotateX(-70deg); --flip-to: rotateX(70deg); }
   body[data-anim="flip"] .card { animation: overlay-flip-in 0.36s cubic-bezier(0.22, 0.8, 0.3, 1); }
   body.full-width .card { width: 100%; max-width: none; margin: 0; }
   body[data-layout="column"] .card {
@@ -262,12 +290,24 @@ export const OVERLAY_PAGE = `<!doctype html>
     animation: overlay-fall 0.24s cubic-bezier(0.4, 0, 0.7, 0.2) forwards;
     pointer-events: none;
   }
+  body[data-anim="float"] .card.leaving {
+    animation: overlay-float-out 0.24s cubic-bezier(0.4, 0, 0.7, 0.2) forwards;
+  }
   body[data-anim="fade"] .card.leaving { animation: overlay-fade-out 0.22s ease forwards; }
   body[data-anim="slide"] .card.leaving {
     animation: overlay-slide-out 0.24s cubic-bezier(0.4, 0, 0.7, 0.2) forwards;
   }
   body[data-anim="zoom"] .card.leaving {
     animation: overlay-zoom-out 0.22s cubic-bezier(0.4, 0, 0.7, 0.2) forwards;
+  }
+  body[data-anim="bounce"] .card.leaving {
+    animation: overlay-bounce-out 0.24s cubic-bezier(0.4, 0, 0.7, 0.2) forwards;
+  }
+  body[data-anim="swing"] .card.leaving {
+    animation: overlay-swing-out 0.24s cubic-bezier(0.4, 0, 0.7, 0.2) forwards;
+  }
+  body[data-anim="rotate"] .card.leaving {
+    animation: overlay-rotate-out 0.24s cubic-bezier(0.4, 0, 0.7, 0.2) forwards;
   }
   body[data-anim="blur"] .card.leaving { animation: overlay-blur-out 0.24s ease forwards; }
   body[data-anim="flip"] .card.leaving {
@@ -276,10 +316,6 @@ export const OVERLAY_PAGE = `<!doctype html>
   @keyframes overlay-fall {
     from { opacity: 1; transform: translateY(0); }
     to { opacity: 0; transform: translateY(8px); visibility: hidden; }
-  }
-  @keyframes overlay-rise {
-    from { opacity: 0; transform: translateY(8px); }
-    to { opacity: 1; transform: translateY(0); }
   }
   @keyframes overlay-fade-in {
     from { opacity: 0; }
@@ -290,12 +326,12 @@ export const OVERLAY_PAGE = `<!doctype html>
     to { opacity: 0; visibility: hidden; }
   }
   @keyframes overlay-slide-in {
-    from { opacity: 0; transform: translateX(32px); }
-    to { opacity: 1; transform: translateX(0); }
+    from { opacity: 0; transform: translate(var(--dir-x), var(--dir-y)); }
+    to { opacity: 1; transform: translate(0, 0); }
   }
   @keyframes overlay-slide-out {
-    from { opacity: 1; transform: translateX(0); }
-    to { opacity: 0; transform: translateX(-32px); visibility: hidden; }
+    from { opacity: 1; transform: translate(0, 0); }
+    to { opacity: 0; transform: translate(var(--dir-x), var(--dir-y)); visibility: hidden; }
   }
   @keyframes overlay-zoom-in {
     from { opacity: 0; transform: scale(0.88); }
@@ -314,19 +350,58 @@ export const OVERLAY_PAGE = `<!doctype html>
     to { opacity: 0; filter: blur(10px); visibility: hidden; }
   }
   @keyframes overlay-flip-in {
-    from { opacity: 0; transform: perspective(600px) rotateX(-70deg); }
+    from { opacity: 0; transform: perspective(600px) var(--flip-from); }
     to { opacity: 1; transform: perspective(600px) rotateX(0deg); }
   }
   @keyframes overlay-flip-out {
     from { opacity: 1; transform: perspective(600px) rotateX(0deg); }
-    to { opacity: 0; transform: perspective(600px) rotateX(70deg); visibility: hidden; }
+    to { opacity: 0; transform: perspective(600px) var(--flip-to); visibility: hidden; }
+  }
+  @keyframes overlay-float-in {
+    0% { opacity: 0; transform: translate(calc(var(--dir-x) * 0.5), calc(var(--dir-y) * 0.5)) scale(0.95); }
+    60% { opacity: 1; }
+    100% { opacity: 1; transform: translate(0, 0) scale(1); }
+  }
+  @keyframes overlay-float-out {
+    from { opacity: 1; transform: translate(0, 0); }
+    to { opacity: 0; transform: translate(calc(var(--dir-x) * 0.5), calc(var(--dir-y) * 0.5)) scale(0.98); visibility: hidden; }
+  }
+  @keyframes overlay-bounce-in {
+    0% { opacity: 0; transform: translate(calc(var(--dir-x) * 0.8), calc(var(--dir-y) * 0.8)) scale(0.94); }
+    45% { opacity: 1; transform: translate(calc(var(--dir-x) * -0.14), calc(var(--dir-y) * -0.14)) scale(1.01); }
+    68% { transform: translate(calc(var(--dir-x) * 0.09), calc(var(--dir-y) * 0.09)) scale(0.995); }
+    84% { transform: translate(calc(var(--dir-x) * -0.045), calc(var(--dir-y) * -0.045)); }
+    100% { opacity: 1; transform: translate(0, 0) scale(1); }
+  }
+  @keyframes overlay-bounce-out {
+    from { opacity: 1; transform: translate(0, 0) scale(1); }
+    35% { transform: translate(calc(var(--dir-x) * 0.14), calc(var(--dir-y) * 0.14)) scale(1.01); }
+    to { opacity: 0; transform: translate(calc(var(--dir-x) * 0.62), calc(var(--dir-y) * 0.62)) scale(0.94); visibility: hidden; }
+  }
+  @keyframes overlay-swing-in {
+    0% { opacity: 0; transform: translateY(10px) rotate(-9deg); }
+    55% { opacity: 1; transform: translateY(0) rotate(4deg); }
+    80% { transform: translateY(0) rotate(-1.5deg); }
+    100% { opacity: 1; transform: translateY(0) rotate(0deg); }
+  }
+  @keyframes overlay-swing-out {
+    from { opacity: 1; transform: rotate(0deg); }
+    to { opacity: 0; transform: translateY(8px) rotate(8deg); visibility: hidden; }
+  }
+  @keyframes overlay-rotate-in {
+    from { opacity: 0; transform: rotate(-140deg) scale(0.6); }
+    to { opacity: 1; transform: rotate(0deg) scale(1); }
+  }
+  @keyframes overlay-rotate-out {
+    from { opacity: 1; transform: rotate(0deg) scale(1); }
+    to { opacity: 0; transform: rotate(120deg) scale(0.6); visibility: hidden; }
   }
   @keyframes overlay-spin {
     to { transform: rotate(360deg); }
   }
 </style>
 </head>
-<body data-layout="row" data-position="bottom-center" data-font="system" data-text-shadow="none" data-text-layout="stack" data-anim="rise">
+<body data-layout="row" data-position="bottom-center" data-font="system" data-text-shadow="none" data-text-layout="stack" data-anim="float" data-anim-dir="bottom">
   <div id="card" class="card" hidden>
     <div class="cover-wrap">
       <img id="cover" alt="" hidden />
@@ -435,7 +510,8 @@ export const OVERLAY_PAGE = `<!doctype html>
       body.dataset.font = 'system';
       body.dataset.textLayout = 'stack';
       body.dataset.textShadow = 'none';
-      body.dataset.anim = 'rise';
+      body.dataset.anim = 'float';
+      body.dataset.animDir = 'bottom';
       body.className = '';
       customStyleEl.textContent =
         typeof config.advancedCss === 'string' ? config.advancedCss : '';
@@ -471,7 +547,20 @@ export const OVERLAY_PAGE = `<!doctype html>
       config.textShadow === 'soft' || config.textShadow === 'strong'
         ? config.textShadow
         : 'none';
-    body.dataset.anim = config.animation || 'rise';
+    var prevAnim = body.dataset.anim;
+    var prevDir = body.dataset.animDir;
+    body.dataset.anim = config.animation || 'float';
+    body.dataset.animDir = config.animationDirection || 'bottom';
+    // 预览页改动画或方向时立刻重播一次入场动画，否则停在原地看不出新效果。
+    if (
+      previewMode &&
+      !card.hidden &&
+      (prevAnim !== body.dataset.anim || prevDir !== body.dataset.animDir)
+    ) {
+      // 先隐藏并强制一次布局刷新，紧接着 render() 重新显示才会重播入场动画。
+      card.hidden = true;
+      void card.offsetWidth;
+    }
     body.classList.toggle('no-progress', !config.showProgress);
     body.classList.toggle('no-times', !config.showTimes);
     customStyleEl.textContent = typeof config.customCss === 'string' ? config.customCss : '';

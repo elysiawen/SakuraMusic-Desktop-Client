@@ -667,14 +667,37 @@ body { display: flex; align-items: center; justify-content: center; height: 100%
           label: '切换动画',
           desc: '切歌、显示与隐藏时的出入场效果（切歌先按旧内容退场，再换新内容入场）',
           options: [
-            ['rise', '上浮'],
+            ['float', '浮入'],
             ['fade', '淡入淡出'],
-            ['slide', '横滑'],
+            ['slide', '滑动'],
             ['zoom', '缩放'],
+            ['bounce', '弹跳'],
+            ['swing', '摇摆'],
+            ['rotate', '旋转'],
             ['blur', '模糊'],
             ['flip', '翻转'],
             ['none', '无']
           ]
+        },
+        {
+          key: 'animationDirection',
+          type: 'seg',
+          label: '动作方向',
+          desc: '从哪一侧进出：入场从该侧进入，离场回到该侧；仅浮入 / 滑动 / 弹跳 / 翻转生效',
+          options: [
+            ['left', '左边'],
+            ['right', '右边'],
+            ['top', '上面'],
+            ['bottom', '下面']
+          ],
+          dependsOn: function (c) {
+            return (
+              c.animation === 'float' ||
+              c.animation === 'slide' ||
+              c.animation === 'bounce' ||
+              c.animation === 'flip'
+            );
+          }
         }
       ]
     },
