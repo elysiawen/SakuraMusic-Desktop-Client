@@ -39,7 +39,7 @@ export interface RoomMember {
   avatar: string | null;
   deviceId: string;
   deviceName: string;
-  kind: 'web' | 'android' | 'windows';
+  kind: 'web' | 'android' | 'windows' | 'macos' | 'linux' | 'unknown';
   /** 这台设备当前是否连着 SSE（与席位是两回事）。 */
   online: boolean;
   /** 收件的**这台设备**占着席位（服务端按接收方逐个填）。 */

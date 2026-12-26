@@ -4,6 +4,7 @@ import type { DesktopConfig } from '@shared/ipc';
 import { ApiError } from '@/api/client';
 import {
   connectApi,
+  localDeviceKind,
   type CommandAction,
   type RemoteDevice,
   type RemotePlayMode,
@@ -1075,9 +1076,16 @@ export const useDevicesStore = defineStore('devices', () => {
       return;
     }
 
-    deviceName.value = config.deviceName || 'Windows 设备';
-
-    const kind: 'windows' | 'web' = window.sakura.platform === 'win32' ? 'windows' : 'web';
+    const kind = localDeviceKind();
+    const fallbackName =
+      kind === 'macos'
+        ? 'macOS 设备'
+        : kind === 'linux'
+          ? 'Linux 设备'
+          : kind === 'windows'
+            ? 'Windows 设备'
+            : '未知设备';
+    deviceName.value = config.deviceName || fallbackName;
     const events = new EventSource(
       connectApi.eventsPath({ deviceId: config.deviceId, name: deviceName.value, kind }),
     );

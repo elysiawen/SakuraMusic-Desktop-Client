@@ -32,7 +32,7 @@ nsis:
   createStartMenuShortcut: true
 
 mac:
-  icon: build/icon.png
+  icon: build/icon-mac.png
   category: public.app-category.music
   artifactName: ${productName}-${version}-${arch}.${ext}
   target:

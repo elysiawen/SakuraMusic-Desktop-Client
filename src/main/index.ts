@@ -4,6 +4,8 @@ import { APP_ID, APP_NAME } from '@shared/constants';
 import type { DesktopConfig } from '@shared/ipc';
 // 托盘图标与窗口/安装包图标同源。
 import appIcon from '../../build/icon.png?asset';
+// macOS 图标按系统规范留了透明边距，Dock / 启动台里不会比其他应用大一圈。
+import macAppIcon from '../../build/icon-mac.png?asset';
 import { startBff, type BffHandle } from './bff/server';
 import { cleanupTempFiles } from './cache/index';
 import { getConfig } from './config/store';
@@ -189,6 +191,9 @@ if (!hasLock) {
 
   app.whenReady().then(async () => {
     app.setAppUserModelId(APP_ID);
+    // macOS：显式设置应用图标。系统媒体面板（控制中心 Now Playing）的角标取自应用图标，
+    // dev 模式下没有走打包配置，不设置会显示成空白占位图。
+    if (process.platform === 'darwin') app.dock?.setIcon(macAppIcon);
     // dev 时协议层把静态请求转发给 Vite，生产时直接读 out/renderer；
     // 页面本身两边都从 sakura://app 加载，不再有 origin / CSP 差异。
     const devServerUrl = process.env.ELECTRON_RENDERER_URL?.replace(/\/+$/, '') ?? null;

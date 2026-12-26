@@ -227,18 +227,20 @@ function isSelf(device: RemoteDevice): boolean {
 
 function iconOf(device: RemoteDevice): string {
   if (device.kind === 'android') return 'phone';
-  if (device.kind === 'windows') return 'laptop';
+  if (device.kind === 'windows' || device.kind === 'macos' || device.kind === 'linux') return 'laptop';
   return 'device';
 }
 
 const KIND_LABEL: Record<string, string> = {
-  windows: 'Windows',
   web: '网页端',
   android: 'Android',
+  windows: 'Windows',
+  macos: 'macOS',
+  linux: 'Linux',
 };
 
 function kindLabel(device: RemoteDevice): string {
-  return KIND_LABEL[device.kind] ?? '设备';
+  return KIND_LABEL[device.kind] ?? '未知设备';
 }
 
 /** 本机永远置顶。 */

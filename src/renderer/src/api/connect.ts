@@ -2,7 +2,16 @@ import { apiRequest } from './client';
 
 /** 与网关 `services/connect.ts` 的形状保持一致。 */
 
-export type DeviceKind = 'web' | 'android' | 'windows';
+export type DeviceKind = 'web' | 'android' | 'windows' | 'macos' | 'linux' | 'unknown';
+
+/** 本机设备形态：按系统上报，不认识的值由网关归为 unknown。 */
+export function localDeviceKind(): DeviceKind {
+  const platform = window.sakura.platform;
+  if (platform === 'darwin') return 'macos';
+  if (platform === 'win32') return 'windows';
+  if (platform === 'linux') return 'linux';
+  return 'unknown';
+}
 
 export type RemotePlayMode = 'order' | 'all' | 'one' | 'shuffle';
 

@@ -1,6 +1,7 @@
 import { computed, ref, watch } from 'vue';
 import { defineStore } from 'pinia';
 import { ApiError } from '@/api/client';
+import { localDeviceKind } from '@/api/connect';
 import {
   roomApi,
   type EntitlementPlatform,
@@ -759,7 +760,7 @@ export const useRoomStore = defineStore('room', () => {
     try {
       const result = await roomApi.create({
         deviceId,
-        deviceKind: window.sakura.platform === 'win32' ? 'windows' : 'web',
+        deviceKind: localDeviceKind(),
         kind: 'duo',
         queue: player.queue,
         index: Math.max(0, player.index),
@@ -788,7 +789,7 @@ export const useRoomStore = defineStore('room', () => {
       await roomApi.join({
         code: normalized,
         deviceId,
-        deviceKind: window.sakura.platform === 'win32' ? 'windows' : 'web',
+        deviceKind: localDeviceKind(),
       });
       enterRoom(normalized);
       toast.success('已加入一起听');
@@ -835,7 +836,7 @@ export const useRoomStore = defineStore('room', () => {
       await roomApi.join({
         code: roomCode,
         deviceId,
-        deviceKind: window.sakura.platform === 'win32' ? 'windows' : 'web',
+        deviceKind: localDeviceKind(),
       });
       enterRoom(roomCode);
       toast.success('声音已切到这台设备');
@@ -914,7 +915,7 @@ export const useRoomStore = defineStore('room', () => {
         await roomApi.join({
           code: stored,
           deviceId,
-          deviceKind: window.sakura.platform === 'win32' ? 'windows' : 'web',
+          deviceKind: localDeviceKind(),
         });
         enterRoom(stored);
       } finally {
